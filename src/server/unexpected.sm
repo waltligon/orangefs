@@ -277,8 +277,11 @@ static PINT_sm_action unexpected_pjmp_setup(struct PINT_smcb *smcb,
                       s_op->unexp_bmi_buff.addr,
                       s_op->unexp_bmi_buff.size);
 
-    gossip_lsdebug(GOSSIP_UNEXP_DEBUG, "Client addr %ld tag %d (from s_op unexp_bmi_buff %p)\n",
-                   s_op->unexp_bmi_buff.addr, s_op->unexp_bmi_buff.tag, s_op);
+    gossip_lsdebug(GOSSIP_UNEXP_DEBUG, "Client addr %ld (%s) tag %d (from s_op unexp_bmi_buff %p)\n",
+                   s_op->unexp_bmi_buff.addr,
+                   BMI_addr_rev_lookup_unexpected(s_op->unexp_bmi_buff.addr),
+                   s_op->unexp_bmi_buff.tag,
+                   s_op);
 
     gossip_lsdebug(GOSSIP_UNEXP_DEBUG, 
                    "After req decode enc_type is %d\n", s_op->decoded.enc_type);
@@ -326,8 +329,8 @@ static PINT_sm_action unexpected_pjmp_setup(struct PINT_smcb *smcb,
     s_op->addr = s_op->unexp_bmi_buff.addr;
     s_op->tag = s_op->unexp_bmi_buff.tag;
 
-    gossip_lsdebug(GOSSIP_UNEXP_DEBUG, "Client addr %ld tag %d (from s_op %p)\n",
-                   s_op->addr, s_op->tag, s_op);
+    gossip_lsdebug(GOSSIP_UNEXP_DEBUG, "Client addr %ld (%s) tag %d (from s_op %p)\n",
+                   s_op->addr, BMI_addr_rev_lookup_unexpected(s_op->addr), s_op->tag, s_op);
 
     PINT_server_req_get_credential(s_op->req, &cred);
     PVFS_debug_PVFS_credential(GOSSIP_UNEXP_DEBUG, cred);
@@ -381,8 +384,9 @@ static PINT_sm_action unexpected_pjmp_setup(struct PINT_smcb *smcb,
     gossip_lsdebug(GOSSIP_UNEXP_DEBUG, "Pushing local op frame\n");
     smcb->num_pjmp_frames = 1;
 
-    gossip_lsdebug(GOSSIP_UNEXP_DEBUG, "Client addr %ld tag %d (from local_op_frame %p)\n",
-                   local_op_frame->addr, local_op_frame->tag, local_op_frame);
+    gossip_lsdebug(GOSSIP_UNEXP_DEBUG, "Client addr %ld (%s) tag %d (from local_op_frame %p)\n",
+                   local_op_frame->addr, BMI_addr_rev_lookup_unexpected(local_op_frame->addr),
+                   local_op_frame->tag, local_op_frame);
 
     ret = PINT_sm_push_frame(smcb, PJMP_LOCAL, local_op_frame, S_OP);
 

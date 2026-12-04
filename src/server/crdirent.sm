@@ -1006,10 +1006,14 @@ static PINT_sm_action crdirent_remote_dir_update(struct PINT_smcb *smcb,
      * we want to change. we do update the dirent_count too
      */
     memset(&tmp_attr, 0, sizeof(PVFS_object_attr));
-    tmp_attr.objtype = PVFS_TYPE_DIRDATA;
+    tmp_attr.objtype = PVFS_TYPE_DIRECTORY;
     tmp_attr.mask = PVFS_ATTR_COMMON_CTIME; /* set time to remote server time */
+    tmp_attr.mask |= PVFS_ATTR_DIR_DIRENT_COUNT_INCR; /* increment the dirent count */
 
-    /* update dirent_count on DIR which sums all dirdata for this dir */
+    /* update dirent_count on DIR which sums all dirdata for this dir
+     * this is a problem because the dirent_count inthe dir may have
+     * been updated by another request since we read it.  Thus we need
+     * the special mask item to increment on the remote server */
     /* does s_op->req->u.crdirent.parent_attr.u.dir.dirent_count exist?
      * was this a crdirent req or some other req that called crdirent
      */

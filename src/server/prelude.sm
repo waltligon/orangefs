@@ -320,6 +320,11 @@ static PINT_sm_action prelude_getattr_if_needed(struct PINT_smcb *smcb,
                    "s_op (%p) %s (prelude sm)\n", s_op,
                    PINT_map_server_op_to_string(s_op->req->op));
 
+    /* What if the request includes the attributes in the request?
+     * Do we still read it from the DB?  If so, is there are reason
+     * to set the attrs in the request?
+     */
+
     /* if the handle is 0, that indicates that the request does not
      * operate on a specific handle, so there is nothing we can do
      * here
@@ -661,9 +666,11 @@ static PINT_sm_action prelude_validate(struct PINT_smcb *smcb,
     {
         /* Translate the dspace attributes read from db into object attributes */
         gossip_lsdebug(GOSSIP_SERVER_DEBUG,
-                       "target_object FOUND aatts are in s_op->ds_attr\n");
+                       "target_object FOUND attrs are in s_op->ds_attr\n");
         gossip_lsdebug(GOSSIP_SERVER_DEBUG,
-                       "Translating target attributes into s_op->attr\n");
+                       "Translating target attrs into s_op->attr\n");
+
+        //Didn't we copy the req attrs into s_op->attr, this overwrites
 
         PVFS_object_attr_from_ds_attr(&s_op->attr, &s_op->ds_attr);
         s_op->target_object_attr = &s_op->attr;
