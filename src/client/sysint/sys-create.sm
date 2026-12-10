@@ -902,12 +902,26 @@ static PINT_sm_action create_parent_getattr_inspect(struct PINT_smcb *smcb,
 #endif
 
     /* from parent */
-    if (pattr->meta_sid_count > 0 && (pattr->mask & PVFS_ATTR_COMMON_SID_COUNT))
-    {  
-        file_attr->meta_sid_count = pattr->meta_sid_count; 
-        file_attr->mask |= PVFS_ATTR_COMMON_SID_COUNT; 
-        gossip_lsdebug(GOSSIP_CREATE_DEBUG, "Add attr %ld\n", PVFS_ATTR_COMMON_SID_COUNT);  
+    //check if root, if not root, inherit from parent
+    PVFS_object_ref root_rf;
+    if(PINT_cached_config_get_root_ref(sm_p->parent_ref.fs_id, &root_rf) != 0){
+        //could not access root
+        gossip_err("In sys_create:getattr_inspect - couldn't get root ref!");
+        ret = -1;
+        //should i return here?? 
     }
+    gossip_lsdebug(GOSSIP_CREATE_DEBUG, "ELIZA DEBUG: file_attr->meta_sid_count = %d", file_attr->meta_sid_count);
+    if(PVFS_OID_NE(&sm_p->parent_ref.handle, &root_rf.handle)){
+        if (pattr->meta_sid_count > 0 && (pattr->mask & PVFS_ATTR_COMMON_SID_COUNT))
+        {  
+            gossip_lsdebug(GOSSIP_CREATE_DEBUG, "ELIZA DEBUG: If printing, p_attr is not root and we are setting meta_sid_count to pattr->meta_sid_count\n");
+            file_attr->meta_sid_count = pattr->meta_sid_count; 
+            file_attr->mask |= PVFS_ATTR_COMMON_SID_COUNT; 
+            gossip_lsdebug(GOSSIP_CREATE_DEBUG, "Add attr %ld\n", PVFS_ATTR_COMMON_SID_COUNT);  
+        }
+    }
+    gossip_lsdebug(GOSSIP_CREATE_DEBUG, "ELIZA DEBUG: after parent inheritance, meta_sid_count = %d\n",
+        file_attr->meta_sid_count);
 
     /*
      * DISTRIBUTION

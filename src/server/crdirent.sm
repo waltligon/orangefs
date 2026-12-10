@@ -1384,6 +1384,7 @@ static void crdirent_get_ctrl(struct PVFS_server_req *req,
    ctrl->sids      = &req->u.crdirent.parent_attr.u.dir.dirdata_sids[
                               req->u.crdirent.dd_sid_index];
    ctrl->sid_count = req->u.crdirent.parent_attr.meta_sid_count;
+   gossip_debug(GOSSIP_SERVER_DEBUG, "ELIZA DEBUG: In crdirent_get_ctrl, ctrl->sid_count = %u\n", ctrl->sid_count);
 }
 
 PINT_GET_CREDENTIAL_DEFINE(crdirent);

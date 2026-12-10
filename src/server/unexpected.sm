@@ -392,6 +392,11 @@ static PINT_sm_action unexpected_pjmp_setup(struct PINT_smcb *smcb,
     }
 
     /************* REMOTE OP CTRL *************/
+    gossip_lsdebug(GOSSIP_UNEXP_DEBUG, "ELIZA DEBUG: unexp_pjmp, s_op->req->ctrl.mode: %d\n",
+                   s_op->req->ctrl.mode);
+    if(s_op->req->ctrl.mode == PVFS_REQ_REPLICATE){
+        gossip_lsdebug(GOSSIP_UNEXP_DEBUG, "ELIZA DEBUG: unexp_pjmp, s_op->req->ctrl.mode is set to replicate\n");
+    }
 
     /* Replicate and Tree are very similar so we share a lot of code */
     if ((s_op->req->ctrl.mode == PVFS_REQ_REPLICATE ||
@@ -433,6 +438,8 @@ static PINT_sm_action unexpected_pjmp_setup(struct PINT_smcb *smcb,
         /* This must be inside the "if" to work right otherwise we think
          * we need remote ops we really don't
          */
+         gossip_lsdebug(GOSSIP_UNEXP_DEBUG,
+                       "ELIZA DEBUG: unexp_pjmp, remote_op_cnt= %d\n", remote_op_cnt);
         if (remote_op_cnt <= 0)
         {
             /* normally replicate but there are no replicants so skip */
