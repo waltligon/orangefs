@@ -158,7 +158,7 @@ machine pvfs2_client_create_sm
  */
 PVFS_error PVFS_isys_create(char *object_name,
                             PVFS_object_ref parent_ref,
-                            PVFS_sys_attr attr,
+                            PVFS_sys_attr sys_attr,
                             const PVFS_credential *credential,
                             PVFS_sys_dist *dist,
                             PVFS_sys_layout *layout,
@@ -192,27 +192,27 @@ PVFS_error PVFS_isys_create(char *object_name,
     gossip_ldebug(GOSSIP_CREATE_DEBUG, "Check Attributes\n");
 
     /* check to make sure all expected attributes are present */
-    if ((attr.mask & PVFS_ATTR_SYS_CREATE_REQUIRED) != PVFS_ATTR_SYS_CREATE_REQUIRED)
+    if ((sys_attr.mask & PVFS_ATTR_SYS_CREATE_REQUIRED) != PVFS_ATTR_SYS_CREATE_REQUIRED)
     {
         gossip_lerr("PVFS_isys_create() failure: invalid attribute mask: %lu, "
                     "expected PVFS_ATTR_SYS_CREATE_REQUIRED (%lu)\n",
-                    attr.mask, PVFS_ATTR_SYS_CREATE_REQUIRED);
+                    sys_attr.mask, PVFS_ATTR_SYS_CREATE_REQUIRED);
         return ret;
     }
 
     /* useless, if SYS_DFILE_COUNT is set previous test will error out */
-    if ((attr.mask & PVFS_ATTR_SYS_DFILE_COUNT) &&
-        ((attr.dfile_count < 1) ||
-         (attr.dfile_count > PVFS_REQ_LIMIT_DFILE_COUNT)))
+    if ((sys_attr.mask & PVFS_ATTR_SYS_DFILE_COUNT) &&
+        ((sys_attr.dfile_count < 1) ||
+         (sys_attr.dfile_count > PVFS_REQ_LIMIT_DFILE_COUNT)))
     {
         gossip_err("Error: invalid number of datafiles (%d) specified "
-                   "in PVFS_sys_create().\n", (int)attr.dfile_count);
+                   "in PVFS_sys_create().\n", (int)sys_attr.dfile_count);
         return ret;
     }
 
     if ((strlen(object_name) + 1) > PVFS_REQ_LIMIT_SEGMENT_BYTES)
     {
-        gossip_err("Error: object name too long ");
+        gossip_lerr("Error: object name too long ");
         return -PVFS_ENAMETOOLONG;
     }
 
@@ -222,20 +222,20 @@ PVFS_error PVFS_isys_create(char *object_name,
     /* if owner/group differ from credential values, and credential is 
        not for root, create with owner/group equal to credential values
        (in cert. mode the credential fields aren't used) */
-    if (attr.owner != credential->userid &&
+    if (sys_attr.owner != credential->userid &&
         credential->userid != 0)
     {
         gossip_ldebug(GOSSIP_CREATE_DEBUG, "Replacing owner uid %d with %d "
-                     "on create\n", attr.owner, credential->userid);
-        attr.owner = credential->userid;
+                     "on create\n", sys_attr.owner, credential->userid);
+        sys_attr.owner = credential->userid;
     }
 
-    if (attr.group != credential->group_array[0] && 
+    if (sys_attr.group != credential->group_array[0] && 
         credential->group_array[0] != 0)
     {
         gossip_ldebug(GOSSIP_CREATE_DEBUG, "Replacing group gid %d with %d "
-                     "on create\n", attr.group, credential->group_array[0]);
-        attr.group = credential->group_array[0];
+                     "on create\n", sys_attr.group, credential->group_array[0]);
+        sys_attr.group = credential->group_array[0];
     }
 #endif
 
@@ -262,33 +262,24 @@ PVFS_error PVFS_isys_create(char *object_name,
 
     gossip_ldebug(GOSSIP_CREATE_DEBUG, "Initializing msgarray\n");
 
-//CALLS GET/PUT CONFIG WITH LOCK
+    //CALLS GET/PUT CONFIG WITH LOCK
     PINT_init_msgarray_params(sm_p, parent_ref.fs_id);
     PINT_init_sysint_credential(sm_p->cred_p, credential);
     sm_p->u.create.create_resp = resp;
     sm_p->u.create.object_name = object_name;
-
     file_attr = &sm_p->u.create.file_attr;
-    /* meta_sid_count is needed for calculating malloc sizes */
-    //file_attr->meta_sid_count = fs_config->metadata_replication_factor;
 
-    gossip_ldebug(GOSSIP_CREATE_DEBUG, "File ATTR passed in\n");
-    PVFS_debug_PVFS_object_attr(GOSSIP_CREATE_DEBUG, file_attr);
+    //gossip_ldebug(GOSSIP_CREATE_DEBUG, "File ATTR passed in\n");
+    //PVFS_debug_PVFS_object_attr(GOSSIP_CREATE_DEBUG, file_attr);
 
     /* Rather than convert and toss the sys_attrs, save them so we can apply them
      * last in the parent_getattr_inspect function
      */
     //PINT_CONVERT_ATTR(&sm_p->u.create.attr, &attr, PVFS_ATTR_META_ALL);
     gossip_ldebug(GOSSIP_CREATE_DEBUG, "Copying SYS ATTRS\n");
-    PVFS_util_copy_sys_attr(&sm_p->u.create.sys_attr, &attr);
+    PVFS_util_copy_sys_attr(&sm_p->u.create.sys_attr, &sys_attr);
 
-    gossip_if (GOSSIP_CREATE_DEBUG)
-    {
-        PVFS_debug_object_ref(&parent_ref); /* does not check mask */
-    }
-    gossip_end;
-
-//GET CONFIG STRUCTS
+    /* GET CONFIG STRUCTS */
     /* get config for this filesystem */
     server_config = PINT_server_config_mgr_get_config(parent_ref.fs_id);
     fs_config = PINT_config_find_fs_id(server_config, parent_ref.fs_id);
@@ -351,13 +342,15 @@ PVFS_error PVFS_isys_create(char *object_name,
     memset (&file_attr->handle, 0, sizeof(PVFS_OID));
     file_attr->objtype = PVFS_TYPE_METAFILE;
     file_attr->mask |= PVFS_ATTR_COMMON_TYPE;
+    //file_attr->meta_sid_count = meta_sid_count;
+    //file_attr->mask |= PVFS_ATTR_COMMON_SID_COUNT;
     file_attr->owner = credential->userid;
     file_attr->mask |= PVFS_ATTR_COMMON_UID;
     file_attr->group = credential->group_array[0];
     file_attr->mask |= PVFS_ATTR_COMMON_GID;
     file_attr->perms = 0700;
     file_attr->mask |= PVFS_ATTR_COMMON_PERM;
-    file_attr->meta_sid_count = 1;
+    //file_attr->meta_sid_count = 1;
     file_attr->mask |= PVFS_ATTR_COMMON_SID_COUNT;
     //file_attr->parent = NULL;
     //file_attr->parent_sids = NULL;
@@ -372,13 +365,13 @@ PVFS_error PVFS_isys_create(char *object_name,
     /* set strip_size paramater for simple_stripe */
     PINT_dist_setparams(file_attr->u.meta.dist, (void *)&default_strip_size);
     file_attr->mask |= PVFS_ATTR_META_DIST;
-    file_attr->u.meta.dist_size = 0;        /* decode only */
+    file_attr->u.meta.dist_size = PINT_DIST_PACK_SIZE(file_attr->u.meta.dist);        /* decode only */
     file_attr->mask &= ~PVFS_ATTR_META_DIST_SIZE;
     file_attr->u.meta.dfile_count = 1;      /* zero out for transmit */
     file_attr->mask |= PVFS_ATTR_META_DFILE_COUNT;
     file_attr->u.meta.dfile_array = NULL;
-    file_attr->u.meta.sid_count = 1;        /* zero out for transmit */
-    file_attr->mask |= PVFS_ATTR_META_SID_COUNT;
+    //file_attr->u.meta.sid_count = 1;        /* zero out for transmit */
+    //file_attr->mask |= PVFS_ATTR_META_SID_COUNT;
     file_attr->u.meta.sid_array = NULL;
     file_attr->u.meta.mirror_mode = 0;
     file_attr->mask |= PVFS_ATTR_META_MIRROR_MODE;
@@ -392,8 +385,6 @@ PVFS_error PVFS_isys_create(char *object_name,
     /* config information for this FS is already retrieved above
      * be sure to release it when we are done
      */
-
-//NEEDS FS CONFIG
 
     if (fs_config->default_num_dfiles > 0)
     {
@@ -414,7 +405,6 @@ PVFS_error PVFS_isys_create(char *object_name,
         file_attr->mask |= PVFS_ATTR_COMMON_SID_COUNT;
     }
 
-//NEEDS SERVER CONFIG
     /* Distributions are a little more complicated */
 
     /* why is this conditional on server_config - doesn't use it! */
@@ -428,7 +418,6 @@ PVFS_error PVFS_isys_create(char *object_name,
         /* dist_size is only used by decode to report the size of the dist */
     }
 
-//RETERN CONFIG
     /* return checked out verion of config struct */
     /* must free before call to get_default_distribution */
     PINT_server_config_mgr_put_config(server_config);
@@ -453,42 +442,9 @@ PVFS_error PVFS_isys_create(char *object_name,
 
     /* all sys_attr saved in sm_p - so this not needed
      */
-#if 0
     /********************************************/
     /* Defaults deferred to SM inspection state */
     /********************************************/
-
-    if((attr.mask & PVFS_ATTR_SYS_DFILE_COUNT) && (0 < attr.dfile_count))
-    {
-        sm_p->u.create.user_requested_num_data_files = attr.dfile_count;
-    }
-    else
-    {
-        /* don't assume field is clean */
-        sm_p->u.create.user_requested_num_data_files = 0;
-    }
-#endif
-
-/******* OLD CODE HERE *******/
-#if 0
-    gossip_debug(GOSSIP_CREATE_DEBUG, "checking sid/uid counts\n");
-    /* v3 need to add config default and dir override ability */
-    server_config = pint_get_server_config_struct(parent_ref.fs_id);
-    fs_config = pint_config_find_fs_id(server_config, parent_ref.fs_id);
-    pint_put_server_config_struct(server_config);
-    sm_p->u.create.metadata_sid_count =
-                            fs_config->metadata_replication_factor;
-    sm_p->u.create.datafile_sid_count =
-                            fs_config->default_dfile_replication_factor;
-    if (sm_p->u.create.metadata_sid_count <= 0)
-    {
-        sm_p->u.create.metadata_sid_count = 1;
-    }
-    if (sm_p->u.create.datafile_sid_count <= 0)
-    {
-        sm_p->u.create.datafile_sid_count = 1;
-    }
-#endif
 
     /*
      * LAYOUT will be used in this SM later to pick
@@ -540,7 +496,7 @@ PVFS_error PVFS_isys_create(char *object_name,
  * part of sys_attr attributes, as is done in sys_mkdir where they
  * are used as a hint. in the sys_attr there is only a string for
  * the distribution name, and a string for the encoded parameters.
- * These will be interpreted out of the user attr in the SM frame
+ * These will be interpreted out of the user sys_attr in the SM frame
  * during the interpret phase.
  */
 #if 0
@@ -593,7 +549,7 @@ PVFS_error PVFS_isys_create(char *object_name,
      * retries we need to rebuild the attributes on each retry.
      */
 
-    PVFS_debug_PVFS_attr(GOSSIP_CLIENT_DEBUG, &(sm_p->u.create.file_attr));
+    //PVFS_debug_PVFS_attr(GOSSIP_CLIENT_DEBUG, &(sm_p->u.create.file_attr));
     gossip_ldebug(GOSSIP_CLIENT_DEBUG, "Copying Attributes\n");
     PINT_copy_object_attr(&(sm_p->u.create.store_attr),
                           &(sm_p->u.create.file_attr));
@@ -774,7 +730,8 @@ static PINT_sm_action create_init(struct PINT_smcb *smcb, job_status_s *js_p)
     assert((js_p->error_code == 0) ||
            (js_p->error_code == CREATE_RETRY));
 
-    gossip_lsdebug(GOSSIP_CREATE_DEBUG, "Create state: create_init.\n");
+    gossip_lsdebug(GOSSIP_CREATE_DEBUG, "Setup calling GETATTR on parent\n");
+    gossip_lsdebug(GOSSIP_CREATE_DEBUG, "sm_p (%p)\n", sm_p);
     /* set up to read the attributes of the parent,
      * which must be a directory 
      */
@@ -800,10 +757,10 @@ static PINT_sm_action create_init(struct PINT_smcb *smcb, job_status_s *js_p)
         gossip_lsdebug(GOSSIP_CREATE_DEBUG, "Retry. Copying saved file attrs\n");
         if (sm_p->u.create.retry_count > 0)
         {
-/* We have switched from create to getattr so these refs are bad */
             PINT_copy_object_attr(&(sm_p->u.create.file_attr), 
                                   &(sm_p->u.create.store_attr));
         }
+
         js_p->error_code = 0;
         gossip_lsdebug(GOSSIP_CREATE_DEBUG, "Calling post timer\n");
 
@@ -835,17 +792,8 @@ static PINT_sm_action create_parent_getattr_inspect(struct PINT_smcb *smcb,
     int ret = 0;
     int tmp_i = 0;
 
-    /* dumps from debugging gossip */
-#if 0
-    { fprintf(stderr, "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n");
-      PVFS_debug_mask dm; int m1, m2, fl; 
-      gossip_get_debug_mask(&fl, &dm); m1 = dm.mask1; m2 = dm.mask2;
-      fprintf(stderr, "Mask: %x %x\n", m1, m2);
-    }
-#endif
-
-    gossip_lsdebug(GOSSIP_CREATE_DEBUG, "Create state: parent_getattr_inspect.\n");
-
+    gossip_lsdebug(GOSSIP_CREATE_DEBUG, "CREATE inspects parent GETATTR.\n");
+    gossip_lsdebug(GOSSIP_MKDIR_DEBUG, "sm_p (%p)\n", sm_p);
 
     file_attr = &sm_p->u.create.file_attr; /* attributes of the new file sent with req */
 
@@ -859,7 +807,8 @@ static PINT_sm_action create_parent_getattr_inspect(struct PINT_smcb *smcb,
                  "parent owner: %d, group: %d, perms: %d\n",
                  (int)pattr->owner, (int)pattr->group, (int)pattr->perms);
 
-    PINT_debug_capability(&pattr->capability, "create_parent_getattr_inspect");
+    PINT_debug_capability(&pattr->capability,
+                          "create_parent_getattr_inspect");
 
     /*
      * We resume processing defaults and their impact on attributes and other
@@ -888,6 +837,7 @@ static PINT_sm_action create_parent_getattr_inspect(struct PINT_smcb *smcb,
         gossip_lsdebug(GOSSIP_CREATE_DEBUG, " - modifying requested attr "
                                           "for new file.\n");
         file_attr->group = pattr->group;
+        sys_attr->perms |= PVFS_G_SGID;
         /* note that permission checking is left to server even in this case */
     }
 
@@ -930,9 +880,21 @@ static PINT_sm_action create_parent_getattr_inspect(struct PINT_smcb *smcb,
      * both here and convert the right one, and put a comment below in the user
      * attr area.
      */
+    gossip_if (GOSSIP_CREATE_DEBUG)
+    {
+        if (sys_attr->dist_name)
+            gossip_lsadebug("sys_attr->dist_name %s\n", sys_attr->dist_name);
+        gossip_lsadebug("sys_attr->dist_params (%p)\n", sys_attr->dist_params);
+        if (pattr->u.dir.hint.dist_name)
+            gossip_lsadebug("pattr->u.dir.hint.dist_name %s\n", pattr->u.dir.hint.dist_name);
+        gossip_lsadebug("pattr->u.dir.hint.dist_params (%p)\n", pattr->u.dir.hint.dist_params);
+        gossip_lsadebug("file_attr->u.meta.dist (%p)\n", file_attr->u.meta.dist);
+    }
+    gossip_end;
+
     if (sys_attr->dist_name && sys_attr->dist_params)
     {
-        /* set distribution from user sys_attr */
+        gossip_lsdebug(GOSSIP_CREATE_DEBUG, "set distribution from user sys_attr\n");
         ret = convert_dist(sys_attr->dist_name,
                            sys_attr->dist_params,
                            &file_attr->u.meta.dist);
@@ -941,7 +903,7 @@ static PINT_sm_action create_parent_getattr_inspect(struct PINT_smcb *smcb,
     {
         if (pattr->u.dir.hint.dist_name && pattr->u.dir.hint.dist_params)
         {
-            /* set distribution from parent */
+            gossip_lsdebug(GOSSIP_CREATE_DEBUG, "set distribution from parent hint\n");
             ret = convert_dist(pattr->u.dir.hint.dist_name,
                                pattr->u.dir.hint.dist_params,
                                &file_attr->u.meta.dist);
@@ -951,10 +913,10 @@ static PINT_sm_action create_parent_getattr_inspect(struct PINT_smcb *smcb,
             if(!file_attr->u.meta.dist)
             {
                 /* error, no distribution!, code should guarantee a dist! */
-                gossip_err("In sys_create:getattr_inspect - no distribution!");
+                gossip_lerr("no distribution!");
                 ret = -1;
             }
-            /* else we use what is already there */
+            gossip_lsdebug(GOSSIP_CREATE_DEBUG, "else we use what is already there\n");
             ret = 0;
         }
     }
@@ -965,7 +927,7 @@ static PINT_sm_action create_parent_getattr_inspect(struct PINT_smcb *smcb,
     }
 
     /* LAYOUT
-     * like distribution this is easier to do all aat once.  We already
+     * like distribution this is easier to do all at once.  We already
      * have the user layout (if any) set in isys_create, and if not we
      * set the parent supplied layout hint (if any).
      */
@@ -1155,7 +1117,7 @@ static PINT_sm_action create_parent_getattr_inspect(struct PINT_smcb *smcb,
     if (sys_attr->owner > 0 && 
         (sys_attr->mask & PVFS_ATTR_SYS_UID))
     {
-        file_attr->owner = sys_attr->owner;
+        file_attr->owner = sys_attr->owner;  /* really? user should not set uid */
         file_attr->mask |= PVFS_ATTR_COMMON_UID; 
     }
 
@@ -1314,24 +1276,9 @@ static PINT_sm_action create_create_setup_msgpair(struct PINT_smcb *smcb,
     int ret = -PVFS_EINVAL;
     PINT_sm_msgpair_state *msg_p = NULL;
 
-    gossip_lsdebug(GOSSIP_CREATE_DEBUG,
-                 "create state: dspace_create_setup_msgpair\n");
+    gossip_lsdebug(GOSSIP_CREATE_DEBUG, "sm_p (%p)\n", sm_p);
 
     js_p->error_code = 0;
-
-
-#if 0
-    /* moved  up to init function to keep retry logic in one place. */
-    /* reset the attributes to what got passed in to the sysint call. the retry
-     * path comes through here so we'll want to reset it after each try. 
-     * force the mask to all meta attributes. */
-    if( sm_p->u.create.retry_count > 0 )
-    {
-        PINT_copy_object_attr(&(sm_p->u.create.attr), 
-                              &(sm_p->u.create.store_attr));
-        sm_p->u.create.attr.mask |= PVFS_ATTR_META_ALL;
-    }
-#endif
 
     /* This is a file create - ignore any file times passed in
      * Set them all to now.
@@ -1343,16 +1290,12 @@ static PINT_sm_action create_create_setup_msgpair(struct PINT_smcb *smcb,
      */
 
     sm_p->u.create.file_attr.mask &= PVFS_ATTR_NOTIME; /* clears TIME_SET bits */
+    sm_p->u.create.file_attr.mask |= PVFS_ATTR_META_ALL;
     sm_p->u.create.file_attr.mask |= PVFS_ATTR_TIME_SET;
     sm_p->u.create.file_attr.atime = sm_p->u.create.file_attr.ctime =
                                      sm_p->u.create.file_attr.mtime = 
                                      sm_p->u.create.file_attr.ntime = 
                                      PINT_util_get_current_time();
-
-#if 0
-    /* creating one metadata object OID and SIDs */
-    ret = PVFS_OBJ_gen_meta(&sm_p->object_ref, 1, sm_p->parent_ref.fs_id);
-#endif
 
     /* This is where we would expect to employ layout - the moment when servers
      * are picked for the new file.  At the moment this is all down in the
@@ -1391,22 +1334,54 @@ static PINT_sm_action create_create_setup_msgpair(struct PINT_smcb *smcb,
         return SM_ACTION_COMPLETE;
     }
 
-    gossip_lsdebug(GOSSIP_CREATE_DEBUG, "dfile_array before = (%p)\n",
+    gossip_if(GOSSIP_CREATE_DEBUG)
+    {
+        int i = 0, j = 0, metacnt = 0;
+        gossip_lsadebug("dfile_array before = (%p)\n",
                    sm_p->u.create.file_attr.u.meta.dfile_array);
 
+        gossip_lsadebug("create selected META OID: %s\n",
+                   PVFS_OID_str(sm_p->u.create.metadata_handle));
+
+        gossip_lsadebug("create selected META SIDs:\n");
+        for (i = 0; i < sm_p->u.create.file_attr.u.meta.dfile_count; i++)
+        {
+            gossip_lsadebug("\tSID: %s\n",
+                   PVFS_SID_str(&(sm_p->u.create.metadata_sid_array[i])));
+        }
+
+        gossip_lsadebug("DATAFILEs:\n");
+
+        metacnt = sm_p->u.create.file_attr.meta_sid_count;
+        for (i = 0; i < sm_p->u.create.file_attr.u.meta.dfile_count; i++)
+        {
+            gossip_lsadebug("\tOID: %s\n",
+                         PVFS_OID_str(&sm_p->u.create.file_attr.u.meta.dfile_array[i]));
+            for (j = 0; j < metacnt; j++)
+            {
+                gossip_lsadebug("\tSID: %s\n",
+                         PVFS_SID_str(&sm_p->u.create.file_attr.u.meta.sid_array[i * metacnt + j]));
+            }
+        }
+    }
+    gossip_end;
+
     /* object ref will now refer to newly created metadata object */
-    sm_p->object_ref.handle =   *sm_p->u.create.metadata_handle;
-    sm_p->object_ref.fs_id =     sm_p->parent_ref.fs_id;
+    sm_p->object_ref.handle    = *sm_p->u.create.metadata_handle;
+    sm_p->object_ref.fs_id     = sm_p->parent_ref.fs_id;
     sm_p->object_ref.sid_count = sm_p->u.create.file_attr.meta_sid_count;
     sm_p->object_ref.sid_array = sm_p->u.create.metadata_sid_array;
 
     /* The object handle also goes in the attrs for debugging */
-    sm_p->u.create.file_attr.handle = sm_p->object_ref.handle;
+    memcpy(&sm_p->u.create.file_attr.handle,
+           &sm_p->object_ref.handle,
+           sizeof(PVFS_handle));
 
     PINT_msgpair_init(&sm_p->msgarray_op);
     msg_p = &sm_p->msgarray_op.msgpair;
 
-    // DEBUG CALL
+    gossip_lsdebug(GOSSIP_MKDIR_DEBUG, "Loading CREATE REQUEST\n");
+
     PINT_SERVREQ_CREATE_FILL(msg_p->req,
                              sm_p->getattr.attr.capability,
                              *sm_p->cred_p,
@@ -1415,25 +1390,12 @@ static PINT_sm_action create_create_setup_msgpair(struct PINT_smcb *smcb,
                              &sm_p->object_ref, /* metadata object */
                              sm_p->hints);
 
-                             /* these are now in parent_ref or object_ref
-                             sm_p->parent_ref.fs_id,
-                             sm_p->u.create.metadata_handle, 
-                             sm_p->u.create.metadata_sid_count,
-                             sm_p->u.create.metadata_sid_array, 
-                             &sm_p->parent_ref.handle, 
-                             sm_p->parent_ref.sid_array, 
-                             */
-                             /* these are now in file_attr 
-                             sm_p->u.create.datafile_count,
-                             sm_p->u.create.datafile_handles,
-                             sm_p->u.create.datafile_sid_count,
-                             sm_p->u.create.datafile_sid_array,
-                             */
     gossip_lsdebug(GOSSIP_CREATE_DEBUG, "dfile_array after = (%p)\n",
                    msg_p->req.u.create.attr.u.meta.dfile_array);
 
     gossip_lsdebug(GOSSIP_CREATE_DEBUG,
                    "sys-create: Setting up message struct\n");
+
     msg_p->msgclass = PVFS_IO_METADATA;
     msg_p->msgdir = PVFS_IO_WRITE;
 
@@ -1441,17 +1403,10 @@ static PINT_sm_action create_create_setup_msgpair(struct PINT_smcb *smcb,
     msg_p->fs_id =     sm_p->object_ref.fs_id;
     msg_p->sid_count = sm_p->object_ref.sid_count;
     msg_p->sid_array = sm_p->object_ref.sid_array;
-
-    /* relating these items
-    msg_p->handle =   *sm_p->u.create.metadata_handle;
-    msg_p->fs_id =     sm_p->parent_ref.fs_id;
-    msg_p->sid_count = sm_p->u.create.metadata_sid_count;
-    msg_p->sid_array = sm_p->u.create.metadata_sid_array;
-    */
-
     msg_p->sid_index = 0;
     msg_p->retry_flag = PVFS_MSGPAIR_RETRY;
     msg_p->comp_fn = create_comp_fn;
+
     /* we are creating so we need to send attr */
     /* server will fill in object specific fields */
     /* already set
@@ -1486,7 +1441,7 @@ static PINT_sm_action create_create_setup_msgpair(struct PINT_smcb *smcb,
          * rendering this a true error - but eventually we will need to
          * have resolution code
          */
-        gossip_err("PVFS_sys_create: failed to look up SID\n");
+        gossip_lerr("PVFS_sys_create: failed to look up SID\n");
         /* V3 how to handle failure here ?
          * If we have to do a SID lookup we need to have SM block on
          * that action, or call a nested SM or something

@@ -332,10 +332,10 @@ do {                                                                      \
     int i;                                                                \
     gossip_ladebug("Dist_Dir_Bitmap: " #_dattr " = (%p)\n", (_dattr));    \
     gossip_ladebug("    " #_dattr "bitmap_size %d\n", (_dattr)->dist_dir_attr.bitmap_size); \
-    gossip_ladebug("    " #_dattr "bitmap ptr (%p)\n", (_dattr)->dist_dir_bitmap); \
+    gossip_ladebug("    " #_dattr "dist_dir_bitmap (%p)\n", (_dattr)->dist_dir_bitmap); \
     if ((_dattr) == NULL || (_dattr)->dist_dir_bitmap == NULL)            \
     {                                                                     \
-        gossip_ladebug("    " #_dattr "->dist-dir-bitmap: (nil)\n");      \
+        gossip_ladebug("    " #_dattr "->dist-dir-bitmap: is NULL\n");    \
     }                                                                     \
     else                                                                  \
     {                                                                     \
@@ -434,9 +434,17 @@ do { \
 #define PVFS_to_string_PVFS_size(_size, _string, _print) \
         PVFS_to_string_int64_t(_size, _string, _print)
 
+#define PVFS_to_string_PVFS_object_attrmask(_mask, _string, _print) \
+        PVFS_to_string_xint64_t(_mask, _string, _print)
+
 #define PVFS_to_string_uint64_t(_longuint, _string, _print) \
 do { \
     sprintf(_string, "%lu", (_longuint)); \
+} while (0)
+
+#define PVFS_to_string_xint64_t(_longuint, _string, _print) \
+do { \
+    sprintf(_string, "%lx", (_longuint)); \
 } while (0)
 
 #define PVFS_to_string_int32_t(_integer, _string, _print) \
@@ -522,9 +530,6 @@ do {                                     \
     }                                    \
 } while (0)
 #endif
-
-#define PVFS_to_string_PVFS_object_attrmask(_mask, _string, _print) \
-        PVFS_to_string_uint64_t(_mask, _string, _print)
 
 #define PVFS_to_string_job_status_s(_stat_p, _string, _print) \
 do { \
