@@ -26,31 +26,31 @@
 machine pvfs2_create_sm
 {
     /* this state is just a convenient place to dump structures */
-    state debug
+    state create_debug
     {
         run create_debug;
-        default => prelude;
+        default => create_prelude;
     }
 
     /* among the things prelude does is a getattr,
      * do we need a getattr? */
-    state prelude
+    state create_prelude
     {
         jump pvfs2_prelude_sm;
-        success => create_metafile;
-        default => setup_final_response;
+        success => create_write_metafile;
+        default => create_setup_final_response;
     }
 
     /* seems like we need the parent for defaults,
      * maybe that is what prelude does */
-    state create_metafile
+    state create_write_metafile
     {
-        run create_metafile;
-        success => write_keyvals;
+        run write_metafile;
+        success => create_write_keyvals;
 /*
         success => create_local_datafiles;
 */
-        default => setup_final_response;
+        default => create_setup_final_response;
     }
 
 /*
@@ -64,58 +64,58 @@ machine pvfs2_create_sm
     }
 */
 
-    state write_keyvals
+    state create_write_keyvals
     {
         run write_keyvals;
-        success => write_metafile_attribs;
-        default => remove_local_datafile_handles;
+        success => create_write_metafile_attribs;
+        default => create_remove_local_datafile_handles;
     }
 
-    state write_metafile_attribs
+    state create_write_metafile_attribs
     {
         run write_metafile_attribs;
-        success => setup_resp;
-        default => remove_keyvals;
+        success => create_setup_resp;
+        default => create_remove_keyvals;
     }
 
-    state setup_resp
+    state create_setup_resp
     {
         run setup_resp;
-        default => setup_final_response;
+        default => create_setup_final_response;
     }
 
-    state remove_keyvals
+    state create_remove_keyvals
     {
         run remove_keyvals;
-        success => remove_local_datafile_handles;
-        default => setup_final_response;
+        success => create_remove_local_datafile_handles;
+        default => create_setup_final_response;
     }
 
-    state remove_local_datafile_handles
+    state create_remove_local_datafile_handles
     {
         run remove_local_datafile_handles;
-        default => remove_metafile_object;
+        default => create_remove_metafile_object;
     }
 
-    state remove_metafile_object
+    state create_remove_metafile_object
     {
         run remove_metafile_object;
-        default => setup_final_response;
+        default => create_setup_final_response;
     }
 
-    state setup_final_response
+    state create_setup_final_response
     {
         run setup_final_response;
-        default => final_response;
+        default => create_final_response;
     }
 
-    state final_response
+    state create_final_response
     {
         jump pvfs2_final_response_sm;
-        default => cleanup;
+        default => create_cleanup;
     }
 
-    state cleanup
+    state create_cleanup
     {
         run cleanup;
         default => terminate;
@@ -133,7 +133,7 @@ static PINT_sm_action create_debug(struct PINT_smcb *smcb, job_status_s *js_p)
     return SM_ACTION_COMPLETE;
 }
 
-static PINT_sm_action create_metafile(struct PINT_smcb *smcb, job_status_s *js_p)
+static PINT_sm_action write_metafile(struct PINT_smcb *smcb, job_status_s *js_p)
 {
 
     struct PINT_server_op *s_op = PINT_sm_frame(smcb, PINT_FRAME_CURRENT);

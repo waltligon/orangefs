@@ -960,21 +960,21 @@ static PINT_sm_action mkdir_msg_setup_msgpair(struct PINT_smcb *smcb,
 
     gossip_if(GOSSIP_MKDIR_DEBUG)
     {
-        int i = 0, j = 0, metacnt = 0;
+        int i = 0, j = 0, metasidcnt = 0;
         gossip_lsadebug("mkdir selected DIR OID: %s\n",
                    PVFS_OID_str(sm_p->u.mkdir.newdir_handle));
     
         gossip_lsadebug("DIRDATA OIDs:\n");
 
-        metacnt = sm_p->u.mkdir.dir_attr.meta_sid_count;
+        metasidcnt = sm_p->u.mkdir.dir_attr.meta_sid_count;
         for (i = 0; i < sm_p->u.mkdir.dir_attr.u.dir.dist_dir_attr.dirdata_max; i++)
         {
             gossip_lsadebug("\tOID: %s\n",
                          PVFS_OID_str(&sm_p->u.mkdir.dirdata_handles[i]));
-            for (j = 0; j < metacnt; j++)
+            for (j = 0; j < metasidcnt; j++)
             {
                 gossip_lsadebug("\tSID: %s\n",
-                         PVFS_SID_str(&sm_p->u.mkdir.dirdata_sid_array[i * metacnt + j]));
+                         PVFS_SID_str(&sm_p->u.mkdir.dirdata_sid_array[i * metasidcnt + j]));
             }
         }
     }
@@ -1036,27 +1036,6 @@ static PINT_sm_action mkdir_msg_setup_msgpair(struct PINT_smcb *smcb,
                             sm_p->u.mkdir.dir_attr.u.dir.dist_dir_attr.dirdata_min, /* redundant */
                             sm_p->u.mkdir.dir_attr.u.dir.dist_dir_attr.split_size, /* redundant */
                             sm_p->hints);
-
-    /* WBL - I'm going to get rid of all this double listing - if an item
-     * fits in the attr (like meta_sid_count for example) then I'm going to remove from
-     * the request proper and let it ride in the attr.
-     */
-    /* After setting up the request, zero out the handle and sid counts in the attr
-     * We don't send lists of oids and sids in the attr, but in the req.
-     * On the other side we need to remember to put everything back.
-     * This stops the encoder from trying to encode lists that aren't there.
-     */
-    /* create works without this - let's see if mkdir can */
-    /*
-    msg_p->req.u.mkdir.attr.parent = NULL;
-    msg_p->req.u.mkdir.attr.parent_sids = NULL;
-    msg_p->req.u.mkdir.attr.meta_sid_count = 0;
-    msg_p->req.u.mkdir.attr.u.dir.dirdata_handles = NULL;
-    msg_p->req.u.mkdir.attr.u.dir.dirdata_sids = NULL;
-    msg_p->req.u.mkdir.attr.u.dir.dist_dir_attr.dirdata_count = 0;
-    msg_p->req.u.mkdir.attr.u.dir.dist_dir_attr.sid_count = 0;
-    msg_p->req.u.mkdir.attr.u.dir.dist_dir_attr.bitmap_size = 0;
-    */
 
     /* now fill in various msg_p fields */
     msg_p->msgclass = PVFS_IO_METADATA;

@@ -114,15 +114,15 @@ typedef uint64_t PVFS_object_attrmask;
 #define PVFS_ATTR_COMMON_UID         (1UL << 0)
 #define PVFS_ATTR_COMMON_GID         (1UL << 1)
 #define PVFS_ATTR_COMMON_PERM        (1UL << 2)
-#define PVFS_ATTR_COMMON_ATIME       (1UL << 3)
-#define PVFS_ATTR_COMMON_CTIME       (1UL << 4)
-#define PVFS_ATTR_COMMON_MTIME       (1UL << 5)
-#define PVFS_ATTR_COMMON_NTIME       (1UL << 6) /* read only */
-#define PVFS_ATTR_COMMON_TYPE        (1UL << 7) /* read only */
-#define PVFS_ATTR_COMMON_ATIME_SET   (1UL << 8)
-#define PVFS_ATTR_COMMON_CTIME_SET   (1UL << 9)
-#define PVFS_ATTR_COMMON_MTIME_SET   (1UL << 10)
-#define PVFS_ATTR_COMMON_NTIME_SET   (1UL << 11)
+#define PVFS_ATTR_COMMON_ATIME       (1UL << 3)  /* set to server local time */
+#define PVFS_ATTR_COMMON_CTIME       (1UL << 4)  /* set to server local time */
+#define PVFS_ATTR_COMMON_MTIME       (1UL << 5)  /* set to server local time */
+#define PVFS_ATTR_COMMON_NTIME       (1UL << 6)  /* read only */
+#define PVFS_ATTR_COMMON_TYPE        (1UL << 7)  /* read only */
+#define PVFS_ATTR_COMMON_ATIME_SET   (1UL << 8)  /* set to time in request */
+#define PVFS_ATTR_COMMON_CTIME_SET   (1UL << 9)  /* set to time in request */
+#define PVFS_ATTR_COMMON_MTIME_SET   (1UL << 10) /* set to time in request */
+#define PVFS_ATTR_COMMON_NTIME_SET   (1UL << 11) /* remove this ?? */
 #define PVFS_ATTR_COMMON_PARENT      (1UL << 12) /* read only */
 #define PVFS_ATTR_COMMON_SID_COUNT   (1UL << 13) /* read only */
 

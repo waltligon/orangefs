@@ -1007,8 +1007,11 @@ static PINT_sm_action crdirent_remote_dir_update(struct PINT_smcb *smcb,
      */
     memset(&tmp_attr, 0, sizeof(PVFS_object_attr));
     tmp_attr.objtype = PVFS_TYPE_DIRECTORY;
-    tmp_attr.mask = PVFS_ATTR_COMMON_CTIME; /* set time to remote server time */
-    tmp_attr.mask |= PVFS_ATTR_DIR_DIRENT_COUNT_INCR; /* increment the dirent count */
+    tmp_attr.handle  = s_op->req->u.crdirent.parent_ref.handle;
+    tmp_attr.mask    = PVFS_ATTR_COMMON_CTIME; /* set time to remote server time */
+    tmp_attr.mask   |= PVFS_ATTR_DIR_DIRENT_COUNT;
+    tmp_attr.mask   |= PVFS_ATTR_DIR_DIRENT_COUNT_INCR; /* increment the dirent count */
+
 
     /* update dirent_count on DIR which sums all dirdata for this dir
      * this is a problem because the dirent_count inthe dir may have
@@ -1042,15 +1045,15 @@ static PINT_sm_action crdirent_remote_dir_update(struct PINT_smcb *smcb,
     gossip_lsdebug(GOSSIP_SERVER_DEBUG, "sid %s\n",
                    PVFS_SID_str(&s_op->req->u.crdirent.parent_ref.sid_array[0]));
 
-    msg_p->msgclass = PVFS_IO_METADATA;
-    msg_p->msgdir = PVFS_IO_WRITE;
-    msg_p->fs_id = s_op->req->u.crdirent.parent_ref.fs_id;
-    msg_p->handle = s_op->req->u.crdirent.parent_ref.handle;
-    msg_p->sid_count = s_op->req->u.crdirent.parent_ref.sid_count;
-    msg_p->sid_index = 0;
-    msg_p->sid_array = s_op->req->u.crdirent.parent_ref.sid_array;
+    msg_p->msgclass   = PVFS_IO_METADATA;
+    msg_p->msgdir     = PVFS_IO_WRITE;
+    msg_p->fs_id      = s_op->req->u.crdirent.parent_ref.fs_id;
+    msg_p->handle     = s_op->req->u.crdirent.parent_ref.handle;
+    msg_p->sid_count  = s_op->req->u.crdirent.parent_ref.sid_count;
+    msg_p->sid_index  = 0;
+    msg_p->sid_array  = s_op->req->u.crdirent.parent_ref.sid_array;
     msg_p->retry_flag = PVFS_MSGPAIR_RETRY;
-    msg_p->comp_fn = NULL;
+    msg_p->comp_fn    = NULL;
 
     gossip_lsdebug(GOSSIP_SERVER_DEBUG,
                  "setting timestamps for directory handle %s SID %s\n",
@@ -1062,7 +1065,7 @@ static PINT_sm_action crdirent_remote_dir_update(struct PINT_smcb *smcb,
                             &s_op->req->u.crdirent.parent_ref.sid_array[0]);
     if (ret)
     {
-        gossip_err("Failed to map dirdata server address\n");
+        gossip_err("Failed to map dir server address\n");
         js_p->error_code = ret;
         return SM_ACTION_COMPLETE;
     }
