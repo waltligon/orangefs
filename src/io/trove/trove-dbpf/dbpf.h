@@ -230,6 +230,24 @@ struct dbpf_keyval_db_entry
     (_size - sizeof(TROVE_handle) - sizeof(char))
 
 /**
+ * This has changed quite a bit in V3
+ * Here is a run-down the keyval entries
+ *
+ * All               Parent               a pa
+ * Metafile          datafile list        a mh
+ * Metafile          distribution         a md
+ * Symlink           link string          a st
+ * Directory/Dirdata dirdata list         a /ddh
+ * Directory/Dirdata bitmap               a /ddb
+ * Dirdata           Dirent               d (entry name)
+ *                   Extended Attributes  x (atribute name)(attribute value)
+ *
+ * All entries with one or more handles in the values have
+ * the handles listed in primary order filloed by SIDs in
+ * the same order.
+ */
+
+/**
  * The keyval database contains attributes for pvfs2 handles
  * (files, directories, symlinks, etc.) that are not considered
  * common attributes.  Each key in the keyval database consists of a

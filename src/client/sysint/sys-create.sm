@@ -175,7 +175,6 @@ PVFS_error PVFS_isys_create(char *object_name,
     PVFS_object_attr *file_attr = NULL;
     PVFS_size default_strip_size = PVFS_DIST_SIMPLE_STRIPE_DEFAULT_STRIP_SIZE;
     struct PVFS_sys_mntent mntent;
-    int32_t meta_sid_count;
 
     gossip_ldebug(GOSSIP_CREATE_DEBUG,
                   "--------------------------------------------\n");
@@ -283,11 +282,10 @@ PVFS_error PVFS_isys_create(char *object_name,
     /* get config for this filesystem */
     server_config = PINT_server_config_mgr_get_config(parent_ref.fs_id);
     fs_config = PINT_config_find_fs_id(server_config, parent_ref.fs_id);
-    meta_sid_count =  fs_config->metadata_replication_factor;
 
     /* save parent reference for later in SM */
     sm_p->parent_ref = parent_ref;
-    file_attr->meta_sid_count = meta_sid_count;
+    file_attr->meta_sid_count = fs_config->metadata_replication_factor;
 
     gossip_ldebug(GOSSIP_CREATE_DEBUG, "meta_sid_count %d\n", file_attr->meta_sid_count);
 
@@ -342,15 +340,12 @@ PVFS_error PVFS_isys_create(char *object_name,
     memset (&file_attr->handle, 0, sizeof(PVFS_OID));
     file_attr->objtype = PVFS_TYPE_METAFILE;
     file_attr->mask |= PVFS_ATTR_COMMON_TYPE;
-    //file_attr->meta_sid_count = meta_sid_count;
-    //file_attr->mask |= PVFS_ATTR_COMMON_SID_COUNT;
     file_attr->owner = credential->userid;
     file_attr->mask |= PVFS_ATTR_COMMON_UID;
     file_attr->group = credential->group_array[0];
     file_attr->mask |= PVFS_ATTR_COMMON_GID;
     file_attr->perms = 0700;
     file_attr->mask |= PVFS_ATTR_COMMON_PERM;
-    //file_attr->meta_sid_count = 1;
     file_attr->mask |= PVFS_ATTR_COMMON_SID_COUNT;
     //file_attr->parent = NULL;
     //file_attr->parent_sids = NULL;
@@ -1336,7 +1331,7 @@ static PINT_sm_action create_create_setup_msgpair(struct PINT_smcb *smcb,
 
     gossip_if(GOSSIP_CREATE_DEBUG)
     {
-        int i = 0, j = 0, metacnt = 0;
+        int i = 0, j = 0, metasidcnt = 0;
         gossip_lsadebug("dfile_array before = (%p)\n",
                    sm_p->u.create.file_attr.u.meta.dfile_array);
 
@@ -1352,15 +1347,15 @@ static PINT_sm_action create_create_setup_msgpair(struct PINT_smcb *smcb,
 
         gossip_lsadebug("DATAFILEs:\n");
 
-        metacnt = sm_p->u.create.file_attr.meta_sid_count;
+        metasidcnt = sm_p->u.create.file_attr.meta_sid_count;
         for (i = 0; i < sm_p->u.create.file_attr.u.meta.dfile_count; i++)
         {
             gossip_lsadebug("\tOID: %s\n",
                          PVFS_OID_str(&sm_p->u.create.file_attr.u.meta.dfile_array[i]));
-            for (j = 0; j < metacnt; j++)
+            for (j = 0; j < metasidcnt; j++)
             {
                 gossip_lsadebug("\tSID: %s\n",
-                         PVFS_SID_str(&sm_p->u.create.file_attr.u.meta.sid_array[i * metacnt + j]));
+                         PVFS_SID_str(&sm_p->u.create.file_attr.u.meta.sid_array[i * metasidcnt + j]));
             }
         }
     }
@@ -1406,29 +1401,6 @@ static PINT_sm_action create_create_setup_msgpair(struct PINT_smcb *smcb,
     msg_p->sid_index = 0;
     msg_p->retry_flag = PVFS_MSGPAIR_RETRY;
     msg_p->comp_fn = create_comp_fn;
-
-    /* we are creating so we need to send attr */
-    /* server will fill in object specific fields */
-    /* already set
-    msg_p->req.u.create.attr.u.meta.dist = sm_p->u.create.dist;
-    msg_p->req.u.create.attr.u.meta.dist_size =
-                                    PINT_DIST_PACK_SIZE(sm_p->u.create.dist);
-    */
-    /* now sending dfiles in file_attr so no need to zero out */
-    #if 0
-    /* prevent encoder from trying to encode fields passed elsewhere */
-    msg_p->req.u.create.attr.u.meta.dfile_count  = 0;
-                                    /* sm_p->u.create.datafile_count; */
-    msg_p->req.u.create.attr.u.meta.sid_count    = 0;
-                                    /* sm_p->u.create.datafile_sid_count; */
-    msg_p->req.u.create.attr.u.meta.size         = 0;
-    msg_p->req.u.create.attr.u.meta.mirror_mode  = 0;
-    #endif
-    /* removed during layout merge */
-#if 0
-    msg_p->req.u.create.attr.u.meta.stuffed      = 0;
-    msg_p->req.u.create.attr.u.meta.stuffed_size = 0;
-#endif
 
     PVFS_debug_servreq_create(GOSSIP_CREATE_DEBUG, &(msg_p->req));
 

@@ -114,15 +114,15 @@ typedef uint64_t PVFS_object_attrmask;
 #define PVFS_ATTR_COMMON_UID         (1UL << 0)
 #define PVFS_ATTR_COMMON_GID         (1UL << 1)
 #define PVFS_ATTR_COMMON_PERM        (1UL << 2)
-#define PVFS_ATTR_COMMON_ATIME       (1UL << 3)
-#define PVFS_ATTR_COMMON_CTIME       (1UL << 4)
-#define PVFS_ATTR_COMMON_MTIME       (1UL << 5)
-#define PVFS_ATTR_COMMON_NTIME       (1UL << 6) /* read only */
-#define PVFS_ATTR_COMMON_TYPE        (1UL << 7) /* read only */
-#define PVFS_ATTR_COMMON_ATIME_SET   (1UL << 8)
-#define PVFS_ATTR_COMMON_CTIME_SET   (1UL << 9)
-#define PVFS_ATTR_COMMON_MTIME_SET   (1UL << 10)
-#define PVFS_ATTR_COMMON_NTIME_SET   (1UL << 11)
+#define PVFS_ATTR_COMMON_ATIME       (1UL << 3)  /* set to server local time */
+#define PVFS_ATTR_COMMON_CTIME       (1UL << 4)  /* set to server local time */
+#define PVFS_ATTR_COMMON_MTIME       (1UL << 5)  /* set to server local time */
+#define PVFS_ATTR_COMMON_NTIME       (1UL << 6)  /* read only */
+#define PVFS_ATTR_COMMON_TYPE        (1UL << 7)  /* read only */
+#define PVFS_ATTR_COMMON_ATIME_SET   (1UL << 8)  /* set to time in request */
+#define PVFS_ATTR_COMMON_CTIME_SET   (1UL << 9)  /* set to time in request */
+#define PVFS_ATTR_COMMON_MTIME_SET   (1UL << 10) /* set to time in request */
+#define PVFS_ATTR_COMMON_NTIME_SET   (1UL << 11) /* remove this ?? */
 #define PVFS_ATTR_COMMON_PARENT      (1UL << 12) /* read only */
 #define PVFS_ATTR_COMMON_SID_COUNT   (1UL << 13) /* read only */
 
@@ -1046,16 +1046,43 @@ static inline void encode_PVFS_dirdata_attr(char **pptr,
     }                                                                         
     align8(pptr);                                                             
 
-    for (index_i = 0; index_i < (x)->dist_dir_attr.dirdata_count; index_i++)  
-    {                                                                         
-        encode_PVFS_handle(pptr, &(x)->dirdata_handles[index_i]);             
-    }                                                                         
+    if (((x)->dirdata_handles == NULL) ||
+        PVFS_OID_EQ((x)->dirdata_handles, &PVFS_HANDLE_NULL))
+    {
+        /* must deal with NULL handle and SIDs
+         * This must be revisited. 
+         * Another option might be PVFS_HANDLE_HIGH which would
+         * differentiate the root dir's NULL parent from one that is missing.
+         */
+        PVFS_OID nulloid = PVFS_HANDLE_NULL;
+        encode_PVFS_handle(pptr, &nulloid);
+        gossip_ldebug(GOSSIP_ENDECODE_DEBUG,
+                      "encode NULL dirdata_handles, offset: %ld\n", *pptr-gpptr);
+    }
+    else
+    {
+        for (index_i = 0; index_i < (x)->dist_dir_attr.dirdata_count; index_i++)  
+        {                                                                         
+            encode_PVFS_handle(pptr, &(x)->dirdata_handles[index_i]);             
+        }                                                                         
 
-    for (index_i = 0; index_i < (x)->dist_dir_attr.dirdata_count *            
-                                (x)->dist_dir_attr.sid_count; index_i++)      
-    {                                                                         
-        encode_PVFS_SID(pptr, &(x)->dirdata_sids[index_i]);                   
-    }                                                                         
+        if (((x)->dirdata_sids == NULL) ||
+            PVFS_SID_EQ((x)->dirdata_sids, &PVFS_SID_NULL))
+        {
+            /* This is a problem an OID with no SID
+             * not sure how to recover from this
+             */
+            gossip_lerr("Attr has dirdata handles but no SIDS!!!\n");
+        }
+        else
+        {
+            for (index_i = 0; index_i < (x)->dist_dir_attr.dirdata_count *            
+                                        (x)->dist_dir_attr.sid_count; index_i++)      
+            {                                                                         
+                encode_PVFS_SID(pptr, &(x)->dirdata_sids[index_i]);                   
+            }                                                                         
+        }
+    }
 }
 
 /* This decodes OIDs and SIDs into a contiguous array to make it easier
@@ -1088,16 +1115,26 @@ static inline void decode_PVFS_dirdata_attr(char **pptr,
     (x)->dirdata_sids =                                                       
          (PVFS_SID *)&(x)->dirdata_handles[(x)->dist_dir_attr.dirdata_count]; 
 
-    for(index_i = 0; index_i < (x)->dist_dir_attr.dirdata_count; index_i++)   
-    {                                                                         
-        decode_PVFS_handle(pptr, &(x)->dirdata_handles[index_i]);             
-    }                                                                         
+    /* check for NULL handles */
+    decode_PVFS_handle(pptr, &(x)->dirdata_handles[0]);             
+    if (PVFS_OID_NE((x)->dirdata_handles, &PVFS_HANDLE_NULL))
+    {
+        for(index_i = 1; index_i < (x)->dist_dir_attr.dirdata_count; index_i++)   
+        {                                                                         
+            decode_PVFS_handle(pptr, &(x)->dirdata_handles[index_i]);             
+        }                                                                         
 
-    for(index_i = 0; index_i < (x)->dist_dir_attr.dirdata_count *             
-                               (x)->dist_dir_attr.sid_count; index_i++)       
-    {                                                                         
-        decode_PVFS_SID(pptr, &(x)->dirdata_sids[index_i]);                   
-    }                                                                         
+        /* if we have OIDs but no SIDs that's really bad.  The sending
+         * party should have registered an error.  We will just let this
+         * fail.
+         */
+        for(index_i = 0; index_i < (x)->dist_dir_attr.dirdata_count *             
+                                   (x)->dist_dir_attr.sid_count; index_i++)       
+        {                                                                         
+            decode_PVFS_SID(pptr, &(x)->dirdata_sids[index_i]);                   
+        }                                                                         
+    }
+    /* Attr did not have dirdata_handles so skip it */
 }
 
 #define defree_PVFS_dirdata_attr(x)     \

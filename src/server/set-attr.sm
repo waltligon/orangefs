@@ -199,7 +199,6 @@ static PINT_sm_action setattr_verify_attribs(struct PINT_smcb *smcb,
     PVFS_uid uid;
     uint32_t num_groups;
     PVFS_gid group_array[PVFS_REQ_LIMIT_GROUPS];
-    char ostr[32], gstr[32];
 
     PVFS_debug_servreq_setattr(GOSSIP_SETATTR_DEBUG, (s_op->req));
 
@@ -221,43 +220,49 @@ static PINT_sm_action setattr_verify_attribs(struct PINT_smcb *smcb,
 
     PINT_perf_count(PINT_server_pc, PINT_PERF_SETATTR, 1, PINT_PERF_ADD);
 
-    /* debug request attrs */
-    if (req_a_p->mask & PVFS_ATTR_COMMON_UID)
+    /* debug request attrs - this is all debug code */
+    gossip_if(GOSSIP_SETATTR_DEBUG)
     {
-        if (req_a_p->owner == PVFS_UID_MAX)
+        char ostr[32], gstr[32];
+        if (req_a_p->mask & PVFS_ATTR_COMMON_UID)
         {
-            strcpy(ostr, "(mapped)");
+            if (req_a_p->owner == PVFS_UID_MAX)
+            {
+                strcpy(ostr, "(mapped)");
+            }
+            else
+            {
+                snprintf(ostr, sizeof(ostr), "%d", req_a_p->owner);
+                ostr[sizeof(ostr)-1] = '\0';
+            }
         }
         else
         {
-            snprintf(ostr, sizeof(ostr), "%d", req_a_p->owner);
-            ostr[sizeof(ostr)-1] = '\0';
+            strcpy(ostr, "(none)");
         }
-    }
-    else
-    {
-        strcpy(ostr, "(none)");
-    }
-    if (req_a_p->mask & PVFS_ATTR_COMMON_GID)
-    {
-        if (req_a_p->group == PVFS_GID_MAX)
+        if (req_a_p->mask & PVFS_ATTR_COMMON_GID)
         {
-            strcpy(gstr, "(mapped)");
+            if (req_a_p->group == PVFS_GID_MAX)
+            {
+                strcpy(gstr, "(mapped)");
+            }
+            else
+                {
+                snprintf(gstr, sizeof(gstr), "%d", req_a_p->group);
+                gstr[sizeof(gstr)-1] = '\0';
+            }
         }
         else
         {
-            snprintf(gstr, sizeof(gstr), "%d", req_a_p->group);
-            gstr[sizeof(gstr)-1] = '\0';
+            strcpy(gstr, "(none)");
         }
+        gossip_lsadebug("attrs read from request:\n\t"
+            "\t\t\t[owner = %s, group = %s, perms = %o, type = %d]\n", ostr, gstr, 
+            (req_a_p->mask & PVFS_ATTR_COMMON_PERM) ? req_a_p->perms : -1,
+            (req_a_p->mask & PVFS_ATTR_COMMON_TYPE) ? req_a_p->objtype : -1);
     }
-    else
-    {
-        strcpy(gstr, "(none)");
-    }
-    gossip_lsdebug(GOSSIP_SETATTR_DEBUG, "attrs read from request:\n\t"
-        "\t\t\t[owner = %s, group = %s, perms = %o, type = %d]\n", ostr, gstr, 
-        (req_a_p->mask & PVFS_ATTR_COMMON_PERM) ? req_a_p->perms : -1,
-        (req_a_p->mask & PVFS_ATTR_COMMON_TYPE) ? req_a_p->objtype : -1);
+    gossip_end;
+    /* end of debug code */
 
     /*
      * here we're enforcing that no one can change the type of the

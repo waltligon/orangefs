@@ -23,6 +23,7 @@
 #include "bmi.h"
 #include "bmi-method-support.h"
 #include "bmi-method-callback.h"
+//#include "bmi_tcp/bmi-tcp-addressing.h"
 #include "gossip.h"
 #include "reference-list.h"
 #include "op-list.h"
@@ -1377,6 +1378,10 @@ const char *BMI_addr_rev_lookup_unexpected(BMI_addr_t addr)
     {
         return("UNKNOWN");
     }
+
+    // Assumes TCP - apparently is always set to -1
+    //gossip_ladebug("PORT: %d\n",
+    //               ((struct tcp_addr *)tmp_ref->method_addr->method_data)->port);
 
     return(tmp_ref->interface->rev_lookup_unexpected(tmp_ref->method_addr));
 }

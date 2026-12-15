@@ -435,7 +435,7 @@ struct PINT_client_readdir_sm
 {
     PVFS_ds_position pos_token;         /* in/out parameter */
     int dirent_limit;                   /* input parameter */
-    int32_t meta_sid_count;             /* input parameter */
+    int32_t metasidcnt;                 /* input parameter */
     int dirdata_index;                  /* in/out parameter */
     PVFS_sysresp_readdir *readdir_resp; /* in/out parameter*/
 
