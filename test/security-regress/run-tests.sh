@@ -37,5 +37,17 @@ if [ -f "$OBJ/src/common/security/seccache-server.o" ]; then
 else
   echo "== seccache-test skipped (server security caches not built)"
 fi
+# crypto-agile signature envelope and kid key ring (stand-alone, OpenSSL only)
+SEC="$OBJ/src/common/security"
+if [ -f "$SEC/pint-crypto-agile.c" ]; then
+  echo "== crypto-agile-test ($OBJ)"
+  $CC -g -O1 -Wall -Wextra -Wno-unused-parameter -I"$SEC" \
+      "$HERE/crypto-agile-test.c" "$SEC/pint-crypto-agile.c" \
+      "$SEC/pint-keyring.c" -o "$OUT/crypto-agile-test" \
+      -lcrypto -lpthread || exit 2
+  "$OUT/crypto-agile-test" || rc=1
+else
+  echo "== crypto-agile-test skipped (tree has no pint-crypto-agile.c)"
+fi
 rm -rf "$OUT"
 exit $rc
