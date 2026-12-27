@@ -1,0 +1,35 @@
+Security regression tests (2.10.x hardening)
+============================================
+
+These tests cover the fixes on the security/2.10-critical-hardening branch.
+They build against an already configured and built in-tree OrangeFS build
+directory; nothing is installed.
+
+  run-tests.sh <build-dir>
+      wire-decode-test  - hand-written PVFS_certificate / PVFS_capability /
+                          PVFS_credential encoders are byte-identical to the
+                          generic endecode macros; valid structures round-trip;
+                          oversized counts, truncated buffers and unterminated
+                          strings are rejected without reading past the buffer
+                          (each message sits against a PROT_NONE guard page);
+                          tampered GETATTR requests fail in PINT_decode with
+                          -PVFS_EPROTO (credential groups, capability handles,
+                          hint count).
+      seccache-test     - server credential, capability and certificate caches
+                          only hit for byte-identical objects (only built when
+                          the server security caches are, i.e. key/cert
+                          builds).
+      On an unpatched tree only the message-level wire checks are compiled
+      (-DLEGACY_TREE), which is how the pre-fix crash is reproduced.
+
+  setparam-it.sh <build-dir> <tcp-port>
+      Starts one local server from a default (no-security) build and checks
+      that a non-root client is denied every state-changing mgmt_setparam
+      (TurnOffTimeouts, debug mask, server mode, drop caches) while
+      pvfs2-ping still works and root is allowed.  Needs passwordless sudo
+      for the root cases.  The stock admin tools do not report per-server
+      setparam errors, so outcomes are read from the server log.
+
+Example:
+  ./prepare && ./configure --enable-security-key && make
+  test/security-regress/run-tests.sh .
