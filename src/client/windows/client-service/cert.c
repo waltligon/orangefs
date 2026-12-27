@@ -15,8 +15,9 @@
 #include <Windows.h>
 #include <Userenv.h>
 #include <stdio.h>
+#include <string.h>
+#include <ctype.h>
 
-#include <crypto/x509.h>
 #include <openssl/ssl.h>
 #include <openssl/bio.h>
 #include <openssl/pem.h>
@@ -41,10 +42,9 @@ static CRYPTO_RWLOCK* rwlock = NULL;
 /* initialize OpenSSL */
 void openssl_init()
 {
-    SSL_library_init();
-    SSL_load_error_strings();
-    ERR_load_BIO_strings();
-    OpenSSL_add_all_algorithms();
+    /* OpenSSL 1.1.0+ initializes itself; load error strings explicitly */
+    OPENSSL_init_ssl(OPENSSL_INIT_LOAD_SSL_STRINGS | 
+                     OPENSSL_INIT_LOAD_CRYPTO_STRINGS, NULL);
 }
 
 /* cleanup OpenSSL */
@@ -53,9 +53,9 @@ void openssl_cleanup()
     if (rwlock) {
         CRYPTO_THREAD_lock_free(rwlock);
     }
-    CRYPTO_cleanup_all_ex_data();
-    ERR_free_strings();
-    ERR_remove_state(0);
+    /* OpenSSL 1.1.0+ frees its global state at process exit; only the
+       thread error queue needs explicit release here */
+    OPENSSL_thread_stop();
 }
 
 static void lock_init(void)
@@ -188,14 +188,15 @@ static int verify_callback(int ok, X509_STORE_CTX *ctx)
     PVFS_uid uid;
     PVFS_gid gid;
     char error_msg[256];
+    char policy_buf[64];
     int ret;
 
     /* prior verifies have succeeded */
     if (ok == 1) 
     {
         /* parse the credential string uid/gid from the policy */
-        xs = ctx->current_cert;
-        if (xs->ex_flags & EXFLAG_PROXY)
+        xs = X509_STORE_CTX_get_current_cert(ctx);
+        if (xs != NULL && (X509_get_extension_flags(xs) & EXFLAG_PROXY))
         {
             /* get Windows username for error logging */
             user_name = (char *) X509_STORE_CTX_get_ex_data(ctx, 
@@ -205,9 +206,19 @@ static int verify_callback(int ok, X509_STORE_CTX *ctx)
             pci = (PROXY_CERT_INFO_EXTENSION *) 
                     X509_get_ext_d2i(xs, NID_proxyCertInfo, NULL, NULL);
 
-            if (pci->proxyPolicy->policy != NULL && pci->proxyPolicy->policy->length > 0)
+            if (pci != NULL && pci->proxyPolicy != NULL &&
+                pci->proxyPolicy->policy != NULL &&
+                ASN1_STRING_length(pci->proxyPolicy->policy) > 0 &&
+                ASN1_STRING_length(pci->proxyPolicy->policy) < 
+                    (int) sizeof(policy_buf))
             {
-                credstr = (char *) pci->proxyPolicy->policy->data;
+                /* policy data is not NUL-terminated: copy it bounded */
+                memcpy(policy_buf, 
+                       ASN1_STRING_get0_data(pci->proxyPolicy->policy),
+                       ASN1_STRING_length(pci->proxyPolicy->policy));
+                policy_buf[ASN1_STRING_length(pci->proxyPolicy->policy)] = 
+                    '\0';
+                credstr = policy_buf;
                 credential = (PVFS_credential *) X509_STORE_CTX_get_ex_data(
                     ctx, get_proxy_auth_ex_data_cred());
                 ret = parse_credential(credstr, &uid, &gid);
@@ -234,7 +245,10 @@ static int verify_callback(int ok, X509_STORE_CTX *ctx)
                 ok = 0;
             }            
 
-            PROXY_CERT_INFO_EXTENSION_free(pci);
+            if (pci != NULL)
+            {
+                PROXY_CERT_INFO_EXTENSION_free(pci);
+            }
         }
     }
     
@@ -285,7 +299,7 @@ static unsigned long verify_cert(char *user_name,
     }
 
     /* set up verify callback */
-    save_verify_cb = ctx->verify_cb;
+    save_verify_cb = X509_STORE_CTX_get_verify_cb(ctx);
     X509_STORE_CTX_set_verify_cb(ctx, verify_callback);
     X509_STORE_CTX_set_ex_data(ctx, get_proxy_auth_ex_data_cred(), credential);
     X509_STORE_CTX_set_ex_data(ctx, get_proxy_auth_ex_data_user_name(), user_name);
@@ -301,11 +315,12 @@ verify_cert_exit:
 
     /* print error... for non-verify errors, get_cert_credential
        will print errors */
-    if (verify_flag && ret == OPENSSL_CERT_ERROR && ctx->error != 0)
+    if (verify_flag && ret == OPENSSL_CERT_ERROR && 
+        X509_STORE_CTX_get_error(ctx) != X509_V_OK)
     {
         _snprintf(error_msg, sizeof(error_msg), "User %s: proxy certificate "
             "verification error: %s", user_name, 
-            X509_verify_cert_error_string(ctx->error));
+            X509_verify_cert_error_string(X509_STORE_CTX_get_error(ctx)));
         report_error(error_msg, -PVFS_ESECURITY);
     }
 

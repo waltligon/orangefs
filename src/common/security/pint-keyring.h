@@ -10,7 +10,8 @@
  * it, then retire or revoke the old kid.  Revoked kids are rejected even if
  * the key is also presented in some other way (e.g. a legacy lookup).
  *
- * Depends only on OpenSSL, pthreads and libc.
+ * Depends only on OpenSSL, libc and pthreads (Win32 critical
+ * sections on Windows).
  */
 #ifndef PINT_KEYRING_H
 #define PINT_KEYRING_H

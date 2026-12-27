@@ -59,6 +59,9 @@ typedef struct
     int security_timeout;
     char key_file[MAX_PATH];
     void *private_key;
+    /* credential signature algorithm name ("auto" or empty: from key
+       type; see PINT_sig_alg_from_name) */
+    char signing_alg[32];
     char cert_dir_prefix[MAX_PATH];
     char ca_file[MAX_PATH];
     /* LDAP_OPTIONS ldap; */

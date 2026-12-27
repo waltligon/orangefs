@@ -8,7 +8,26 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#ifdef _WIN32
+/* Windows client: no pthreads; use a CRITICAL_SECTION */
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+typedef CRITICAL_SECTION keyring_mutex_t;
+#define keyring_mutex_init(m)    InitializeCriticalSection(m)
+#define keyring_mutex_destroy(m) DeleteCriticalSection(m)
+#define keyring_mutex_lock(m)    EnterCriticalSection(m)
+#define keyring_mutex_unlock(m)  LeaveCriticalSection(m)
+#define strdup _strdup
+#else
 #include <pthread.h>
+typedef pthread_mutex_t keyring_mutex_t;
+#define keyring_mutex_init(m)    pthread_mutex_init((m), NULL)
+#define keyring_mutex_destroy(m) pthread_mutex_destroy(m)
+#define keyring_mutex_lock(m)    pthread_mutex_lock(m)
+#define keyring_mutex_unlock(m)  pthread_mutex_unlock(m)
+#endif
 
 #include <openssl/evp.h>
 
@@ -24,7 +43,7 @@ typedef struct
 
 struct PINT_keyring
 {
-    pthread_mutex_t lock;
+    keyring_mutex_t lock;
     keyring_entry *entries;
     int count;
     int alloc;
@@ -35,7 +54,7 @@ PINT_keyring *PINT_keyring_new(void)
     PINT_keyring *ring = calloc(1, sizeof(*ring));
     if (ring)
     {
-        pthread_mutex_init(&ring->lock, NULL);
+        keyring_mutex_init(&ring->lock);
     }
     return ring;
 }
@@ -53,7 +72,7 @@ void PINT_keyring_free(PINT_keyring *ring)
         EVP_PKEY_free(ring->entries[i].key);
     }
     free(ring->entries);
-    pthread_mutex_destroy(&ring->lock);
+    keyring_mutex_destroy(&ring->lock);
     free(ring);
 }
 
@@ -117,7 +136,7 @@ int PINT_keyring_add(PINT_keyring *ring, const char *issuer, EVP_PKEY *key)
         }
     }
 
-    pthread_mutex_lock(&ring->lock);
+    keyring_mutex_lock(&ring->lock);
     e = find(ring, kid);
     if (e && e->key)
     {
@@ -131,7 +150,7 @@ int PINT_keyring_add(PINT_keyring *ring, const char *issuer, EVP_PKEY *key)
         {
             ret = PINT_SIG_EISSUER;
         }
-        pthread_mutex_unlock(&ring->lock);
+        keyring_mutex_unlock(&ring->lock);
         free(iss);
         return ret;
     }
@@ -140,7 +159,7 @@ int PINT_keyring_add(PINT_keyring *ring, const char *issuer, EVP_PKEY *key)
         e = append(ring);
         if (e == NULL)
         {
-            pthread_mutex_unlock(&ring->lock);
+            keyring_mutex_unlock(&ring->lock);
             free(iss);
             return PINT_SIG_ENOMEM;
         }
@@ -150,7 +169,7 @@ int PINT_keyring_add(PINT_keyring *ring, const char *issuer, EVP_PKEY *key)
     EVP_PKEY_up_ref(key);
     e->key = key;
     e->issuer = iss;
-    pthread_mutex_unlock(&ring->lock);
+    keyring_mutex_unlock(&ring->lock);
     return PINT_SIG_OK;
 }
 
@@ -162,20 +181,20 @@ int PINT_keyring_revoke(PINT_keyring *ring,
     {
         return PINT_SIG_EINVAL;
     }
-    pthread_mutex_lock(&ring->lock);
+    keyring_mutex_lock(&ring->lock);
     e = find(ring, kid);
     if (e == NULL)
     {
         e = append(ring);
         if (e == NULL)
         {
-            pthread_mutex_unlock(&ring->lock);
+            keyring_mutex_unlock(&ring->lock);
             return PINT_SIG_ENOMEM;
         }
         memcpy(e->kid, kid, PINT_SIG_KID_LEN);
     }
     e->revoked = 1;
-    pthread_mutex_unlock(&ring->lock);
+    keyring_mutex_unlock(&ring->lock);
     return PINT_SIG_OK;
 }
 
@@ -235,10 +254,10 @@ int PINT_keyring_is_revoked(PINT_keyring *ring,
     {
         return 0;
     }
-    pthread_mutex_lock(&ring->lock);
+    keyring_mutex_lock(&ring->lock);
     e = find(ring, kid);
     r = e ? e->revoked : 0;
-    pthread_mutex_unlock(&ring->lock);
+    keyring_mutex_unlock(&ring->lock);
     return r;
 }
 
@@ -261,7 +280,7 @@ EVP_PKEY *PINT_keyring_lookup(PINT_keyring *ring,
     {
         return NULL;
     }
-    pthread_mutex_lock(&ring->lock);
+    keyring_mutex_lock(&ring->lock);
     e = find(ring, kid);
     if (e && e->key)
     {
@@ -275,7 +294,7 @@ EVP_PKEY *PINT_keyring_lookup(PINT_keyring *ring,
             *revoked = e->revoked;
         }
     }
-    pthread_mutex_unlock(&ring->lock);
+    keyring_mutex_unlock(&ring->lock);
     /* keys are only released by PINT_keyring_free */
     return key;
 }
@@ -290,7 +309,7 @@ EVP_PKEY *PINT_keyring_by_issuer(PINT_keyring *ring, const char *issuer,
     {
         return NULL;
     }
-    pthread_mutex_lock(&ring->lock);
+    keyring_mutex_lock(&ring->lock);
     for (i = 0; i < ring->count; i++)
     {
         keyring_entry *e = &ring->entries[i];
@@ -304,7 +323,7 @@ EVP_PKEY *PINT_keyring_by_issuer(PINT_keyring *ring, const char *issuer,
             }
         }
     }
-    pthread_mutex_unlock(&ring->lock);
+    keyring_mutex_unlock(&ring->lock);
     return key;
 }
 
@@ -315,7 +334,7 @@ int PINT_keyring_count(PINT_keyring *ring)
     {
         return 0;
     }
-    pthread_mutex_lock(&ring->lock);
+    keyring_mutex_lock(&ring->lock);
     for (i = 0; i < ring->count; i++)
     {
         if (ring->entries[i].key)
@@ -323,7 +342,7 @@ int PINT_keyring_count(PINT_keyring *ring)
             n++;
         }
     }
-    pthread_mutex_unlock(&ring->lock);
+    keyring_mutex_unlock(&ring->lock);
     return n;
 }
 

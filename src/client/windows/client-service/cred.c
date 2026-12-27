@@ -11,12 +11,16 @@
 #include <stdlib.h>
 #include <time.h>
 
-#include <crypto/evp.h>
+#include <errno.h>
+#include <string.h>
+
+#include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 
 #include "pint-util.h"
+#include "pint-crypto-agile.h"
 
 #include "client-service.h"
 #include "cred.h"
@@ -35,101 +39,172 @@ int get_system_credential(PVFS_credential *credential)
     return ret;
 }
 
-/* sign credential using specified PEM private key file */
+/* choose the credential signature algorithm for a key: the configured
+   "signing-alg" option, else $PVFS2_SIGNING_ALG, else derived from the
+   key type (Ed25519, ECDSA P-256/P-384, RSA-PSS for RSA >= 2048 bits).
+   Legacy RSA PKCS#1 v1.5 / SHA-1 is used only when explicitly requested
+   ("legacy-rsa-sha1") and the server must run with LegacyCryptoCompat. */
+static int select_signing_alg(EVP_PKEY *privkey)
+{
+    const char *name = NULL;
+    int preferred = 0, alg;
+    char errbuf[160];
+
+    if (goptions->signing_alg[0] != '\0')
+    {
+        name = goptions->signing_alg;
+    }
+    else
+    {
+        name = getenv("PVFS2_SIGNING_ALG");
+    }
+
+    if (name != NULL && name[0] != '\0' && _stricmp(name, "auto") != 0)
+    {
+        preferred = PINT_sig_alg_from_name(name);
+        if (preferred <= 0)
+        {
+            _snprintf(errbuf, sizeof(errbuf), "Credential signing error: "
+                "unknown signature algorithm '%s'", name);
+            report_error(errbuf, -PVFS_EINVAL);
+            return -PVFS_EINVAL;
+        }
+    }
+
+    alg = PINT_sig_alg_for_key(privkey, preferred);
+    if (alg <= 0)
+    {
+        _snprintf(errbuf, sizeof(errbuf), "Credential signing error: key "
+            "cannot sign with %s: %s", 
+            preferred ? PINT_sig_alg_name(preferred) : 
+                        "a modern algorithm (RSA keys must be >= 2048 bits)",
+            PINT_sig_strerror(alg));
+        report_error(errbuf, -PVFS_ESECURITY);
+        return -PVFS_ESECURITY;
+    }
+
+    return alg;
+}
+
+/* load a PEM private key through a BIO (avoids handing a CRT FILE *
+   across the OpenSSL boundary, which needs applink with DLL builds) */
+EVP_PKEY *load_private_key(const char *key_file)
+{
+    BIO *bio;
+    EVP_PKEY *privkey;
+
+    bio = BIO_new_file(key_file, "rb");
+    if (bio == NULL)
+    {
+        return NULL;
+    }
+    privkey = PEM_read_bio_PrivateKey(bio, NULL, NULL, NULL);
+    BIO_free(bio);
+
+    return privkey;
+}
+
+/* sign credential using specified PEM private key file; the signature
+   is a crypto-agile "OFS" v1 envelope (see pint-crypto-agile.h) */
 int sign_credential(const char *key_file, 
                     PVFS_credential *cred)
 {
-    FILE *fkey;
-    EVP_PKEY *privkey;
+    EVP_PKEY *privkey = NULL;
     BOOL key_flag = FALSE;
-    const EVP_MD *md;
-    EVP_MD_CTX *mdctx;
-    int ret = 0, err;
+    PINT_sig_seg segs[5];
+    int nsegs = 0, alg;
+    uint32_t sig_len = 0;
+    int ret = 0;
+    char errbuf[160];
 
     client_debug("    sign_credential: enter\n");
 
-    if (key_file == NULL || cred == NULL)
+    if (cred == NULL ||
+        (key_file == NULL && goptions->security_mode != SECURITY_MODE_KEY))
     {
         report_error("Credential signing error: ", -PVFS_EINVAL);
         return -PVFS_EINVAL;
     }
 
-    if (goptions->security_mode == SECURITY_MODE_KEY)
+    if (goptions->security_mode == SECURITY_MODE_KEY &&
+        goptions->private_key != NULL)
     {
+        /* key cached at startup -- owned by goptions, not freed here */
         privkey = (EVP_PKEY *) goptions->private_key;
     }
     else
     {
         /* read in client private key */
-        fkey = fopen(key_file, "r");
-        if (fkey == NULL)
-        {
-            err = errno;
-            report_error("Credential signing error (key): ", 
-                -PVFS_errno_to_error(err));
-            return err;
-        }
-
-        privkey = PEM_read_PrivateKey(fkey, NULL, NULL, NULL);
-
-        fclose(fkey);
-
+        privkey = load_private_key(key_file);
         if (privkey == NULL)
         {
-            report_error("Credential signing error:", -PVFS_ESECURITY);
+            report_error("Credential signing error (key): ", -PVFS_ESECURITY);
             return -PVFS_ESECURITY;
         }
 
         key_flag = TRUE;
     }
 
-    /* sign credential using private key */
-    cred->signature = (PVFS_signature) malloc(EVP_PKEY_size(privkey));
+    alg = select_signing_alg(privkey);
+    if (alg <= 0)
+    {
+        ret = alg;
+        goto sign_credential_exit;
+    }
+
+    /* the envelope never exceeds the protocol signature limit */
+    cred->signature = (PVFS_signature) malloc(PVFS_REQ_LIMIT_SIGNATURE);
     if (cred->signature == NULL)
     {
         report_error("Credential signing error: ", -PVFS_ENOMEM);
-        if (key_flag)
-        {
-            EVP_PKEY_free(privkey);
-        }
-        return -PVFS_ENOMEM;
+        ret = -PVFS_ENOMEM;
+        goto sign_credential_exit;
     }
 
-    md = EVP_sha1();
-    mdctx = EVP_MD_CTX_new();
-
-    ret = EVP_SignInit_ex(mdctx, md, NULL);
-    ret &= EVP_SignUpdate(mdctx, &cred->userid, sizeof(PVFS_uid));
-    ret &= EVP_SignUpdate(mdctx, &cred->num_groups, sizeof(uint32_t));
-    ret &= EVP_SignUpdate(mdctx, cred->group_array, 
-                          cred->num_groups * sizeof(PVFS_gid));
-    ret &= EVP_SignUpdate(mdctx, cred->issuer, 
-                          strlen(cred->issuer) * sizeof(char));
-    ret &= EVP_SignUpdate(mdctx, &cred->timeout, sizeof(PVFS_time));
-    if (!ret)
+    /* signed fields, in the historical order (matches pvfs2-gencred and
+       PINT_verify_credential on the server) */
+    segs[nsegs].base = &cred->userid;
+    segs[nsegs++].len = sizeof(PVFS_uid);
+    segs[nsegs].base = &cred->num_groups;
+    segs[nsegs++].len = sizeof(uint32_t);
+    if (cred->num_groups)
     {
-        ret = -PVFS_ESECURITY;
-        goto sign_credential_error;
+        segs[nsegs].base = cred->group_array;
+        segs[nsegs++].len = cred->num_groups * sizeof(PVFS_gid);
     }
-    ret = EVP_SignFinal(mdctx, cred->signature, &cred->sig_size, privkey);
-    if (!ret)
+    if (cred->issuer)
     {
+        segs[nsegs].base = cred->issuer;
+        segs[nsegs++].len = strlen(cred->issuer);
+    }
+    segs[nsegs].base = &cred->timeout;
+    segs[nsegs++].len = sizeof(PVFS_time);
+
+    ret = PINT_sig_sign(PINT_SIG_CTX_CREDENTIAL, alg, privkey, segs, nsegs,
+                        (unsigned char *) cred->signature,
+                        PVFS_REQ_LIMIT_SIGNATURE, &sig_len);
+    if (ret != PINT_SIG_OK)
+    {
+        _snprintf(errbuf, sizeof(errbuf), "Credential signing error: %s "
+            "signing failed: %s", PINT_sig_alg_name(alg), 
+            PINT_sig_strerror(ret));
+        report_error(errbuf, -PVFS_ESECURITY);
+        ERR_clear_error();
+        free(cred->signature);
+        cred->signature = NULL;
+        cred->sig_size = 0;
         ret = -PVFS_ESECURITY;
-        goto sign_credential_error;
+        goto sign_credential_exit;
     }
 
+    cred->sig_size = sig_len;
     ret = 0;
 
-    goto sign_credential_exit;
-
-sign_credential_error:
-
-    report_error("Credential signing error: ", -PVFS_ESECURITY);
-    free(cred->signature);
+    client_debug("    sign_credential: signed with %s (%u bytes)\n",
+                 PINT_sig_alg_name(alg), (unsigned) sig_len);
 
 sign_credential_exit:
 
-    EVP_MD_CTX_free(mdctx);
     if (key_flag)
     {
         EVP_PKEY_free(privkey);

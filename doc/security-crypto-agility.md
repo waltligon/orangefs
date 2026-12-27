@@ -85,6 +85,26 @@ mode) or the user key (certificate mode).  `-a <alg>` or the
 `PVFS2_SIGNING_ALG` environment variable selects one explicitly, e.g.
 `legacy-rsa-sha1` to talk to servers that predate the envelope.
 
+### Windows client
+
+The Windows client service (`src/client/windows/client-service`) signs
+credentials with the same envelope, through `pint-crypto-agile` built into
+the `security` library project.  The algorithm comes from the
+`signing-alg` configuration option, else `PVFS2_SIGNING_ALG`, else the key
+type (Ed25519, ECDSA P-256/P-384, RSA-PSS for RSA keys of 2048 bits or
+more).  `legacy-rsa-sha1` is used only when named explicitly.
+
+Key and certificate security modes are currently disabled in the Windows
+client configuration (the `security-mode`, `key-file`, `signing-alg` and
+related keywords sit in a disabled block in `config.c`), so it runs in
+default mode with unsigned credentials, which default-mode servers accept.
+Re-enabling those keywords is enough to sign with the envelope.
+
+Building needs OpenSSL 1.1.1 or later (3.x recommended).  All Visual Studio
+2022 configurations of `client-service` link `libcrypto_static.lib`,
+`libssl_static.lib` and `crypt32.lib`; static linking also avoids passing
+C runtime `FILE` pointers across a DLL boundary.
+
 ## Key rotation
 
 1. Generate the new key and add it to every KeyStore next to the old one

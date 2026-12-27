@@ -24,6 +24,7 @@
 #include "config.h"
 #include "user-cache.h"
 #include "cred.h"
+#include "pint-crypto-agile.h"
 
 extern struct qhash_table user_cache;
 
@@ -61,6 +62,7 @@ static KEYWORD_CB(debug);
 /*
 static KEYWORD_CB(security_mode);
 static KEYWORD_CB(key_file);
+static KEYWORD_CB(signing_alg);
 static KEYWORD_CB(security_timeout);
 static KEYWORD_CB(cert_security);
  static KEYWORD_CB(ldap); */
@@ -80,6 +82,7 @@ CONFIG_KEYWORD_DEF config_keyword_defs[] =
     { "debug-file", 1, 1, keyword_cb_debug },
 /*
     { "security-mode", 1, 1, keyword_cb_security_mode },
+    { "signing-alg", 1, 1, keyword_cb_signing_alg },
     { "key-file", 1, 1, keyword_cb_key_file },
     { "security-timeout", 1, 1, keyword_cb_security_timeout },
     { "cert-mode", 1, 1, keyword_cb_cert_security },
@@ -514,32 +517,53 @@ static KEYWORD_CB(security_mode)
 
 static KEYWORD_CB(key_file)
 {
-    FILE *f;
-    char errbuf[256];
-
     strncpy(options->key_file, args[0], MAX_PATH - 2);
     options->key_file[MAX_PATH-2] = '\0';
 
     /* cache private key in key mode */
     if (options->security_mode == SECURITY_MODE_KEY)
     {
-        f = fopen(options->key_file, "r");
-        if (f == NULL)
+        options->private_key = load_private_key(options->key_file);
+        if (options->private_key == NULL)
         {
-            strerror_s(errbuf, sizeof(errbuf), errno);
             _snprintf(error_msg, ERROR_MSG_LEN, "Fatal: configuration file - '%s' option:"
-                " could not open file %s: %s (%d)", keyword, options->key_file, errbuf, errno);
+                " could not load private key %s", keyword, options->key_file);
 
             return KEYWORD_ERR_INVALID_ARGS;
         }
-    
-        options->private_key = PEM_read_PrivateKey(f, NULL, NULL, NULL);
-        if (options->private_key == NULL) {
-            report_error("Error loading private key: ", -PVFS_ESECURITY);
-        }
 
-        fclose(f);
+        /* fail at startup if the key cannot produce an allowed signature */
+        if (PINT_sig_alg_for_key((EVP_PKEY *) options->private_key, 0) <= 0 &&
+            _stricmp(options->signing_alg, "legacy-rsa-sha1") != 0)
+        {
+            _snprintf(error_msg, ERROR_MSG_LEN, "Fatal: configuration file - '%s' option:"
+                " key %s is not Ed25519, ECDSA P-256/P-384 or RSA >= 2048 bits",
+                keyword, options->key_file);
+
+            return KEYWORD_ERR_INVALID_ARGS;
+        }
     }
+
+    return 0;
+}
+
+/* credential signature algorithm: auto (from key type), ed25519,
+   ecdsa-p256-sha256, ecdsa-p384-sha384, rsa-pss-sha256, rsa-pss-sha384,
+   or legacy-rsa-sha1 (needs LegacyCryptoCompat on the servers).
+   Must precede key-file in the configuration file. */
+static KEYWORD_CB(signing_alg)
+{
+    if (_stricmp(args[0], "auto") != 0 && 
+        PINT_sig_alg_from_name(args[0]) <= 0)
+    {
+        _snprintf(error_msg, ERROR_MSG_LEN, "Fatal: configuration file - '%s' option:"
+            " unknown signature algorithm '%s'", keyword, args[0]);
+
+        return KEYWORD_ERR_INVALID_ARGS;
+    }
+
+    strncpy(options->signing_alg, args[0], sizeof(options->signing_alg) - 1);
+    options->signing_alg[sizeof(options->signing_alg) - 1] = '\0';
 
     return 0;
 }

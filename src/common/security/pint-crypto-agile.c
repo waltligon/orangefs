@@ -8,7 +8,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#ifdef _WIN32
+/* MSVC has no <strings.h>; _stricmp is the CRT equivalent */
+#define strcasecmp _stricmp
+#else
 #include <strings.h>
+#endif
 
 #include <openssl/opensslv.h>
 #include <openssl/evp.h>
