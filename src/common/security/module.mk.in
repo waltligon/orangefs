@@ -2,7 +2,7 @@ DIR := src/common/security
 SERVERSRC += $(DIR)/security-util.c \
              $(DIR)/pint-uid-map.c
 
-NEEDCACHE = $(or ENABLE_CAPCACHE, ENABLE_CERTCACHE, ENABLE_CERTCACHE)
+NEEDCACHE := $(or $(ENABLE_CAPCACHE),$(ENABLE_CREDCACHE),$(ENABLE_CERTCACHE))
 
 ifdef NEEDCACHE
 SERVERSRC += $(DIR)/seccache.c
