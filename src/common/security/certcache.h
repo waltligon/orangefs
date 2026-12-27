@@ -22,11 +22,14 @@
 #include "pvfs2-types.h"
 
 #define CERTCACHE_SUBJECT_SIZE    512
+#define CERTCACHE_DIGEST_SIZE     32    /* SHA-256 of the certificate bytes */
 
 /* certificate cache entry data */
 typedef struct certcache_data_s {
     ASN1_UTCTIME *expiration;
     char subject[CERTCACHE_SUBJECT_SIZE];
+    unsigned char digest[CERTCACHE_DIGEST_SIZE];
+    int digest_valid;
     PVFS_uid uid;
     uint32_t num_groups;
     PVFS_gid *group_array;

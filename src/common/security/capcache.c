@@ -120,9 +120,15 @@ static uint16_t PINT_capcache_get_index(void *data,
     return index;
 }
 
-/** PINT_capcache_capability_cmp
- * Compares two PVFS_capability structures. Returns 0 if the
- * capabilities are equivalent. Returns nonzero otherwise.
+/** PINT_capcache_compare
+ * Compares a presented capability with a cached (server-issued) one.
+ *
+ * A cache hit lets the server skip signature verification, so the hit is
+ * only valid when every signed field (issuer, fsid, timeout, op_mask,
+ * handle list) and the signature bytes match.  Hash-bucket placement alone
+ * is not a sufficient check: a modified capability can share a bucket.
+ *
+ * Returns 0 if the capabilities are identical, nonzero otherwise.
  */
 static int PINT_capcache_compare(void * data,
                                  void * entry)
@@ -153,7 +159,33 @@ static int PINT_capcache_compare(void * data,
     }
 
     /* compare signatures */
-    return memcmp(kcap->signature, ecap->signature, kcap->sig_size);
+    if (memcmp(kcap->signature, ecap->signature, kcap->sig_size) != 0)
+    {
+        return 1;
+    }
+
+    /* compare every signed field */
+    if (kcap->fsid != ecap->fsid ||
+        kcap->timeout != ecap->timeout ||
+        kcap->op_mask != ecap->op_mask ||
+        kcap->num_handles != ecap->num_handles)
+    {
+        return 1;
+    }
+    if ((kcap->issuer == NULL) != (ecap->issuer == NULL) ||
+        (kcap->issuer != NULL && strcmp(kcap->issuer, ecap->issuer) != 0))
+    {
+        return 1;
+    }
+    if (kcap->num_handles > 0 &&
+        (kcap->handle_array == NULL || ecap->handle_array == NULL ||
+         memcmp(kcap->handle_array, ecap->handle_array,
+                kcap->num_handles * sizeof(PVFS_handle)) != 0))
+    {
+        return 1;
+    }
+
+    return 0;
 }
 
 /** PINT_capcache_cleanup
@@ -340,7 +372,22 @@ int PINT_capcache_finalize(void)
 /* lookup entry using capability */
 seccache_entry_t * PINT_capcache_lookup(PVFS_capability * cap)
 {
-    return PINT_seccache_lookup(capcache, cap);
+    struct server_configuration_s *config =
+        PINT_server_config_mgr_get_config();
+    seccache_entry_t *entry;
+
+    entry = PINT_seccache_lookup(capcache, cap);
+
+    /* a hit skips verification, so it must not outlive the capability */
+    if (entry != NULL && (config == NULL || !config->bypass_timeout_check) &&
+        PINT_util_get_current_time() > cap->timeout)
+    {
+        gossip_debug(GOSSIP_SECCACHE_DEBUG, "%s: cached capability "
+                     "expired\n", __func__);
+        return NULL;
+    }
+
+    return entry;
 }
 
 /* insert entry for capability */

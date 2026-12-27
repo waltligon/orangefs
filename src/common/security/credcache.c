@@ -103,7 +103,16 @@ static uint16_t PINT_credcache_get_index(void *data,
 }
 
 /** PINT_credcache_compare
- * Compare credential subjects
+ * Compare a presented credential with a cached (previously verified) one.
+ *
+ * A cache hit lets the server skip signature verification, so every field
+ * covered by the signature (userid, groups, issuer, timeout) must match in
+ * addition to the signature bytes themselves; in certificate mode the
+ * attached certificate must match too.  Matching on the signature alone
+ * would let a client pair a cached signature with a different uid/group
+ * list and be accepted without verification.
+ *
+ * Returns 0 if the credentials are identical, nonzero otherwise.
  */
 static int PINT_credcache_compare(void *data,
                                   void *entry)
@@ -134,7 +143,45 @@ static int PINT_credcache_compare(void *data,
     }
 
     /* compare signatures */
-    return memcmp(kcred->signature, ecred->signature, kcred->sig_size);
+    if (memcmp(kcred->signature, ecred->signature, kcred->sig_size) != 0)
+    {
+        return 1;
+    }
+
+    /* compare every signed field */
+    if (kcred->userid != ecred->userid ||
+        kcred->timeout != ecred->timeout ||
+        kcred->num_groups != ecred->num_groups)
+    {
+        return 1;
+    }
+    if (kcred->num_groups > 0 &&
+        (kcred->group_array == NULL || ecred->group_array == NULL ||
+         memcmp(kcred->group_array, ecred->group_array,
+                kcred->num_groups * sizeof(PVFS_gid)) != 0))
+    {
+        return 1;
+    }
+    if ((kcred->issuer == NULL) != (ecred->issuer == NULL) ||
+        (kcred->issuer != NULL && strcmp(kcred->issuer, ecred->issuer) != 0))
+    {
+        return 1;
+    }
+
+    /* the certificate supplies the verification key in cert mode */
+    if (kcred->certificate.buf_size != ecred->certificate.buf_size)
+    {
+        return 1;
+    }
+    if (kcred->certificate.buf_size > 0 &&
+        (kcred->certificate.buf == NULL || ecred->certificate.buf == NULL ||
+         memcmp(kcred->certificate.buf, ecred->certificate.buf,
+                kcred->certificate.buf_size) != 0))
+    {
+        return 1;
+    }
+
+    return 0;
 }
 
 /** PINT_credcache_cleanup()
@@ -238,7 +285,22 @@ int PINT_credcache_finalize(void)
  */
 seccache_entry_t * PINT_credcache_lookup(PVFS_credential *cred)
 {
-    return PINT_seccache_lookup(credcache, cred);
+    struct server_configuration_s *config =
+        PINT_server_config_mgr_get_config();
+    seccache_entry_t *entry;
+
+    entry = PINT_seccache_lookup(credcache, cred);
+
+    /* a hit skips verification, so it must not outlive the credential */
+    if (entry != NULL && (config == NULL || !config->bypass_timeout_check) &&
+        PINT_util_get_current_time() > cred->timeout)
+    {
+        gossip_debug(GOSSIP_SECCACHE_DEBUG, "%s: cached credential "
+                     "expired\n", __func__);
+        return NULL;
+    }
+
+    return entry;
 }
 
 /** PINT_credcache_insert
