@@ -35,11 +35,13 @@ SERVERSRC += $(DIR)/pint-security.c \
              $(DIR)/pint-crypto-agile.c \
              $(DIR)/pint-keyring.c \
              $(DIR)/pint-security-policy.c \
+             $(DIR)/pint-key-transport.c \
              $(DIR)/pint-cert.c \
              $(DIR)/cert-util.c \
              $(DIR)/pint-ldap-map.c
 
 LIBSRC += $(DIR)/cert-util.c \
+          $(DIR)/pint-key-transport.c \
           $(DIR)/pint-crypto-agile.c \
           $(DIR)/pint-keyring.c
 

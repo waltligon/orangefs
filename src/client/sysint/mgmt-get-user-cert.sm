@@ -27,9 +27,12 @@
 #include "pvfs2-internal.h"
 #include "gossip.h"
 #include "cert-util.h"
+#include "pint-key-transport.h"
 
 
-#define PVFS_USER_CERT_KEY_SIZE    1024
+/* RSA modulus of generated user keys; RSA-PSS signatures from a 3072-bit
+ * key (384 bytes + envelope) fit PVFS_SYS_LIMIT_SIGNATURE */
+#define PVFS_USER_CERT_KEY_SIZE    3072
 
 /*
  * Now included from client-state-machine.h
@@ -287,231 +290,111 @@ static PINT_sm_action get_user_cert_encrypt_pwd_and_key(
     struct PINT_smcb *smcb, job_status_s *js_p)
 {
     struct PINT_client_sm *sm_p = PINT_sm_frame(smcb, PINT_FRAME_CURRENT);
-    PVFS_key_data tmp_pubkey_buf=NULL, tmp_privkey_buf=NULL, pkeybuf=NULL;
-    RSA *rsa_pubkey=NULL, *rsa_privkey=NULL;
-    unsigned char pwddata[PVFS_REQ_LIMIT_USERID_PWD], *penc_key;
-    int flen, tmp_privkey_len, bufrem, maxflen, elen;
-    EVP_PKEY *keypair;
-    int ret=0;
-    BIGNUM *BN_exponent = NULL;
+    const unsigned char *tmp_pubkey_buf = NULL;
+    unsigned char *privkey_der = NULL, *pubkey_der = NULL, *enc = NULL;
+    EVP_PKEY *server_pubkey = NULL, *keypair = NULL;
+    size_t pwd_len, enc_len = 0;
+    int privkey_len, pubkey_len;
 
-    /* load public key from data received from the server */
-    tmp_pubkey_buf = sm_p->u.mgmt_get_user_cert.public_key.buf;
-    rsa_pubkey = d2i_RSAPublicKey(NULL, (const unsigned char **) &tmp_pubkey_buf,
-                     sm_p->u.mgmt_get_user_cert.public_key.buf_size);
+    js_p->error_code = -PVFS_ESECURITY;
 
-    if (rsa_pubkey == NULL)
+    /* load the server public key (PKCS#1 RSAPublicKey) sent by the server */
+    tmp_pubkey_buf = (const unsigned char *)
+        sm_p->u.mgmt_get_user_cert.public_key.buf;
+    server_pubkey = d2i_PublicKey(EVP_PKEY_RSA, NULL, &tmp_pubkey_buf,
+                        sm_p->u.mgmt_get_user_cert.public_key.buf_size);
+    if (server_pubkey == NULL)
     {
-        GET_USER_CERT_ERR("could not load CA public key", -PVFS_ESECURITY);
-        js_p->error_code = -PVFS_ESECURITY;
-        return SM_ACTION_COMPLETE;
+        GET_USER_CERT_ERR("could not load server public key", -PVFS_ESECURITY);
+        goto out;
     }
 
-    /* copy password to buffer */
-    memset(pwddata, 0, PVFS_REQ_LIMIT_USERID_PWD);
-    strncpy((char *) pwddata, sm_p->u.mgmt_get_user_cert.pwd, 
-            PVFS_REQ_LIMIT_USERID_PWD);
-
-    flen = RSA_size(rsa_pubkey) - 12;
-    if (strlen((char *) pwddata)+1 > flen) {
+    /* encrypt the password (RSA-OAEP / SHA-256) */
+    pwd_len = strnlen(sm_p->u.mgmt_get_user_cert.pwd,
+                      PVFS_REQ_LIMIT_USERID_PWD - 1) + 1;
+    if (pwd_len > PINT_kt_block_plaintext(server_pubkey))
+    {
         GET_USER_CERT_ERR("password too long", -PVFS_EINVAL);
-        js_p->error_code = -PVFS_ESECURITY;
-        RSA_free(rsa_pubkey);
-        return SM_ACTION_COMPLETE;
+        goto out;
     }
-
-    /* allocate encrypted data buffer */
-    sm_p->u.mgmt_get_user_cert.enc_pwd = 
-        (unsigned char *) malloc(flen + 12);
-    if (sm_p->u.mgmt_get_user_cert.enc_pwd == NULL)
-    {
-        GET_USER_CERT_ERR("could not allocate encrypted data buffer", 
-                          -PVFS_ENOMEM);
-        js_p->error_code = -PVFS_ENOMEM;
-        RSA_free(rsa_pubkey);
-        return SM_ACTION_COMPLETE;
-    }
-    memset(sm_p->u.mgmt_get_user_cert.enc_pwd, 0, flen + 12);
-
-    /* encrypt the password */
-    sm_p->u.mgmt_get_user_cert.enc_pwd_size = 
-        RSA_public_encrypt(flen, pwddata, 
-            sm_p->u.mgmt_get_user_cert.enc_pwd, rsa_pubkey, RSA_PKCS1_PADDING);
-
-    gossip_debug(GOSSIP_CLIENT_DEBUG, "%s: RSA_public_encrypt => %llu\n", 
-                 __func__, llu(sm_p->u.mgmt_get_user_cert.enc_pwd_size));
-
-    /* check bytes written */
-    if (sm_p->u.mgmt_get_user_cert.enc_pwd_size != (flen+12))
+    if (PINT_kt_encrypt(server_pubkey,
+            (const unsigned char *) sm_p->u.mgmt_get_user_cert.pwd, pwd_len,
+            &enc, &enc_len) != 0)
     {
         GET_USER_CERT_ERR("could not encrypt password", -PVFS_ESECURITY);
-        js_p->error_code = -PVFS_ESECURITY;
-        RSA_free(rsa_pubkey);
-        return SM_ACTION_COMPLETE;
+        goto out;
     }
+    sm_p->u.mgmt_get_user_cert.enc_pwd = enc;
+    sm_p->u.mgmt_get_user_cert.enc_pwd_size = enc_len;
+    enc = NULL;
 
-    /*** generate user private key ***/
+    gossip_debug(GOSSIP_CLIENT_DEBUG, "%s: encrypted password => %llu\n",
+                 __func__, llu(sm_p->u.mgmt_get_user_cert.enc_pwd_size));
 
-    /* allocate keypair object */
-    keypair = EVP_PKEY_new();
+    /*** generate the user key pair ***/
+    keypair = EVP_PKEY_Q_keygen(NULL, NULL, "RSA",
+                                (size_t) PVFS_USER_CERT_KEY_SIZE);
     if (keypair == NULL)
     {
         GET_USER_CERT_ERR("get_user_cert_encrypt_pwd_and_key: could not "
-                          "alloc keypair", -PVFS_ESECURITY);
-        js_p->error_code = -PVFS_ENOMEM;
-        RSA_free(rsa_pubkey);
-        return SM_ACTION_COMPLETE;
+                          "generate RSA key pair", -PVFS_ESECURITY);
+        goto out;
     }
 
-    /* generate RSA keypair */
-       /* create rsa_privkey */
-    rsa_privkey = RSA_new();
-    if ( rsa_privkey == NULL )
-    {
-       GET_USER_CERT_ERR("get_user_cert_encrypt_pwd_and_key: could not allocate rsa_privkey",
-                         -PVFS_ESECURITY);
-       RSA_free(rsa_pubkey);
-       EVP_PKEY_free(keypair);
-       js_p->error_code = -PVFS_ENOMEM;
-       return SM_ACTION_COMPLETE;
-    }
-       /* create exponent */
-    BN_exponent = BN_new();
-    if (BN_exponent == NULL)
-    {
-       GET_USER_CERT_ERR("get_user_cert_encrypt_pwd_and_key: could not allocate BN_exponent",
-                         -PVFS_ESECURITY);
-       js_p->error_code = -PVFS_ENOMEM;
-       RSA_free(rsa_pubkey);
-       EVP_PKEY_free(keypair);
-       RSA_free(rsa_privkey);
-       return SM_ACTION_COMPLETE;
-    }
-       /* set the value of the exponent */
-    ret=BN_set_word(BN_exponent,RSA_F4);
-    if (ret==0)
-    {
-       GET_USER_CERT_ERR("get_user_cert_encrypt_pwd_and_key: could not set exponent value",
-                         -PVFS_ESECURITY);
-       js_p->error_code = -PVFS_EINVAL;
-       RSA_free(rsa_pubkey);
-       EVP_PKEY_free(keypair);
-       RSA_free(rsa_privkey);
-       BN_free(BN_exponent);
-       return SM_ACTION_COMPLETE;
-    }
-       /* generate the private key */
-    ret=RSA_generate_key_ex(rsa_privkey, PVFS_USER_CERT_KEY_SIZE, BN_exponent, NULL);
-    if ( ret==0 )
-    {
-       GET_USER_CERT_ERR("get_user_cert_encrypt_pwd_and_key: could not generate RSA private key",
-                         -PVFS_ESECURITY);
-       js_p->error_code = -PVFS_EINVAL;
-       RSA_free(rsa_pubkey);
-       EVP_PKEY_free(keypair);
-       RSA_free(rsa_privkey);
-       BN_free(BN_exponent);
-       return SM_ACTION_COMPLETE;
-    }
-       /* copy the private key to the keypair
-        * NOTE: description of this assign function says that when the keypair is freed, the rsa_privkey
-        * will also be freed.
-        */
-    ret=EVP_PKEY_assign_RSA(keypair,rsa_privkey);
-    if ( ret==0 )
-    {
-        GET_USER_CERT_ERR("get_user_cert_encrypt_pwd_and_key: could not "
-                          "assign keypair from rsa_privkey", -PVFS_ESECURITY);
-        js_p->error_code = -PVFS_EINVAL;
-        RSA_free(rsa_pubkey);
-        EVP_PKEY_free(keypair);
-        RSA_free(rsa_privkey);
-        BN_free(BN_exponent);
-        return SM_ACTION_COMPLETE;
-    }
-       /* clean up from generating the private key and keypair */
-    BN_free(BN_exponent);
-
-    /* copy key to buffer */
-    tmp_privkey_buf = NULL;
-    tmp_privkey_len = sm_p->u.mgmt_get_user_cert.privkey->buf_size = 
-        i2d_RSAPrivateKey(rsa_privkey, &tmp_privkey_buf);
-    if (tmp_privkey_len <= 0)
+    /* private key returned to the caller (PKCS#1 DER for RSA) */
+    privkey_len = i2d_PrivateKey(keypair, &privkey_der);
+    if (privkey_len <= 0)
     {
         GET_USER_CERT_ERR("get_user_cert_encrypt_pwd_and_key: could not "
                           "write user private key to buffer", -PVFS_ESECURITY);
-        js_p->error_code = -PVFS_ESECURITY;      
-
-        /* this free should free the keypair and the rsa_privkey */
-        EVP_PKEY_free(keypair);  
-
-        return SM_ACTION_COMPLETE;
+        goto out;
     }
 
-    /* encrypt key... requires multiple blocks */
-    bufrem = tmp_privkey_len;
-    maxflen = RSA_size(rsa_pubkey) - 12;
-    sm_p->u.mgmt_get_user_cert.enc_key_size = 
-        ((bufrem / maxflen) + 1) * (maxflen + 12);
-    sm_p->u.mgmt_get_user_cert.enc_key = 
-        (unsigned char *) malloc(sm_p->u.mgmt_get_user_cert.enc_key_size);
-    if (sm_p->u.mgmt_get_user_cert.enc_key == NULL)
+    /* Only the public key (SubjectPublicKeyInfo) is sent to the server to be
+     * certified; the private key never leaves this host.  It is still sent
+     * encrypted so the request layout is unchanged. */
+    pubkey_len = i2d_PUBKEY(keypair, &pubkey_der);
+    if (pubkey_len <= 0 ||
+        PINT_kt_encrypt(server_pubkey, pubkey_der, (size_t) pubkey_len,
+                        &enc, &enc_len) != 0 ||
+        enc_len > PVFS_REQ_LIMIT_ENC_KEY)
     {
-        GET_USER_CERT_ERR("get_user_cert_encrypt_pwd_and_key: could not "
-                          "allocate encrypted key buffer", -PVFS_ENOMEM);
-        js_p->error_code = -PVFS_ENOMEM;
-        OPENSSL_free(tmp_privkey_buf);
-        EVP_PKEY_free(keypair);
-        RSA_free(rsa_pubkey);
-
-        return SM_ACTION_COMPLETE;
+        GET_USER_CERT_ERR("get_user_cert_encrypt_pwd_and_key: error "
+                          "encrypting user public key", -PVFS_ESECURITY);
+        goto out;
     }
-
-    penc_key = sm_p->u.mgmt_get_user_cert.enc_key;
-    pkeybuf = tmp_privkey_buf;
-    while (bufrem > 0)
-    {
-        gossip_debug(GOSSIP_SECURITY_DEBUG, "%s: encrypting key: bufrem = %d\n",
-                      __func__, bufrem);
-        flen = bufrem < maxflen ? bufrem : maxflen;
-        elen = RSA_public_encrypt(flen, pkeybuf, penc_key, rsa_pubkey, 
-                                  RSA_PKCS1_PADDING);
-        gossip_debug(GOSSIP_SECURITY_DEBUG, "%s: encrypting key: flen = %d   "
-                     "elen = %d\n", __func__, flen, elen);
-        if (elen <= 0)
-        {
-            GET_USER_CERT_ERR("get_user_cert_encrypt_pwd_and_key: error "
-                              "encrypting private key", -PVFS_ESECURITY);
-            js_p->error_code = -PVFS_ESECURITY;
-            OPENSSL_free(tmp_privkey_buf);
-            EVP_PKEY_free(keypair);
-            RSA_free(rsa_pubkey);
-
-            return SM_ACTION_COMPLETE;
-        }
-        pkeybuf += flen;
-        penc_key += elen;
-        bufrem -= flen;
-    }
+    sm_p->u.mgmt_get_user_cert.enc_key = enc;
+    sm_p->u.mgmt_get_user_cert.enc_key_size = enc_len;
+    enc = NULL;
 
     /* copy key to be returned to caller */
     sm_p->u.mgmt_get_user_cert.privkey->buf =
-        (PVFS_key_data) malloc(tmp_privkey_len);
-    if (sm_p->u.mgmt_get_user_cert.privkey->buf != NULL)
-    {
-        memcpy(sm_p->u.mgmt_get_user_cert.privkey->buf, tmp_privkey_buf,
-               tmp_privkey_len);
-    }
-    else
+        (PVFS_key_data) malloc(privkey_len);
+    if (sm_p->u.mgmt_get_user_cert.privkey->buf == NULL)
     {
         GET_USER_CERT_ERR("get_user_cert_encrypt_pwd_and_key: could not "
                           "allocate private key buffer", -PVFS_ENOMEM);
         js_p->error_code = -PVFS_ENOMEM;
+        goto out_keep_error;
     }
+    memcpy(sm_p->u.mgmt_get_user_cert.privkey->buf, privkey_der,
+           privkey_len);
+    sm_p->u.mgmt_get_user_cert.privkey->buf_size = privkey_len;
 
-    RSA_free(rsa_pubkey);
+    js_p->error_code = 0;
+    goto out_keep_error;
+
+out:
+    js_p->error_code = -PVFS_ESECURITY;
+out_keep_error:
+    free(enc);
+    if (privkey_der)
+    {
+        OPENSSL_clear_free(privkey_der, privkey_len);
+    }
+    OPENSSL_free(pubkey_der);
     EVP_PKEY_free(keypair);
-    OPENSSL_free(tmp_privkey_buf);
+    EVP_PKEY_free(server_pubkey);
 
     return SM_ACTION_COMPLETE;
 }

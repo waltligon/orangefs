@@ -54,8 +54,11 @@
 #include "pint-ldap-map.h"
 
 #ifdef ENABLE_SECURITY_CERT
-extern EVP_PKEY *security_pubkey,
-                *security_privkey;
+#include "pint-key-transport.h"
+#include "pint-security-policy.h"
+
+extern EVP_PKEY *security_privkey,
+                *security_ca_privkey;
 
 extern X509 *ca_cert;
 
@@ -201,7 +204,6 @@ static PINT_sm_action get_user_cert_keyreq_send_public_key(
 #else
     struct PINT_server_op *s_op = PINT_sm_frame(smcb, PINT_FRAME_CURRENT);
     struct server_configuration_s *config = PINT_server_config_mgr_get_config();
-    RSA *rsa;
     int enc_size;
     unsigned char *enc_buf = NULL;
 
@@ -225,19 +227,21 @@ static PINT_sm_action get_user_cert_keyreq_send_public_key(
         return SM_ACTION_COMPLETE;
     }
 
-    /* get RSA object */
-    rsa = EVP_PKEY_get1_RSA(security_pubkey);
-
-    if (rsa == NULL)
+    /* Send the public half of this server's own key; the client encrypts
+     * the password with it and this server decrypts with ServerKey.  (The
+     * historical code sent the CA public key, which only worked when
+     * ServerKey was the CA key.)  i2d_PublicKey writes a PKCS#1
+     * RSAPublicKey for RSA keys, as before. */
+    if (EVP_PKEY_base_id(security_privkey) != EVP_PKEY_RSA)
     {
-        PINT_SECURITY_ERROR(-PVFS_ESECURITY,
-            "could not load RSA object from CA public key\n");
-        js_p->error_code = -PVFS_ESECURITY;
+        gossip_err("%s: user certificate requests need an RSA ServerKey\n",
+                   __func__);
+        js_p->error_code = -PVFS_ENOSYS;
         return SM_ACTION_COMPLETE;
     }
 
     /* write public key to buffer */
-    enc_size = i2d_RSAPublicKey(rsa,&enc_buf); 
+    enc_size = i2d_PublicKey(security_privkey, &enc_buf);
 
     if (enc_size > 0)
     {
@@ -245,7 +249,7 @@ static PINT_sm_action get_user_cert_keyreq_send_public_key(
         s_op->resp.u.mgmt_get_user_cert_keyreq.public_key.buf = calloc(enc_size,sizeof(unsigned char));
         if (s_op->resp.u.mgmt_get_user_cert_keyreq.public_key.buf == NULL)
         {
-           gossip_err("%s:unable to allocate memory for CA public key.\n",__func__);
+           gossip_err("%s:unable to allocate memory for public key.\n",__func__);
            js_p->error_code = -PVFS_ENOMEM;
            OPENSSL_free(enc_buf);
            return SM_ACTION_COMPLETE;
@@ -259,9 +263,7 @@ static PINT_sm_action get_user_cert_keyreq_send_public_key(
     else
     {
         PINT_SECURITY_ERROR(-PVFS_ESECURITY, "could not write "
-                            "CA public key to buffer\n");
-        gossip_debug(GOSSIP_SECURITY_DEBUG, "%s: enc_size = %d\n", 
-                     __func__, enc_size);
+                            "public key to buffer\n");
         js_p->error_code = -PVFS_ESECURITY;
     }
 
@@ -321,43 +323,15 @@ static PINT_sm_action get_user_cert_ldap_lookup(
 #ifdef ENABLE_SECURITY_CERT
     struct PINT_server_op *s_op = PINT_sm_frame(smcb, PINT_FRAME_CURRENT);
     char *userid = s_op->req->u.mgmt_get_user_cert.userid;
-    unsigned char *pwd;        
-    RSA *rsa_privkey=NULL, *rsa_pubkey=NULL;
-    int ret, flen;
+    unsigned char *pwd = NULL;
+    size_t pwd_len = 0;
 
-    /*** decrypt password ***/
-
-    /* get private key RSA object */
-    rsa_privkey = EVP_PKEY_get1_RSA(security_privkey);
-    if (rsa_privkey != NULL)
-    {
-        rsa_pubkey = EVP_PKEY_get1_RSA(security_pubkey);
-    }
-
-    if (rsa_privkey == NULL || rsa_pubkey == NULL)
-    {        
-        PINT_SECURITY_ERROR(-PVFS_ESECURITY, "could not load public"
-                            "/private key RSA object\n");
-        js_p->error_code = -PVFS_ESECURITY;
-        return SM_ACTION_COMPLETE;
-    }
-
-    /* allocate decrypt buffer */
-    flen = RSA_size(rsa_pubkey);
-    pwd = (unsigned char *) malloc(flen);
-    if (pwd == NULL)
-    {
-        PINT_SECURITY_ERROR(-PVFS_ENOMEM, "could not allocate decrypt "
-                            "buffer\n");
-        js_p->error_code = -PVFS_ENOMEM;
-        return SM_ACTION_COMPLETE;
-    }
-
-    /* decrypt encrypted password */
-    ret = RSA_private_decrypt(flen, 
-              (unsigned char *) s_op->req->u.mgmt_get_user_cert.enc_pwd, 
-              pwd, rsa_privkey, RSA_PKCS1_PADDING);
-    if (ret <= 0)
+    /*** decrypt password (RSA-OAEP with ServerKey) ***/
+    if (PINT_kt_decrypt(security_privkey,
+            PINT_security_sig_policy()->legacy_compat,
+            (const unsigned char *) s_op->req->u.mgmt_get_user_cert.enc_pwd,
+            (size_t) s_op->req->u.mgmt_get_user_cert.enc_pwd_size,
+            &pwd, &pwd_len) != 0 || pwd_len == 0)
     {
         PINT_SECURITY_ERROR(-PVFS_ESECURITY, "password decryption error\n");
         js_p->error_code = -PVFS_ESECURITY;
@@ -374,7 +348,7 @@ static PINT_sm_action get_user_cert_ldap_lookup(
     }
 
     /* clear password */
-    memset(pwd, 0, flen);
+    OPENSSL_cleanse(pwd, pwd_len);
     free(pwd);
 #endif 
 
@@ -394,95 +368,62 @@ static PINT_sm_action get_user_cert_gen_cert(
     X509 *xcert = NULL;
     PVFS_certificate *pcert;
     EVP_PKEY *keypair = NULL;
-    RSA *rsa_privkey, *rsa_uprivkey;
-    unsigned char *dec_key, *pdec_key, *penc_key;
-    int ret, index, flen, dlen, bufrem, tlen;
+    unsigned char *dec_key = NULL, *pdec_key;
+    size_t dec_len = 0;
+    int ret, index;
     X509_NAME *name = NULL;
     X509_EXTENSION *ext;
     X509V3_CTX ctx;
     char entry_field[16], entry_value[256];
 
-    /* get private key RSA object */
-    rsa_privkey = EVP_PKEY_get1_RSA(security_privkey);
-    if (rsa_privkey == NULL)
-    {        
-        PINT_SECURITY_ERROR(-PVFS_ESECURITY, "could not load CA private "
-                            "key RSA object\n");
+    /* user certificates are issued with the CA key (CAKeyFile, or
+     * ServerKey when it is the CA key) */
+    if (security_ca_privkey == NULL)
+    {
+        gossip_err("%s: this server has no CA private key (set CAKeyFile) "
+                   "and cannot issue user certificates\n", __func__);
+        js_p->error_code = -PVFS_EPERM;
+        return SM_ACTION_COMPLETE;
+    }
+
+    /*** decrypt the user public key (RSA-OAEP with ServerKey) ***/
+    if (PINT_kt_decrypt(security_privkey,
+            PINT_security_sig_policy()->legacy_compat,
+            (const unsigned char *) s_op->req->u.mgmt_get_user_cert.enc_key,
+            (size_t) s_op->req->u.mgmt_get_user_cert.enc_key_size,
+            &dec_key, &dec_len) != 0)
+    {
+        PINT_SECURITY_ERROR(-PVFS_ESECURITY, "error decrypting user key\n");
         js_p->error_code = -PVFS_ESECURITY;
         return SM_ACTION_COMPLETE;
     }
 
-    /*** decrypt user cert private key ***/
-
-    /* alloc buffers */
-    flen = RSA_size(rsa_privkey); /* block size */
-    /* total enc. key size */
-    bufrem = s_op->req->u.mgmt_get_user_cert.enc_key_size; 
-    dec_key = (unsigned char *) malloc(bufrem);
-    if (dec_key == NULL)
-    {
-        PINT_SECURITY_ERROR(-PVFS_ENOMEM, "could not allocate decrypt "
-                            "buffer\n");
-        js_p->error_code = -PVFS_ENOMEM;
-
-        return SM_ACTION_COMPLETE;
-    }
+    /* current clients send only their public key (SubjectPublicKeyInfo);
+     * older clients sent the whole private key, of which only the public
+     * half is used */
     pdec_key = dec_key;
-    penc_key = (unsigned char *) s_op->req->u.mgmt_get_user_cert.enc_key;
-    tlen = 0; /* total decrypted key len */
-    while (bufrem > 0)
-    {
-        gossip_debug(GOSSIP_SECURITY_DEBUG, "%s: decrypting key: bufrem = %d   "
-                     "flen = %d\n", __func__, bufrem, flen);
-        dlen = RSA_private_decrypt(flen, penc_key, pdec_key, rsa_privkey, 
-                                   RSA_PKCS1_PADDING);
-        gossip_debug(GOSSIP_SECURITY_DEBUG, "%s: decrypting key: dlen = %d\n",
-                     __func__, dlen);
-        if (dlen < 0)
-        {
-            PINT_SECURITY_ERROR(-PVFS_ESECURITY, "error decrypting user "
-                                "private key\n");
-            js_p->error_code = -PVFS_ESECURITY;
-            free(dec_key);
-
-            return SM_ACTION_COMPLETE;
-        }
-        pdec_key += dlen;
-        penc_key += flen;
-        tlen += dlen;
-        bufrem -= flen;
-    }
-
-    keypair = EVP_PKEY_new();
+    keypair = d2i_PUBKEY(NULL, (const unsigned char **) &pdec_key,
+                         (long) dec_len);
     if (keypair == NULL)
     {
-        PINT_SECURITY_ERROR(-PVFS_ESECURITY, "could not allocate keypair object");
-        js_p->error_code = -PVFS_ESECURITY;
-        free(dec_key);
-
-        return SM_ACTION_COMPLETE;
-    }
-
-    /* convert buffer to RSA object and assign to EVP_PKEY */
-    pdec_key = dec_key;
-    rsa_uprivkey = d2i_RSAPrivateKey(NULL, 
+        pdec_key = dec_key;
+        keypair = d2i_AutoPrivateKey(NULL,
                                      (const unsigned char **) &pdec_key,
-                                     tlen);
-    if (rsa_uprivkey == NULL || !EVP_PKEY_assign_RSA(keypair, rsa_uprivkey))
+                                     (long) dec_len);
+    }
+    OPENSSL_cleanse(dec_key, dec_len);
+    free(dec_key);
+    ERR_clear_error();
+    if (keypair == NULL || EVP_PKEY_base_id(keypair) != EVP_PKEY_RSA ||
+        EVP_PKEY_get_bits(keypair) < 2048)
     {
-        PINT_SECURITY_ERROR(-PVFS_ESECURITY, "could not convert decrypted "
-                            "buffer to RSA object\n");
+        PINT_SECURITY_ERROR(-PVFS_ESECURITY, "user key is not an RSA key of "
+                            "at least 2048 bits\n");
         js_p->error_code = -PVFS_ESECURITY;
-        if (rsa_uprivkey != NULL)
-        {
-            RSA_free(rsa_uprivkey);
-        }
-        free(dec_key);
+        EVP_PKEY_free(keypair);
 
         return SM_ACTION_COMPLETE;
     }
-
-    free(dec_key);
 
     /*** generate cert ***/
 
@@ -502,15 +443,15 @@ static PINT_sm_action get_user_cert_gen_cert(
     ASN1_INTEGER_set(X509_get_serialNumber(xcert), time(NULL));
 
     /* set expiration */
-    X509_gmtime_adj(X509_get_notBefore(xcert), 0);
+    X509_gmtime_adj(X509_getm_notBefore(xcert), 0);
     if (s_op->req->u.mgmt_get_user_cert.exp != 0)
     {
-        X509_gmtime_adj(X509_get_notAfter(xcert),
+        X509_gmtime_adj(X509_getm_notAfter(xcert),
             (long) s_op->req->u.mgmt_get_user_cert.exp * 24 * 60 * 60);
     }
     else
     {
-        X509_gmtime_adj(X509_get_notAfter(xcert), 
+        X509_gmtime_adj(X509_getm_notAfter(xcert), 
             (long) config->user_cert_exp * 24 * 60 * 60);
     }
 
@@ -553,8 +494,12 @@ static PINT_sm_action get_user_cert_gen_cert(
     X509_add_ext(xcert, ext, -1);
     X509_EXTENSION_free(ext);
 
-    /* sign the cert w/private key from CA cert */
-    if (!X509_sign(xcert, security_privkey, EVP_sha1()))
+    /* sign the cert with the CA private key: SHA-256 (no digest for
+     * EdDSA CA keys) */
+    if (!X509_sign(xcert, security_ca_privkey,
+                   (EVP_PKEY_base_id(security_ca_privkey) == EVP_PKEY_ED25519 ||
+                    EVP_PKEY_base_id(security_ca_privkey) == EVP_PKEY_ED448) ?
+                   NULL : EVP_sha256()))
     {
         PINT_SECURITY_ERROR(-PVFS_ESECURITY, "cert signing error");
         js_p->error_code = -PVFS_ESECURITY;
