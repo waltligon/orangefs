@@ -431,6 +431,15 @@ void decode_PINT_hint(char **pptr, PINT_hint **hint)
     PINT_hint *new_hint = NULL;
     const struct PINT_hint_info *info;
 
+    /* bounds checks below use PINT_decode_limit (see endecode-funcs.h);
+     * on a malformed hint list, stop, keep what was decoded, and flag the
+     * message so the caller rejects it */
+    *hint = NULL;
+    if (!PINT_decode_room(*pptr, 4))
+    {
+        PINT_decode_error = 1;
+        return;
+    }
     decode_uint32_t(pptr, &count);
 
     gossip_debug(GOSSIP_SERVER_DEBUG, "decoding %d hints from request\n",
@@ -438,15 +447,27 @@ void decode_PINT_hint(char **pptr, PINT_hint **hint)
 
     for(i = 0; i < count; ++i)
     {
+        if (!PINT_decode_room(*pptr, 4))
+        {
+            PINT_decode_error = 1;
+            break;
+        }
         decode_uint32_t(pptr, &type);
         info = PINT_hint_get_info_by_type(type);
         if(info)
         {
             char *start;
             int len;
-            void *value = malloc(info->length);
+            void *value;
+            if (!PINT_decode_room(*pptr, info->length))
+            {
+                PINT_decode_error = 1;
+                break;
+            }
+            value = malloc(info->length);
             if(!value)
             {
+                    *hint = new_hint;
                     return;
             }
 
@@ -461,8 +482,13 @@ void decode_PINT_hint(char **pptr, PINT_hint **hint)
             char *type_string;
             char *value;
             /* not a recognized hint, assume its a string */
-            decode_string(pptr, &type_string);
-            decode_string(pptr, &value);
+            if (PINT_decode_string_bounded(pptr, &type_string,
+                                           PINT_DECODE_LIMIT_HINT_STRING) ||
+                PINT_decode_string_bounded(pptr, &value,
+                                           PINT_DECODE_LIMIT_HINT_STRING))
+            {
+                break;
+            }
             PVFS_hint_add(&new_hint, type_string, strlen(value) + 1, value);
         }
     }

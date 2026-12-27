@@ -179,7 +179,13 @@ int PINT_map_credential(PVFS_credential *cred,
 #endif  /* ENABLE_CERTCACHE */
 
 #else /* ENABLE_SECURITY_CERT */
-    /* return info in credential */
+    /* return info in credential; callers supply a group_array of
+       PVFS_SYS_LIMIT_GROUPS entries */
+    if (cred->num_groups > PVFS_SYS_LIMIT_GROUPS ||
+        (cred->num_groups > 0 && cred->group_array == NULL))
+    {
+        return -PVFS_EINVAL;
+    }
     *uid = cred->userid;
     *num_groups = cred->num_groups;
     memcpy(group_array, cred->group_array, 
