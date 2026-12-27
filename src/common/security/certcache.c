@@ -115,7 +115,7 @@ static ASN1_UTCTIME *get_expiration(const PVFS_certificate *cert)
         return 0;
     }
 
-    notAfter = (ASN1_STRING *)X509_get_notAfter(xcert);
+    notAfter = (ASN1_STRING *)X509_get0_notAfter(xcert);
     certexp  = (ASN1_UTCTIME *)(ASN1_STRING_dup(notAfter));
     //certexp = M_ASN1_UTCTIME_dup(X509_get_notAfter(xcert));
 

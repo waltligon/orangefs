@@ -143,6 +143,7 @@ static DOTCONF_CB(get_credcache_timeout);
 static DOTCONF_CB(get_capcache_timeout);
 static DOTCONF_CB(get_certcache_timeout);
 static DOTCONF_CB(get_ca_file);
+static DOTCONF_CB(get_crypto_agility_option);
 static DOTCONF_CB(get_user_cert_dn);
 static DOTCONF_CB(get_user_cert_exp);
 static DOTCONF_CB(enter_ldap_context);
@@ -368,6 +369,29 @@ static const configoption_t options[] =
      * Security section.
      */
     {"CAFile", ARG_STR, get_ca_file, NULL,
+        CTX_DEFAULTS|CTX_SERVER_OPTIONS|CTX_SECURITY, NULL},
+
+    /* Crypto agility options; see
+     * src/common/security/pint-security-policy.h.
+     * SigningAlgorithm: auto (default, from the ServerKey type), ed25519,
+     *   ecdsa-p256-sha256, ecdsa-p384-sha384, rsa-pss-sha256,
+     *   rsa-pss-sha384 or legacy-rsa-sha1.
+     * AllowedAlgorithms: comma separated algorithms accepted on verify.
+     * LegacyCryptoCompat: yes|no (default no), accept RSA/SHA-1 signatures
+     *   from releases without the signature envelope (rolling upgrades).
+     * RevokedKeyIDs: comma separated hex key ids to reject.
+     * CAKeyFile: certificate mode, CA private key for issuing user
+     *   certificates when ServerKey is not the CA key.
+     */
+    {"SigningAlgorithm", ARG_STR, get_crypto_agility_option, NULL,
+        CTX_DEFAULTS|CTX_SERVER_OPTIONS|CTX_SECURITY, NULL},
+    {"AllowedAlgorithms", ARG_STR, get_crypto_agility_option, NULL,
+        CTX_DEFAULTS|CTX_SERVER_OPTIONS|CTX_SECURITY, NULL},
+    {"LegacyCryptoCompat", ARG_STR, get_crypto_agility_option, NULL,
+        CTX_DEFAULTS|CTX_SERVER_OPTIONS|CTX_SECURITY, NULL},
+    {"RevokedKeyIDs", ARG_STR, get_crypto_agility_option, NULL,
+        CTX_DEFAULTS|CTX_SERVER_OPTIONS|CTX_SECURITY, NULL},
+    {"CAKeyFile", ARG_STR, get_crypto_agility_option, NULL,
         CTX_DEFAULTS|CTX_SERVER_OPTIONS|CTX_SECURITY, NULL},
 
     /* DN used for root of generated user certificate subject DN
@@ -3649,6 +3673,36 @@ DOTCONF_CB(get_certcache_timeout)
 }
 
 
+DOTCONF_CB(get_crypto_agility_option)
+{
+    struct server_configuration_s *config_s =
+            (struct server_configuration_s*)cmd->context;
+    char **field = NULL;
+
+    if (config_s->configuration_context == CTX_SERVER_OPTIONS &&
+            config_s->my_server_options == 0)
+    {
+        return NULL;
+    }
+    if (strcasecmp(cmd->name, "SigningAlgorithm") == 0)
+        field = &config_s->signing_algorithm;
+    else if (strcasecmp(cmd->name, "AllowedAlgorithms") == 0)
+        field = &config_s->allowed_algorithms;
+    else if (strcasecmp(cmd->name, "LegacyCryptoCompat") == 0)
+        field = &config_s->legacy_crypto_compat;
+    else if (strcasecmp(cmd->name, "RevokedKeyIDs") == 0)
+        field = &config_s->revoked_key_ids;
+    else if (strcasecmp(cmd->name, "CAKeyFile") == 0)
+        field = &config_s->ca_key_path;
+    if (field == NULL)
+    {
+        return "Unknown crypto agility option\n";
+    }
+    free(*field);
+    *field = (cmd->data.str ? strdup(cmd->data.str) : NULL);
+    return NULL;
+}
+
 DOTCONF_CB(get_ca_file)
 { 
     struct server_configuration_s *config_s = 
@@ -4114,6 +4168,17 @@ void PINT_config_release(struct server_configuration_s *config_s)
             free(config_s->user_cert_dn);
             config_s->user_cert_dn = NULL;
         }
+
+        free(config_s->signing_algorithm);
+        config_s->signing_algorithm = NULL;
+        free(config_s->allowed_algorithms);
+        config_s->allowed_algorithms = NULL;
+        free(config_s->legacy_crypto_compat);
+        config_s->legacy_crypto_compat = NULL;
+        free(config_s->revoked_key_ids);
+        config_s->revoked_key_ids = NULL;
+        free(config_s->ca_key_path);
+        config_s->ca_key_path = NULL;
 
         if (config_s->bmi_opts)
         {

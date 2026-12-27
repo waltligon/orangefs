@@ -1,7 +1,8 @@
-Security regression tests (2.10.x hardening)
-============================================
+Security regression tests
+=========================
 
-These tests cover the fixes on the security/2.10-critical-hardening branch.
+These tests cover the 2.10.x hardening fixes and the crypto-agile
+signature envelope / key ring (doc/security-crypto-agility.md).
 They build against an already configured and built in-tree OrangeFS build
 directory; nothing is installed.
 
@@ -19,6 +20,16 @@ directory; nothing is installed.
                           only hit for byte-identical objects (only built when
                           the server security caches are, i.e. key/cert
                           builds).
+      crypto-agile-test - stand-alone (OpenSSL only) tests of the signature
+                          envelope and kid key ring: Ed25519, ECDSA P-256 /
+                          P-384, RSA-PSS 2048/3072 (and ML-DSA-44 with a
+                          raised limit when OpenSSL provides it); size limits;
+                          key rotation and revocation; algorithm policy and
+                          legacy RSA/SHA-1 compatibility (legacy signatures
+                          are byte-identical to the old EVP_Sign output);
+                          rejection of every single-bit flip and of
+                          alg_id / kid / kid_len / sig_len / version /
+                          payload / context tampering.
       On an unpatched tree only the message-level wire checks are compiled
       (-DLEGACY_TREE), which is how the pre-fix crash is reproduced.
 
@@ -29,6 +40,14 @@ directory; nothing is installed.
       pvfs2-ping still works and root is allowed.  Needs passwordless sudo
       for the root cases.  The stock admin tools do not report per-server
       setparam errors, so outcomes are read from the server log.
+
+  agile-smoke.sh <install-prefix> <base-tcp-port>
+      Live key-mode scenarios against an installed key-mode build: server /
+      client key matrix (RSA-PSS, Ed25519, ECDSA P-256 / P-384, mixed),
+      legacy RSA/SHA-1 client rejected by default and accepted with
+      LegacyCryptoCompat, AllowedAlgorithms enforcement, client key rotation
+      with two trusted kids, RevokedKeyIDs, and refusal to start with a
+      ServerKey the policy does not allow.
 
 Example:
   ./prepare && ./configure --enable-security-key && make

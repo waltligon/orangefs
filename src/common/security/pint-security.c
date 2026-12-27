@@ -40,6 +40,10 @@
 #include "security-hash.h"
 #include "security-util.h"
 #include "server-config-mgr.h"
+#include "pint-crypto-agile.h"
+#include "pint-keyring.h"
+#include "pint-security-policy.h"
+#include "pint-openssl-compat.h"
 
 #ifdef ENABLE_SECURITY_CERT
 #include "pint-cert.h"
@@ -51,7 +55,9 @@
 #endif
 
 static gen_mutex_t security_init_mutex = GEN_MUTEX_INITIALIZER;
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
 static gen_mutex_t *openssl_mutexes = NULL;
+#endif
 static int security_init_status = 0;
 
 #ifdef ENABLE_SECURITY_CERT
@@ -64,18 +70,23 @@ X509 *ca_cert = NULL;
 /* private key used for signing */
 EVP_PKEY *security_privkey = NULL;
 
+#ifdef ENABLE_SECURITY_CERT
+/* CA private key used to issue user certificates (CAKeyFile, or ServerKey
+ * when it is the CA key); NULL if this server cannot issue certificates */
+EVP_PKEY *security_ca_privkey = NULL;
 
+/* 1 when capabilities are verified against per-server keys from KeyStore
+ * rather than the CA public key */
+static int cert_mode_server_keys = 0;
+#endif
+
+
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
 struct CRYPTO_dynlock_value
 {
     gen_mutex_t mutex;
 };
 
-
-#ifdef HAVE_OPENSSL_1_1
-#   define PVFS_EVP_MD_CTX_FREE(ctx) EVP_MD_CTX_free((ctx))
-#else
-#   define PVFS_EVP_MD_CTX_FREE(ctx) EVP_MD_CTX_cleanup((ctx))
-#endif
 
 
 /* thread-safe OpenSSL helper functions */
@@ -115,9 +126,20 @@ static void dyn_destroy_function(struct CRYPTO_dynlock_value*, const char*,
                                  int);
 #endif
 
+#else
+/* OpenSSL >= 1.1 is thread safe without application callbacks */
+static int setup_threading(void) { return 0; }
+static void cleanup_threading(void) { }
+#endif
+
 #ifdef ENABLE_SECURITY_KEY
 static int load_private_key(const char*);
+#endif
+#if defined(ENABLE_SECURITY_KEY) || defined(ENABLE_SECURITY_CERT)
 static int load_public_keys(const char*);
+#endif
+#ifdef ENABLE_SECURITY_CERT
+static int cert_mode_init_keys(const struct server_configuration_s *config);
 #endif
 
 /*  PINT_security_initialize    
@@ -152,14 +174,12 @@ int PINT_security_initialize(void)
         return ret;
     }
 
-    ERR_load_crypto_strings();
-    OpenSSL_add_all_algorithms();
+    PINT_OPENSSL_INIT();
 
     ret = SECURITY_hash_initialize();
     if (ret < 0)
     {
-        EVP_cleanup();
-        ERR_free_strings();
+        PINT_OPENSSL_CLEANUP();
         cleanup_threading();
         gen_mutex_unlock(&security_init_mutex);
         return ret;
@@ -181,20 +201,31 @@ int PINT_security_initialize(void)
     if (ret < 0)
     {
         SECURITY_hash_finalize();
-        EVP_cleanup();
-        ERR_free_strings();
+        PINT_OPENSSL_CLEANUP();
         cleanup_threading();
         gen_mutex_unlock(&security_init_mutex);
         return -PVFS_EIO;
     }
 
-    ret = load_public_keys(config->keystore_path);
+    ret = PINT_security_policy_init(config, security_privkey);
     if (ret < 0)
     {
         EVP_PKEY_free(security_privkey);
+        security_privkey = NULL;
         SECURITY_hash_finalize();
-        EVP_cleanup();
-        ERR_free_strings();
+        PINT_OPENSSL_CLEANUP();
+        cleanup_threading();
+        gen_mutex_unlock(&security_init_mutex);
+        return -PVFS_ESECURITY;
+    }
+
+    ret = load_public_keys(config->keystore_path);
+    if (ret < 0)
+    {
+        PINT_security_policy_finalize();
+        EVP_PKEY_free(security_privkey);
+        SECURITY_hash_finalize();
+        PINT_OPENSSL_CLEANUP();
         cleanup_threading();
         gen_mutex_unlock(&security_init_mutex);
         return -PVFS_EIO;
@@ -209,9 +240,9 @@ int PINT_security_initialize(void)
             if (SECURITY_lookup_pubkey(buf) == NULL)
             {
                 gossip_err("Could not find public key for alias '%s'\n", buf);
+                PINT_security_policy_finalize();
                 SECURITY_hash_finalize();
-                EVP_cleanup();
-                ERR_free_strings();
+                PINT_OPENSSL_CLEANUP();
                 cleanup_threading();
                 gen_mutex_unlock(&security_init_mutex);
                 return -PVFS_ENXIO;
@@ -248,6 +279,12 @@ int PINT_security_initialize(void)
     PINT_SECURITY_CHECK_NULL(security_pubkey, init_error, "could not load "
                              "CA cert public key\n");
 
+    ret = PINT_security_policy_init(config, security_privkey);
+    PINT_SECURITY_CHECK(ret, init_error, "invalid signature policy\n");
+
+    ret = cert_mode_init_keys(config);
+    PINT_SECURITY_CHECK(ret, init_error, "could not set up server keys\n");
+
     /* initialize LDAP */
     ret = PINT_ldap_initialize();
     PINT_SECURITY_CHECK(ret, init_error, "could not initialize LDAP\n");
@@ -258,20 +295,26 @@ int PINT_security_initialize(void)
 
 init_error:
 
+    PINT_security_policy_finalize();
+
 #ifdef ENABLE_SECURITY_CERT
     PINT_cleanup_trust_store();
 
     PINT_ldap_finalize();
+
+    EVP_PKEY_free(security_ca_privkey);
+    security_ca_privkey = NULL;
+    cert_mode_server_keys = 0;
 #endif
 
     if (security_privkey)
     {
         EVP_PKEY_free(security_privkey);
+        security_privkey = NULL;
     }
 
     SECURITY_hash_finalize();
-    EVP_cleanup();
-    ERR_free_strings();
+    PINT_OPENSSL_CLEANUP();
     cleanup_threading();
     gen_mutex_unlock(&security_init_mutex);
 
@@ -302,16 +345,21 @@ int PINT_security_finalize(void)
     }
 
     SECURITY_hash_finalize();
+    PINT_security_policy_finalize();
 
     EVP_PKEY_free(security_privkey);
-    EVP_cleanup();
-    ERR_free_strings();
+    security_privkey = NULL;
+    PINT_OPENSSL_CLEANUP();
 
 
 #ifdef ENABLE_SECURITY_CERT
     PINT_cleanup_trust_store();
 
     PINT_ldap_finalize();
+
+    EVP_PKEY_free(security_ca_privkey);
+    security_ca_privkey = NULL;
+    cert_mode_server_keys = 0;
 #endif
 
     cleanup_threading();
@@ -355,6 +403,47 @@ int PINT_security_cache_ca_cert(void)
 }
 #endif /* ENABLE_CERTCACHE */
 
+/* capability_segs / credential_segs
+ *
+ * The signed fields of a capability / credential, in the order the
+ * pre-agility code fed them to EVP_Sign*, so legacy signatures (when
+ * LegacyCryptoCompat is enabled) stay byte-compatible.
+ */
+static int capability_segs(const PVFS_capability *cap, PINT_sig_seg *segs)
+{
+    int n = 0;
+    segs[n].base = cap->issuer;       segs[n++].len = strlen(cap->issuer);
+    segs[n].base = &cap->fsid;        segs[n++].len = sizeof(PVFS_fs_id);
+    segs[n].base = &cap->timeout;     segs[n++].len = sizeof(PVFS_time);
+    segs[n].base = &cap->op_mask;     segs[n++].len = sizeof(uint32_t);
+    segs[n].base = &cap->num_handles; segs[n++].len = sizeof(uint32_t);
+    if (cap->num_handles)
+    {
+        segs[n].base = cap->handle_array;
+        segs[n++].len = cap->num_handles * sizeof(PVFS_handle);
+    }
+    return n;
+}
+
+static int credential_segs(const PVFS_credential *cred, PINT_sig_seg *segs)
+{
+    int n = 0;
+    segs[n].base = &cred->userid;     segs[n++].len = sizeof(PVFS_uid);
+    segs[n].base = &cred->num_groups; segs[n++].len = sizeof(uint32_t);
+    if (cred->num_groups)
+    {
+        segs[n].base = cred->group_array;
+        segs[n++].len = cred->num_groups * sizeof(PVFS_gid);
+    }
+    if (cred->issuer)
+    {
+        segs[n].base = cred->issuer;
+        segs[n++].len = strlen(cred->issuer);
+    }
+    segs[n].base = &cred->timeout;    segs[n++].len = sizeof(PVFS_time);
+    return n;
+}
+
 /*  PINT_init_capability
  *
  *  Function to call after creating an initial capability
@@ -373,7 +462,7 @@ int PINT_init_capability(PVFS_capability *cap)
     {
         memset(cap, 0, sizeof(PVFS_capability));
 
-        cap->signature = calloc(1, EVP_PKEY_size(security_privkey));
+        cap->signature = calloc(1, PVFS_SYS_LIMIT_SIGNATURE);
         if (cap->signature == NULL)
         {
             ret = -PVFS_ENOMEM;
@@ -387,42 +476,6 @@ int PINT_init_capability(PVFS_capability *cap)
     return ret;
 }
 
-#if 0
-/* nlmills: temporary function to help gather statistics */
-static void hash_capability(const PVFS_capability *cap, char *mdstr)
-{
-    EVP_MD_CTX mdctx;
-    unsigned char md[SHA_DIGEST_LENGTH];
-    int i;
-
-    EVP_MD_CTX_init(&mdctx);
-    EVP_DigestInit_ex(&mdctx, EVP_sha1(), NULL);
-    EVP_DigestUpdate(&mdctx, cap->issuer, strlen(cap->issuer));
-    EVP_DigestUpdate(&mdctx, &cap->fsid, sizeof(cap->fsid));
-    EVP_DigestUpdate(&mdctx, &cap->sig_size, sizeof(cap->sig_size));
-    if (cap->sig_size)
-    {
-        EVP_DigestUpdate(&mdctx, cap->signature, cap->sig_size);
-    }
-    EVP_DigestUpdate(&mdctx, &cap->timeout, sizeof(cap->timeout));
-    EVP_DigestUpdate(&mdctx, &cap->op_mask, sizeof(cap->op_mask));
-    EVP_DigestUpdate(&mdctx, &cap->num_handles, sizeof(cap->num_handles));
-    if (cap->num_handles)
-    {
-        EVP_DigestUpdate(&mdctx, cap->handle_array,
-                         cap->num_handles*sizeof(*cap->handle_array));
-    }
-    EVP_DigestFinal_ex(&mdctx, md, NULL);
-    EVP_MD_CTX_cleanup(&mdctx);
-
-    memset(mdstr, 0, 2*SHA_DIGEST_LENGTH+1);
-    for (i = 0; i < SHA_DIGEST_LENGTH; i++)
-    {
-        sprintf(mdstr+2*i, "%02x", (unsigned int)md[i]);
-    }
-}
-#endif
-
 /*  PINT_sign_capability
  *
  *  Digitally signs the capability with this server's private key.
@@ -433,19 +486,8 @@ static void hash_capability(const PVFS_capability *cap, char *mdstr)
 int PINT_sign_capability(PVFS_capability *cap, PVFS_time *force_timeout)
 {
     const struct server_configuration_s *config;
-    EVP_MD_CTX *tmp_mdctx=NULL;
-#ifdef HAVE_OPENSSL_1_1
-    EVP_MD_CTX *mdctx=EVP_MD_CTX_new();
-    tmp_mdctx = mdctx;
-#else
-    EVP_MD_CTX mdctx={0};
-    tmp_mdctx = &mdctx;
-#endif
-    const EVP_MD *md = NULL;
-#if 0
-    char mdstr[2*SHA_DIGEST_LENGTH+1];
-#endif
-    int ret;
+    PINT_sig_seg segs[6];
+    int nsegs = 0;
 
     if (cap == NULL || cap->issuer == NULL || cap->signature == NULL ||
         (cap->num_handles != 0 && cap->handle_array == NULL))
@@ -474,65 +516,19 @@ int PINT_sign_capability(PVFS_capability *cap, PVFS_time *force_timeout)
        cap->timeout = PINT_util_get_current_time() + config->capability_timeout;
     }
 
-//    if (EVP_PKEY_type(security_privkey->type) == EVP_PKEY_RSA)
-    if ( EVP_PKEY_base_id(security_privkey) == EVP_PKEY_RSA )
+    /* signed fields, in the historical order (see pint-crypto-agile.h) */
+    nsegs = capability_segs(cap, segs);
+
+    /* cap->signature is PVFS_SYS_LIMIT_SIGNATURE bytes (PINT_init_capability) */
+    if (PINT_security_sign_segs(PINT_SIG_CTX_CAPABILITY, security_privkey,
+                                segs, nsegs,
+                                (unsigned char *) cap->signature,
+                                PVFS_SYS_LIMIT_SIGNATURE, &cap->sig_size,
+                                __func__) != 0)
     {
-        md = EVP_sha1();
-    }
-    else
-    {
-        gossip_debug(GOSSIP_SECURITY_DEBUG, "Unsupported key type %u\n",
-                     EVP_PKEY_base_id(security_privkey));
+        cap->sig_size = 0;
         return -1;
     }
-
-    EVP_MD_CTX_init(tmp_mdctx);
-
-    ret = EVP_SignInit_ex(tmp_mdctx, md, NULL);
-    if (!ret)
-    {
-        PINT_security_error(__func__, -PVFS_ESECURITY);
-        PVFS_EVP_MD_CTX_FREE(tmp_mdctx);
-        return -1;
-    }
-
-    ret = EVP_SignUpdate(tmp_mdctx, 
-                         cap->issuer, 
-                         strlen(cap->issuer) * sizeof(char));
-    ret &= EVP_SignUpdate(tmp_mdctx, &cap->fsid, sizeof(PVFS_fs_id));
-    ret &= EVP_SignUpdate(tmp_mdctx, &cap->timeout, sizeof(PVFS_time));
-    ret &= EVP_SignUpdate(tmp_mdctx, &cap->op_mask, sizeof(uint32_t));
-    ret &= EVP_SignUpdate(tmp_mdctx, &cap->num_handles, sizeof(uint32_t));
-    if (cap->num_handles)
-    {
-        ret &= EVP_SignUpdate(tmp_mdctx, 
-                              cap->handle_array, 
-                              cap->num_handles * sizeof(PVFS_handle));
-    }
-
-    if (!ret)
-    {
-        PINT_security_error(__func__, -PVFS_ESECURITY);
-        PVFS_EVP_MD_CTX_FREE(tmp_mdctx);
-        return -1;
-    }
-
-    ret = EVP_SignFinal(tmp_mdctx, 
-                        cap->signature, &cap->sig_size, 
-                        security_privkey);
-    if (!ret)
-    {
-        PINT_security_error(__func__, -PVFS_ESECURITY);
-        PVFS_EVP_MD_CTX_FREE(tmp_mdctx);
-        return -1;
-    }
-
-    PVFS_EVP_MD_CTX_FREE(tmp_mdctx);
-
-#if 0
-    hash_capability(cap, mdstr);
-    gossip_debug(GOSSIP_SECURITY_DEBUG, "CAPSIGN: %s\n", mdstr);
-#endif
 
     return 0;
 }
@@ -590,22 +586,9 @@ int PINT_server_to_server_capability(PVFS_capability *capability,
 int PINT_verify_capability(const PVFS_capability *cap)
 {
     struct server_configuration_s *config = PINT_server_config_mgr_get_config();
-#if 0
-    char mdstr[2*SHA_DIGEST_LENGTH+1];
-#endif
-
-    EVP_MD_CTX *tmp_mdctx = NULL;
-#ifdef HAVE_OPENSSL_1_1 
-    EVP_MD_CTX *mdctx = EVP_MD_CTX_new();
-    tmp_mdctx = mdctx;
-#else
-    EVP_MD_CTX mdctx = {0};
-    tmp_mdctx = &mdctx;
-#endif
-
-    const EVP_MD *md = NULL;
-    EVP_PKEY *pubkey;
-    int ret;
+    PINT_sig_seg segs[6];
+    EVP_PKEY *bound_key = NULL;
+    int nsegs;
     
     if (cap == NULL || cap->issuer == NULL || cap->signature == NULL ||
         (cap->num_handles != 0 && cap->handle_array == NULL))
@@ -639,85 +622,24 @@ int PINT_verify_capability(const PVFS_capability *cap)
        }
     }
 
-#if 0
-    hash_capability(cap, mdstr);
-    gossip_debug(GOSSIP_SECURITY_DEBUG, "CAPVRFY: %s\n", mdstr);
-#endif
-
 #ifdef ENABLE_SECURITY_CERT
-    /* get CA certificate public key */
-    pubkey = X509_get_pubkey(ca_cert);
-    if (pubkey == NULL)
+    /* Capabilities are signed by the issuing server's own key.  When a
+     * KeyStore of server public keys is configured they are verified against
+     * it (bound to the "S:<alias>" issuer), so servers no longer need the CA
+     * private key.  Without a KeyStore the historical behaviour is kept:
+     * every ServerKey is the CA key and capabilities verify against the CA
+     * certificate's public key. */
+    if (!cert_mode_server_keys)
     {
-        PINT_security_error(__func__, -PVFS_ESECURITY);
-        return 0;
-    }
-#else
-    pubkey = SECURITY_lookup_pubkey(cap->issuer);
-    if (pubkey == NULL)
-    {
-        gossip_debug(GOSSIP_SECURITY_DEBUG,
-                     "Public key not found in lookup. Name used: '%s'\n", 
-                     cap->issuer);
-        return 0;
+        bound_key = security_pubkey;
     }
 #endif
 
-#ifdef HAVE_OPENSSL_1_1 
-//    if (EVP_PKEY_type(pubkey->type) == EVP_PKEY_RSA)
-    if ( EVP_PKEY_base_id(pubkey) == EVP_PKEY_RSA )
-    {
-        md = EVP_sha1();
-    }
-    else
-    {
-        gossip_debug(GOSSIP_SECURITY_DEBUG, "Unsupported key type %u\n",
-                     EVP_PKEY_base_id(pubkey));
-        return 0;
-    }
-#else
-    if (EVP_PKEY_type(pubkey->type) == EVP_PKEY_RSA)
-    {
-        md = EVP_sha1();
-    }
-    else
-    {
-        gossip_debug(GOSSIP_SECURITY_DEBUG, "Unsupported key type %u\n",
-                     pubkey->type);
-        return 0;
-    }
-#endif
-
-    EVP_MD_CTX_init(tmp_mdctx);
-    ret = EVP_VerifyInit_ex(tmp_mdctx, md, NULL);
-    ret &= EVP_VerifyUpdate(tmp_mdctx, 
-                            cap->issuer,
-                            strlen(cap->issuer) * sizeof(char));
-    ret &= EVP_VerifyUpdate(tmp_mdctx, &cap->fsid, sizeof(PVFS_fs_id));
-    ret &= EVP_VerifyUpdate(tmp_mdctx, &cap->timeout, sizeof(PVFS_time));
-    ret &= EVP_VerifyUpdate(tmp_mdctx, &cap->op_mask, sizeof(uint32_t));
-    ret &= EVP_VerifyUpdate(tmp_mdctx, &cap->num_handles,
-                            sizeof(uint32_t));
-    if (cap->num_handles)
-    {
-        ret &= EVP_VerifyUpdate(tmp_mdctx, 
-                                cap->handle_array,
-                                cap->num_handles * sizeof(PVFS_handle));
-    }
-    if (ret)
-    {
-        ret = EVP_VerifyFinal(tmp_mdctx, cap->signature, cap->sig_size, 
-                              pubkey);
-    }
-
-    if (ret != 1)
-    {
-        PINT_security_error("Capability verify", -PVFS_ESECURITY);
-    }
-    
-    PVFS_EVP_MD_CTX_FREE(tmp_mdctx);
-
-    return (ret == 1);
+    nsegs = capability_segs(cap, segs);
+    return PINT_security_verify_segs(PINT_SIG_CTX_CAPABILITY, cap->issuer,
+                                     bound_key, segs, nsegs,
+                                     (const unsigned char *) cap->signature,
+                                     cap->sig_size, "Capability");
 }
 
 /* PINT_init_credential
@@ -735,7 +657,7 @@ int PINT_init_credential(PVFS_credential *cred)
     {
         memset(cred, 0, sizeof(PVFS_credential));
 
-        cred->signature = calloc(1, EVP_PKEY_size(security_privkey));
+        cred->signature = calloc(1, PVFS_SYS_LIMIT_SIGNATURE);
         if (!cred->signature)
         {
             ret = -PVFS_ENOMEM;
@@ -749,41 +671,6 @@ int PINT_init_credential(PVFS_credential *cred)
     return ret;
 }
 
-#if 0
-/* nlmills: temporary function to help gather statistics */
-static void hash_credential(const PVFS_credential *cred, char *mdstr)
-{
-    EVP_MD_CTX mdctx;
-    unsigned char md[SHA_DIGEST_LENGTH];
-    int i;
-
-    EVP_MD_CTX_init(&mdctx);
-    EVP_DigestInit_ex(&mdctx, EVP_sha1(), NULL);
-    EVP_DigestUpdate(&mdctx, &cred->userid, sizeof(cred->userid));
-    EVP_DigestUpdate(&mdctx, &cred->num_groups, sizeof(cred->num_groups));
-    if (cred->num_groups)
-    {
-        EVP_DigestUpdate(&mdctx, cred->group_array,
-                         cred->num_groups*sizeof(*cred->group_array));
-    }
-    EVP_DigestUpdate(&mdctx, cred->issuer, strlen(cred->issuer));
-    EVP_DigestUpdate(&mdctx, &cred->timeout, sizeof(cred->timeout));
-    EVP_DigestUpdate(&mdctx, &cred->sig_size, sizeof(cred->sig_size));
-    if (cred->sig_size)
-    {
-        EVP_DigestUpdate(&mdctx, cred->signature, cred->sig_size);
-    }    
-    EVP_DigestFinal_ex(&mdctx, md, NULL);
-    EVP_MD_CTX_cleanup(&mdctx);
-
-    memset(mdstr, 0, 2*SHA_DIGEST_LENGTH+1);
-    for (i = 0; i < SHA_DIGEST_LENGTH; i++)
-    {
-        sprintf(mdstr+2*i, "%02x", (unsigned int)md[i]);
-    }
-}
-#endif
-
 /* PINT_sign_credential
  *
  * Digitally signs a credential with the server private key.
@@ -794,21 +681,8 @@ static void hash_credential(const PVFS_credential *cred, char *mdstr)
 int PINT_sign_credential(PVFS_credential *cred)
 {
     const struct server_configuration_s *config;
-
-    EVP_MD_CTX *tmp_mdctx = NULL;
-#ifdef HAVE_OPENSSL_1_1
-    EVP_MD_CTX *mdctx = EVP_MD_CTX_new();
-    tmp_mdctx = mdctx;
-#else
-    EVP_MD_CTX mdctx = {0};
-    tmp_mdctx = &mdctx;
-#endif
-
-    const EVP_MD *md = NULL;
-#if 0
-    char mdstr[2*SHA_DIGEST_LENGTH+1];
-#endif
-    int ret;
+    PINT_sig_seg segs[5];
+    int nsegs;
 
     if (cred == NULL || (cred->num_groups != 0 && cred->group_array == NULL))
     {
@@ -835,77 +709,26 @@ int PINT_sign_credential(PVFS_credential *cred)
        -- see prelude_validate */
     if (cred->signature == NULL)
     {
-        cred->signature = calloc(1, EVP_PKEY_size(security_privkey));
+        cred->signature = calloc(1, PVFS_SYS_LIMIT_SIGNATURE);
         if (cred->signature == NULL)
         {
             free(cred->issuer);
+            cred->issuer = NULL;
             return -1;
         }
     }
 
-
-#ifdef HAVE_OPENSSL_1_1
-//    if (EVP_PKEY_type(security_privkey->type) == EVP_PKEY_RSA)
-    if ( EVP_PKEY_base_id(security_privkey) == EVP_PKEY_RSA )
+    nsegs = credential_segs(cred, segs);
+    if (PINT_security_sign_segs(PINT_SIG_CTX_CREDENTIAL, security_privkey,
+                                segs, nsegs,
+                                (unsigned char *) cred->signature,
+                                PVFS_SYS_LIMIT_SIGNATURE, &cred->sig_size,
+                                __func__) != 0)
     {
-        md = EVP_sha1();
-    }
-    else
-    {
-        gossip_debug(GOSSIP_SECURITY_DEBUG, "Unsupported key type %u\n",
-                     EVP_PKEY_base_id(security_privkey));
-        return -1;
-    }
-#else
-    if (EVP_PKEY_type(security_privkey->type) == EVP_PKEY_RSA)
-    {
-        md = EVP_sha1();
-    }
-    else
-    {
-        gossip_debug(GOSSIP_SECURITY_DEBUG, "Unsupported key type %u\n",
-                     security_privkey->type);
-        return -1;
-    }
-#endif
-    
-    EVP_MD_CTX_init(tmp_mdctx);
-    
-    ret = EVP_SignInit_ex(tmp_mdctx, md, NULL);
-    ret &= EVP_SignUpdate(tmp_mdctx, &cred->userid, sizeof(PVFS_uid));
-    ret &= EVP_SignUpdate(tmp_mdctx, &cred->num_groups, sizeof(uint32_t));
-    if (cred->num_groups)
-    {
-        ret &= EVP_SignUpdate(tmp_mdctx, cred->group_array, 
-                              cred->num_groups * sizeof(PVFS_gid));
-    }
-    if (cred->issuer)
-    {
-        ret &= EVP_SignUpdate(tmp_mdctx, cred->issuer, 
-                              strlen(cred->issuer) * sizeof(char));
-    }
-    ret &= EVP_SignUpdate(tmp_mdctx, &cred->timeout, sizeof(PVFS_time));
-    if (!ret)
-    {
-        gossip_debug(GOSSIP_SECURITY_DEBUG, "SignUpdate failure\n");
-        PVFS_EVP_MD_CTX_FREE(tmp_mdctx);
-        return -1;
-    }
-    
-    ret = EVP_SignFinal(tmp_mdctx, cred->signature, &cred->sig_size,
-                        security_privkey);
-    PVFS_EVP_MD_CTX_FREE(tmp_mdctx);
-    if (!ret)
-    {
-        PINT_security_error(__func__, -PVFS_ESECURITY);
+        cred->sig_size = 0;
         return -1;
     }
 
-#if 0
-    hash_credential(cred, mdstr);
-    gossip_debug(GOSSIP_SECURITY_DEBUG, "CREDSIGN: %s\n", mdstr);
-#endif
-    
     return 0;
 }
 
@@ -920,24 +743,10 @@ int PINT_sign_credential(PVFS_credential *cred)
 int PINT_verify_credential(const PVFS_credential *cred)
 {
     struct server_configuration_s *config = PINT_server_config_mgr_get_config();
-
-#if 0
-    char mdstr[2*SHA_DIGEST_LENGTH+1];
-#endif
-
-    EVP_MD_CTX *tmp_mdctx = NULL;
-#ifdef HAVE_OPENSSL_1_1
-    EVP_MD_CTX *mdctx = EVP_MD_CTX_new();
-    tmp_mdctx = mdctx;
-#else
-    EVP_MD_CTX mdctx = {0};
-    tmp_mdctx = &mdctx;
-#endif
-
-    const EVP_MD *md = NULL;
-    EVP_PKEY *pubkey;
+    PINT_sig_seg segs[5];
+    EVP_PKEY *bound_key = NULL;
     char sigbuf[16];
-    int ret;
+    int nsegs, ret;
 #ifdef ENABLE_SECURITY_CERT
     X509 *cert;
     int certcache_hit;
@@ -964,6 +773,11 @@ int PINT_verify_credential(const PVFS_credential *cred)
     }
 #endif
 
+    if (cred->sig_size == 0)
+    {
+        return 0;
+    }
+
     gossip_debug(GOSSIP_SECURITY_DEBUG, "Verifying credential: %s\n",
                  PINT_util_bytes2str(cred->signature, sigbuf, 4));
 
@@ -980,11 +794,6 @@ int PINT_verify_credential(const PVFS_credential *cred)
            return 0;
        }
     }
-
-#if 0
-    hash_credential(cred, mdstr);
-    gossip_debug(GOSSIP_SECURITY_DEBUG, "CREDVRFY: %s\n", mdstr);
-#endif
 
 #ifdef ENABLE_SECURITY_CERT
     /* get X509 cert from certificate buffer */
@@ -1017,86 +826,31 @@ int PINT_verify_credential(const PVFS_credential *cred)
             return 0;
         }
     }
-    /* get certificate public key */
-    pubkey = X509_get_pubkey(cert);
-    if (pubkey == NULL)
+    /* the credential must be signed by the key in the verified cert */
+    bound_key = X509_get0_pubkey(cert);
+    if (bound_key == NULL)
     {
         PINT_security_error(__func__, -PVFS_ESECURITY);
         X509_free(cert);
         return 0;
     }
-
-#else /* !ENABLE_SECURITY_CERT */
-    pubkey = SECURITY_lookup_pubkey(cred->issuer);
-    if (pubkey == NULL)
-    {
-        gossip_debug(GOSSIP_SECURITY_DEBUG,
-                     "Public key not found for issuer: %s\n", 
-                     cred->issuer);
-        return 0;
-    }
 #endif /* ENABLE_SECURITY_CERT */
 
-#ifdef HAVE_OPENSSL_1_1
-//    if (EVP_PKEY_type(pubkey->type) == EVP_PKEY_RSA)
-    if ( EVP_PKEY_base_id(pubkey) == EVP_PKEY_RSA )
-    {
-        md = EVP_sha1();
-    }
-    else
-    {
-        gossip_debug(GOSSIP_SECURITY_DEBUG, "Unsupported key type %u\n",
-                     EVP_PKEY_base_id(pubkey));
-        return 0;
-    }
-#else
-    if (EVP_PKEY_type(pubkey->type) == EVP_PKEY_RSA)
-    {
-        md = EVP_sha1();
-    }
-    else
-    {
-        gossip_debug(GOSSIP_SECURITY_DEBUG, "Unsupported key type %u\n",
-                     pubkey->type);
-        return 0;
-    }
-#endif
-
-    EVP_MD_CTX_init(tmp_mdctx);
-    ret = EVP_VerifyInit_ex(tmp_mdctx, md, NULL);
-    ret &= EVP_VerifyUpdate(tmp_mdctx, &cred->userid, sizeof(PVFS_uid));
-    ret &= EVP_VerifyUpdate(tmp_mdctx, &cred->num_groups, sizeof(uint32_t));
-    if (cred->num_groups)
-    {
-        ret &= EVP_VerifyUpdate(tmp_mdctx, cred->group_array,
-                                cred->num_groups * sizeof(PVFS_gid));
-    }
-    if (cred->issuer)
-    {
-        ret &= EVP_VerifyUpdate(tmp_mdctx, cred->issuer,
-                                strlen(cred->issuer) * sizeof(char));
-    }
-    ret &= EVP_VerifyUpdate(tmp_mdctx, &cred->timeout, sizeof(PVFS_time));
-    if (ret)
-    {
-        ret = EVP_VerifyFinal(tmp_mdctx, cred->signature, cred->sig_size, pubkey);
-    }
-
-    if (ret != 1)
-    {
-        PINT_security_error(__func__, -PVFS_ESECURITY);
-    }
-
-    PVFS_EVP_MD_CTX_FREE(tmp_mdctx);
+    /* key mode: the key ring entry must be bound to cred->issuer */
+    nsegs = credential_segs(cred, segs);
+    ret = PINT_security_verify_segs(PINT_SIG_CTX_CREDENTIAL, cred->issuer,
+                                    bound_key, segs, nsegs,
+                                    (const unsigned char *) cred->signature,
+                                    cred->sig_size, "Credential");
 
 #ifdef ENABLE_SECURITY_CERT
-    EVP_PKEY_free(pubkey);
     X509_free(cert);
 #endif
 
-    return (ret == 1);
+    return ret;
 }
 
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
 /* setup_threading
  * 
  * Sets up the data structures and callbacks required by the OpenSSL library
@@ -1273,6 +1027,7 @@ static void dyn_destroy_function(struct CRYPTO_dynlock_value *l,
     free(l);
 }
 #endif
+#endif /* OPENSSL_VERSION_NUMBER < 0x10100000L */
 
 
 #ifdef ENABLE_SECURITY_KEY
@@ -1311,6 +1066,9 @@ static int load_private_key(const char *path)
     return 0;
 }
 
+#endif /* ENABLE_SECURITY_KEY */
+
+#if defined(ENABLE_SECURITY_KEY) || defined(ENABLE_SECURITY_CERT)
 /*  load_public_keys
  *
  *  Internal function to load keys from a file.
@@ -1367,7 +1125,7 @@ static int load_public_keys(const char *path)
 
         if (buf[1] != ':' || (buf[0] != 'C' && buf[0] != 'S')) {
             gossip_err("Error loading keystore: Issuer must start with "
-                       "'C:' or 'C:' but is '%s'\n", buf);
+                       "'C:' or 'S:' but is '%s'\n", buf);
             fclose(keyfile);
             return -1;
         }
@@ -1384,6 +1142,16 @@ static int load_public_keys(const char *path)
         {
             ERR_error_string_n(ERR_get_error(), buf, 4096);
             gossip_err("Error loading public key: %s %s\n", path, buf);
+            fclose(keyfile);
+            return -1;
+        }
+
+        /* the kid-indexed key ring allows several keys per issuer (key
+         * rotation); the name hash keeps the most recent one */
+        ret = PINT_security_policy_add_key(buf, key);
+        if (ret < 0)
+        {
+            EVP_PKEY_free(key);
             fclose(keyfile);
             return -1;
         }
@@ -1408,6 +1176,76 @@ static int load_public_keys(const char *path)
     return 0;
 }
 #endif
+
+#ifdef ENABLE_SECURITY_CERT
+/* cert_mode_init_keys
+ *
+ * Certificate mode: decide how capabilities are verified and which key, if
+ * any, issues user certificates.
+ *  - KeyStore set: capabilities verify against the per-server public keys
+ *    in it ("S:<alias>" entries); ServerKey need not be the CA key.
+ *  - KeyStore not set: legacy layout, ServerKey must be the CA key.
+ *  - CAKeyFile set: that key (which must match CAFile) issues user certs;
+ *    otherwise ServerKey does if it is the CA key.
+ */
+static int cert_mode_init_keys(const struct server_configuration_s *config)
+{
+    EVP_PKEY *ca_pub = X509_get0_pubkey(ca_cert);
+    int server_is_ca = (ca_pub && EVP_PKEY_eq(security_privkey, ca_pub) == 1);
+
+    if (config->keystore_path)
+    {
+        if (load_public_keys(config->keystore_path) < 0)
+        {
+            return -PVFS_EIO;
+        }
+        cert_mode_server_keys = 1;
+        gossip_debug(GOSSIP_SECURITY_DEBUG, "Security: certificate mode with "
+                     "per-server capability keys (%d keys)\n",
+                     PINT_keyring_count(PINT_security_keyring()));
+    }
+    else
+    {
+        cert_mode_server_keys = 0;
+        if (!server_is_ca)
+        {
+            gossip_err("Security: ServerKey does not match the CA "
+                       "certificate and no KeyStore of server public keys is "
+                       "configured; capabilities could not be verified.\n");
+            return -PVFS_EINVAL;
+        }
+    }
+
+    if (config->ca_key_path)
+    {
+        if (PINT_load_key_from_file(config->ca_key_path,
+                                    &security_ca_privkey) != 0)
+        {
+            gossip_err("Security: could not load CAKeyFile %s\n",
+                       config->ca_key_path);
+            return -PVFS_EIO;
+        }
+        if (ca_pub == NULL || EVP_PKEY_eq(security_ca_privkey, ca_pub) != 1)
+        {
+            gossip_err("Security: CAKeyFile does not match CAFile\n");
+            EVP_PKEY_free(security_ca_privkey);
+            security_ca_privkey = NULL;
+            return -PVFS_EINVAL;
+        }
+    }
+    else if (server_is_ca)
+    {
+        EVP_PKEY_up_ref(security_privkey);
+        security_ca_privkey = security_privkey;
+    }
+    else
+    {
+        gossip_debug(GOSSIP_SECURITY_DEBUG, "Security: no CA key; this "
+                     "server will not issue user certificates\n");
+    }
+    return 0;
+}
+#endif /* ENABLE_SECURITY_CERT */
 
 /* PINT_security_error 
  * Log security errors to gossip, (usually OpenSSL errors)
