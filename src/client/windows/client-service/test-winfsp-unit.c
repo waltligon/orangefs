@@ -17,7 +17,10 @@
  */
 
 #ifdef OFS_TEST_WINFSP
+/* the WinFsp SDK headers are /W3 clean; keep this file /W4 clean */
+#pragma warning(push, 3)
 #include <winfsp/winfsp.h>
+#pragma warning(pop)
 #endif
 
 #include <stdio.h>
