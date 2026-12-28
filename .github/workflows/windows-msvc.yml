@@ -200,6 +200,11 @@ jobs:
           $dlls = @(Get-ChildItem $bin -Filter 'libcrypto-*-x64.dll') + @(Get-ChildItem $bin -Filter 'libssl-*-x64.dll')
           if ($dlls.Count -lt 2) { Write-Error "OpenSSL runtime DLLs not found in $bin"; exit 1 }
           $dlls | ForEach-Object { Copy-Item $_.FullName $out }
+          # app-local VC++ runtime: the exe and the OpenSSL DLLs import
+          # VCRUNTIME140*.dll, which a clean Windows host may not have
+          $crt = Get-ChildItem "$env:VCToolsRedistDir\x64" -Directory -Filter 'Microsoft.VC*.CRT' | Select-Object -First 1
+          if (-not $crt) { Write-Error "VC++ runtime redist not found under $env:VCToolsRedistDir"; exit 1 }
+          Get-ChildItem $crt.FullName -Filter 'vcruntime140*.dll' | ForEach-Object { Copy-Item $_.FullName $out }
           Copy-Item src\client\windows\client-service\orangefs.cfg.sample "$out\orangefs.cfg.sample"
           Copy-Item doc\windows-winfsp-client.md $out
           git rev-parse HEAD | Out-File -Encoding ascii "$out\BUILD-COMMIT.txt"
@@ -221,13 +226,23 @@ jobs:
             if ($direct -notmatch [regex]::Escape($d)) { Write-Error "$d is not imported"; exit 1 }
             if (-not (Test-Path "$out\$d")) { Write-Error "$d is not bundled"; exit 1 }
           }
-          # every imported DLL must be a system DLL or bundled
-          $names = [regex]::Matches($deps, '(?m)^\s+(\S+\.dll)\s*$') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
-          foreach ($n in $names) {
-            if ($n -match '^(api-ms-|ext-ms-)') { continue }
-            if ($n -eq 'winfsp-x64.dll') { continue }
-            if ((Test-Path "$env:WINDIR\System32\$n") -or (Test-Path "$out\$n")) { continue }
-            Write-Error "imported DLL $n is neither a system DLL nor bundled"; exit 1
+          # every DLL imported by the exe or a bundled DLL must be an OS
+          # DLL or bundled; the VC++ runtime must always be bundled
+          $mods = @($exe) + @(Get-ChildItem $out -Filter '*.dll' | ForEach-Object { $_.FullName })
+          foreach ($m in $mods) {
+            $d = dumpbin /nologo /dependents $m | Out-String
+            $names = [regex]::Matches($d, '(?m)^\s+(\S+\.dll)\s*$') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
+            foreach ($n in $names) {
+              if ($n -match '^(api-ms-|ext-ms-)') { continue }
+              if ($n -eq 'winfsp-x64.dll') { continue }
+              if ($n -match '^(vcruntime|msvcp|concrt)') {
+                if (-not (Test-Path "$out\$n")) { Write-Error "$(Split-Path $m -Leaf) needs $n, which is not bundled"; exit 1 }
+                continue
+              }
+              if ((Test-Path "$env:WINDIR\System32\$n") -or (Test-Path "$out\$n")) { continue }
+              Write-Error "$(Split-Path $m -Leaf) imports $n, which is neither an OS DLL nor bundled"; exit 1
+            }
+            Write-Host "$(Split-Path $m -Leaf): $($names -join ', ')"
           }
           Write-Host "dependency check ok"
           # run from the bundle with the vcpkg bin dir off PATH so the
