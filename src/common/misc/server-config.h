@@ -230,6 +230,9 @@ typedef struct server_configuration_s
     char *revoked_key_ids;           /* RevokedKeyIDs */
     char *ca_key_path;               /* CAKeyFile (certificate mode) */
     char *admin_issuers;             /* AdminIssuers (see pint-security.h) */
+    char *trust_store;               /* TrustStore: KeyStore (key mode) or
+                                      * CAFile (pki/cert mode) */
+    char *crypto_profile;            /* CryptoProfile modern|strict|compat */
     char *user_cert_dn;              /* dn that forms the root of the 
                                       * user certificate dn
                                       */
