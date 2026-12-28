@@ -136,6 +136,7 @@ int PINT_kt_decrypt(EVP_PKEY *priv, int allow_pkcs1,
 {
     size_t k, total = 0;
     unsigned char *buf;
+    int legacy = 0;
 
     if (!is_rsa(priv) || in == NULL || out == NULL || outlen == NULL)
     {
@@ -151,15 +152,18 @@ int PINT_kt_decrypt(EVP_PKEY *priv, int allow_pkcs1,
     {
         return -1;
     }
-    if (decrypt_all(priv, 0, in, inlen, buf, &total) != 0 &&
-        (!allow_pkcs1 || decrypt_all(priv, 1, in, inlen, buf, &total) != 0))
+    if (decrypt_all(priv, 0, in, inlen, buf, &total) != 0)
     {
-        OPENSSL_cleanse(buf, inlen + 1);
-        free(buf);
-        return -1;
+        if (!allow_pkcs1 || decrypt_all(priv, 1, in, inlen, buf, &total) != 0)
+        {
+            OPENSSL_cleanse(buf, inlen + 1);
+            free(buf);
+            return -1;
+        }
+        legacy = PINT_KT_LEGACY_PKCS1;
     }
     buf[total] = '\0';
     *out = buf;
     *outlen = total;
-    return 0;
+    return legacy;
 }

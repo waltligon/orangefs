@@ -325,13 +325,22 @@ static PINT_sm_action get_user_cert_ldap_lookup(
     char *userid = s_op->req->u.mgmt_get_user_cert.userid;
     unsigned char *pwd = NULL;
     size_t pwd_len = 0;
+    int kt;
 
-    /*** decrypt password (RSA-OAEP with ServerKey) ***/
-    if (PINT_kt_decrypt(security_privkey,
+    /*** decrypt password (RSA-OAEP with ServerKey; PKCS#1 v1.5 only with
+         LegacyCryptoCompat) ***/
+    kt = PINT_kt_decrypt(security_privkey,
             PINT_security_sig_policy()->legacy_compat,
             (const unsigned char *) s_op->req->u.mgmt_get_user_cert.enc_pwd,
             (size_t) s_op->req->u.mgmt_get_user_cert.enc_pwd_size,
-            &pwd, &pwd_len) != 0 || pwd_len == 0)
+            &pwd, &pwd_len);
+    if (kt == PINT_KT_LEGACY_PKCS1 && PINT_security_log_ratelimit())
+    {
+        gossip_err("Security: user certificate request for %s used legacy "
+                   "RSA PKCS#1 v1.5 password transport (LegacyCryptoCompat); "
+                   "upgrade the client\n", userid);
+    }
+    if (kt < 0 || pwd_len == 0)
     {
         PINT_SECURITY_ERROR(-PVFS_ESECURITY, "password decryption error\n");
         js_p->error_code = -PVFS_ESECURITY;
@@ -386,12 +395,20 @@ static PINT_sm_action get_user_cert_gen_cert(
         return SM_ACTION_COMPLETE;
     }
 
-    /*** decrypt the user public key (RSA-OAEP with ServerKey) ***/
-    if (PINT_kt_decrypt(security_privkey,
+    /*** decrypt the user public key (RSA-OAEP with ServerKey; PKCS#1 v1.5
+         only with LegacyCryptoCompat) ***/
+    ret = PINT_kt_decrypt(security_privkey,
             PINT_security_sig_policy()->legacy_compat,
             (const unsigned char *) s_op->req->u.mgmt_get_user_cert.enc_key,
             (size_t) s_op->req->u.mgmt_get_user_cert.enc_key_size,
-            &dec_key, &dec_len) != 0)
+            &dec_key, &dec_len);
+    if (ret == PINT_KT_LEGACY_PKCS1 && PINT_security_log_ratelimit())
+    {
+        gossip_err("Security: user certificate request used legacy RSA "
+                   "PKCS#1 v1.5 key transport (LegacyCryptoCompat); upgrade "
+                   "the client\n");
+    }
+    if (ret < 0)
     {
         PINT_SECURITY_ERROR(-PVFS_ESECURITY, "error decrypting user key\n");
         js_p->error_code = -PVFS_ESECURITY;
@@ -400,16 +417,30 @@ static PINT_sm_action get_user_cert_gen_cert(
 
     /* current clients send only their public key (SubjectPublicKeyInfo);
      * older clients sent the whole private key, of which only the public
-     * half is used */
+     * half is used.  Accepting a client private key is a legacy behaviour
+     * (the server should never see user private keys), so it is only
+     * allowed with LegacyCryptoCompat. */
     pdec_key = dec_key;
     keypair = d2i_PUBKEY(NULL, (const unsigned char **) &pdec_key,
                          (long) dec_len);
-    if (keypair == NULL)
+    if (keypair == NULL && PINT_security_sig_policy()->legacy_compat)
     {
         pdec_key = dec_key;
         keypair = d2i_AutoPrivateKey(NULL,
                                      (const unsigned char **) &pdec_key,
                                      (long) dec_len);
+        if (keypair != NULL && PINT_security_log_ratelimit())
+        {
+            gossip_err("Security: user certificate request carried the "
+                       "user's private key (legacy client, accepted under "
+                       "LegacyCryptoCompat); upgrade the client\n");
+        }
+    }
+    else if (keypair == NULL && PINT_security_log_ratelimit())
+    {
+        gossip_err("Security: user certificate request rejected: expected a "
+                   "public key (legacy private-key requests need "
+                   "LegacyCryptoCompat)\n");
     }
     OPENSSL_cleanse(dec_key, dec_len);
     free(dec_key);

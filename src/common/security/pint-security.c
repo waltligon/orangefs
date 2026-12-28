@@ -1049,9 +1049,18 @@ int PINT_security_squash_non_admin(const PVFS_credential *cred,
     {
         return 0;
     }
-    gossip_debug(GOSSIP_SECURITY_DEBUG, "Security: root ids from non-admin "
-                 "issuer %s squashed\n",
-                 (cred && cred->issuer) ? cred->issuer : "(none)");
+    if (PINT_security_log_ratelimit())
+    {
+        gossip_err("Security: uid/gid 0 from %s squashed (not an admin "
+                   "issuer; see AdminIssuers)\n",
+                   (cred && cred->issuer) ? cred->issuer : "(none)");
+    }
+    else
+    {
+        gossip_debug(GOSSIP_SECURITY_DEBUG, "Security: root ids from "
+                     "non-admin issuer %s squashed\n",
+                     (cred && cred->issuer) ? cred->issuer : "(none)");
+    }
     return PINT_issuer_squash_root((uint32_t *) uid, num_groups,
                                    (uint32_t *) group_array,
                                    PINT_ISSUER_SQUASH_UID,

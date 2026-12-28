@@ -42,6 +42,13 @@ int PINT_security_kid_revoked(const unsigned char *kid);
 const PINT_sig_policy *PINT_security_sig_policy(void);
 int PINT_security_signing_alg(void);
 
+/* rate limit for security error logs: returns 1 if a message may be
+ * logged at error level now (at most PINT_SECURITY_LOG_PER_MINUTE per
+ * minute; the count of suppressed messages is reported when the next
+ * window opens), else 0 (log at debug level instead) */
+#define PINT_SECURITY_LOG_PER_MINUTE 20
+int PINT_security_log_ratelimit(void);
+
 /* add a trust store entry (issuer "S:host" / "C:host") */
 int PINT_security_policy_add_key(const char *issuer, EVP_PKEY *key);
 

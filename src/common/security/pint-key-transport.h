@@ -26,7 +26,10 @@ int PINT_kt_encrypt(EVP_PKEY *pub, const unsigned char *in, size_t inlen,
 
 /* decrypt a sequence of RSA blocks; *out is malloc'd (and NUL terminated
  * one byte past *outlen for convenience).  allow_pkcs1: accept the
- * pre-OAEP padding.  returns 0 or -1 */
+ * pre-OAEP padding (only with LegacyCryptoCompat).  returns 0 for OAEP,
+ * PINT_KT_LEGACY_PKCS1 (1) if the PKCS#1 v1.5 fallback was needed (so the
+ * caller can warn), or -1 */
+#define PINT_KT_LEGACY_PKCS1 1
 int PINT_kt_decrypt(EVP_PKEY *priv, int allow_pkcs1,
                     const unsigned char *in, size_t inlen,
                     unsigned char **out, size_t *outlen);

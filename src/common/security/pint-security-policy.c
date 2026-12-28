@@ -15,15 +15,54 @@
 #include "gossip.h"
 #include "server-config.h"
 #include "pint-util.h"
+#include "gen-locks.h"
+
+#include <time.h>
 
 #include "pint-security-policy.h"
 
 static PINT_keyring *keyring = NULL;
 static PINT_sig_policy policy;
 static int signing_alg = PINT_SIG_ALG_NONE;
-/* policy rejections are logged as errors this many times, then at debug */
-#define POLICY_ERR_LOG_LIMIT 20
-static int policy_err_count = 0;
+
+/* security error log rate limiting (per one-minute window, so later
+ * revocation or policy rejections are never silenced for good) */
+static gen_mutex_t log_mutex = GEN_MUTEX_INITIALIZER;
+static time_t log_window_start = 0;
+static int log_window_count = 0;
+static int log_suppressed = 0;
+
+int PINT_security_log_ratelimit(void)
+{
+    time_t now = time(NULL);
+    int ok, suppressed = 0;
+
+    gen_mutex_lock(&log_mutex);
+    if (now - log_window_start >= 60 || now < log_window_start)
+    {
+        suppressed = log_suppressed;
+        log_window_start = now;
+        log_window_count = 0;
+        log_suppressed = 0;
+    }
+    ok = (log_window_count < PINT_SECURITY_LOG_PER_MINUTE);
+    if (ok)
+    {
+        log_window_count++;
+    }
+    else
+    {
+        log_suppressed++;
+    }
+    gen_mutex_unlock(&log_mutex);
+
+    if (suppressed > 0)
+    {
+        gossip_err("Security: %d similar security messages suppressed in "
+                   "the last minute\n", suppressed);
+    }
+    return ok;
+}
 
 PINT_keyring *PINT_security_keyring(void)
 {
@@ -234,9 +273,8 @@ int PINT_security_verify_segs(int context, const char *issuer,
         /* policy failures are configuration problems worth surfacing */
         if ((ret == PINT_SIG_ELEGACY || ret == PINT_SIG_EPOLICY ||
              ret == PINT_SIG_EREVOKED) &&
-            policy_err_count < POLICY_ERR_LOG_LIMIT)
+            PINT_security_log_ratelimit())
         {
-            policy_err_count++;
             gossip_err("Security: %s from %s rejected: %s\n", what,
                        issuer ? issuer : "(unknown)", PINT_sig_strerror(ret));
         }
