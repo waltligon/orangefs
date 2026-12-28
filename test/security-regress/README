@@ -1,0 +1,95 @@
+Security regression tests
+=========================
+
+These tests cover the 2.10.x hardening fixes and the crypto-agile
+signature envelope / key ring (doc/security-crypto-agility.md).
+They build against an already configured and built in-tree OrangeFS build
+directory; nothing is installed.
+
+  run-tests.sh <build-dir>
+      wire-decode-test  - hand-written PVFS_certificate / PVFS_capability /
+                          PVFS_credential encoders are byte-identical to the
+                          generic endecode macros; valid structures round-trip;
+                          oversized counts, truncated buffers and unterminated
+                          strings are rejected without reading past the buffer
+                          (each message sits against a PROT_NONE guard page);
+                          tampered GETATTR requests fail in PINT_decode with
+                          -PVFS_EPROTO (credential groups, capability handles,
+                          hint count).
+      seccache-test     - server credential, capability and certificate caches
+                          only hit for byte-identical objects (only built when
+                          the server security caches are, i.e. key/cert
+                          builds).
+      crypto-agile-test - stand-alone (OpenSSL only) tests of the signature
+                          envelope and kid key ring: Ed25519, ECDSA P-256 /
+                          P-384, RSA-PSS 2048/3072 (and ML-DSA-44 with a
+                          raised limit when OpenSSL provides it); size limits;
+                          key rotation and revocation; algorithm policy and
+                          legacy RSA/SHA-1 compatibility (legacy signatures
+                          are byte-identical to the old EVP_Sign output);
+                          rejection of every single-bit flip and of
+                          alg_id / kid / kid_len / sig_len / version /
+                          payload / context tampering.
+      trust-profile-test - stand-alone: CryptoProfile presets (modern,
+                          strict, compat), AllowedAlgorithms /
+                          LegacyCryptoCompat overrides, reference-counted key
+                          ring and PINT_keyring_foreach.
+      trust-config-test - configuration parser: TrustStore as the unified
+                          name for KeyStore (key) / CAFile (pki), legacy names,
+                          conflicting paths, CryptoProfile validation.
+      trust-reload-test - PINT_security_policy_reload against the real
+                          server caches: ring swap, in-flight ring references,
+                          purge of newly revoked / removed kids, and every
+                          refused reload keeping the previous trust state
+                          (key/pki builds only); in pki builds also the
+                          reloadable CA bundle: parse/validate, refcounted
+                          store swap, refusal of empty/corrupt/truncated/
+                          leaf/missing files, CA change detection, and the
+                          certificate and credential cache purge.
+      On an unpatched tree only the message-level wire checks are compiled
+      (-DLEGACY_TREE), which is how the pre-fix crash is reproduced.
+
+  setparam-it.sh <build-dir> <tcp-port>
+      Starts one local server from a default (no-security) build and checks
+      that a non-root client is denied every state-changing mgmt_setparam
+      (TurnOffTimeouts, debug mask, server mode, drop caches) while
+      pvfs2-ping still works and root is allowed.  Needs passwordless sudo
+      for the root cases.  The stock admin tools do not report per-server
+      setparam errors, so outcomes are read from the server log.
+
+  agile-smoke.sh <install-prefix> <base-tcp-port>
+      Live key-mode scenarios against an installed key-mode build: server /
+      client key matrix (RSA-PSS, Ed25519, ECDSA P-256 / P-384, mixed),
+      legacy RSA/SHA-1 client rejected by default and accepted with
+      LegacyCryptoCompat, AllowedAlgorithms enforcement, client key rotation
+      with two trusted kids, RevokedKeyIDs, and refusal to start with a
+      ServerKey the policy does not allow.
+
+  sighup-smoke.sh <install-prefix> <tcp-port>
+      Live key-mode SIGHUP reload on one running server (TrustStore and
+      CryptoProfile config names): a key added to the TrustStore works right
+      after SIGHUP; a kid added to RevokedKeyIDs is rejected right after
+      SIGHUP and its cached entries are purged; a corrupt or empty
+      TrustStore is refused while the server stays up with the previous
+      trust; CryptoProfile strict/modern switches live; a burst of 20
+      SIGHUPs; same server pid throughout.
+
+  pki-smoke.sh <install-prefix> <tcp-port> [ldap-port]
+      Live pki-mode test against an installed --enable-security=pki build.
+      Starts a throwaway, unprivileged slapd on 127.0.0.1:<ldap-port>
+      (default tcp-port+10; config and database under /tmp, never the
+      system LDAP config; set SLAPD_ROOT to an unpacked slapd package if
+      slapd is not installed) with users mapped by certificate CN, makes
+      CA A, CA B and user certificates, and checks: I/O with a CA A user
+      certificate and LDAP uid mapping; AdminIssuers by certificate subject
+      (the admin DN gets admin requests and uid 0 ownership, a non-admin DN
+      mapped to uid 0 is denied and its mkdir squashed to 65534); SIGHUP
+      swap of the TrustStore from CA A to CA B on the same server (B users
+      accepted at once, cached A users rejected at once, cache purge
+      reported); corrupt, empty, leaf-only and missing TrustStore refused
+      with the server alive; an A+B bundle; an unchanged reload purging
+      nothing; a burst of 20 SIGHUPs; no processes left afterwards.
+
+Example:
+  ./prepare && ./configure --enable-security=key && make
+  test/security-regress/run-tests.sh .
