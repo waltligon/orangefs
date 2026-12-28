@@ -900,16 +900,45 @@ int PINT_verify_credential(const PVFS_credential *cred)
     gossip_debug(GOSSIP_SECURITY_DEBUG, "Verifying credential: %s\n",
                  PINT_util_bytes2str(cred->signature, sigbuf, 4));
 
-    /* Are we suppose to check for timeouts? */
+    /* Are we suppose to check for timeouts?  A credential must not be
+     * expired, and its remaining lifetime must not exceed
+     * MaxCredentialTimeoutSecs (never below CredentialTimeoutSecs) plus
+     * clock skew: clients sign their own credentials, so without this
+     * ceiling a client could mint one that is valid for years. */
     if ( !config->bypass_timeout_check )
     {
-       /* check credential for a timeout */
-       if (PINT_util_get_current_time() > cred->timeout)
+       uint64_t now = (uint64_t) PINT_util_get_current_time();
+       uint64_t ceiling = (uint64_t) (config->max_credential_timeout >
+                                      config->credential_timeout ?
+                                      config->max_credential_timeout :
+                                      config->credential_timeout);
+       int life = PINT_cred_lifetime_check((uint64_t) cred->timeout, now,
+                                           ceiling + PINT_SECURITY_CLOCK_SKEW);
+
+       if (life == PINT_CRED_LIFETIME_EXPIRED)
        {
            gossip_debug(GOSSIP_SECURITY_DEBUG, "Credential (%s) expired "
                         "(timeout %llu)\n", 
                         PINT_util_bytes2str(cred->signature, sigbuf, 4),
                         llu(cred->timeout));
+           return 0;
+       }
+       if (life == PINT_CRED_LIFETIME_TOO_LONG)
+       {
+           static uint64_t last_logged;
+
+           /* at most one line per second; the check runs before the
+            * signature is verified */
+           if (now != last_logged)
+           {
+               last_logged = now;
+               gossip_err("Security: credential from %.64s (uid %u) "
+                          "rejected: remaining lifetime %llu s exceeds "
+                          "MaxCredentialTimeoutSecs %llu + %d s clock "
+                          "skew\n", cred->issuer, (unsigned) cred->userid,
+                          llu((uint64_t) cred->timeout - now), llu(ceiling),
+                          PINT_SECURITY_CLOCK_SKEW);
+           }
            return 0;
        }
     }
@@ -1631,7 +1660,8 @@ static void swap_str(char **a, char **b)
 
 /*  PINT_security_reload
  *
- *  SIGHUP: re-read the trust store, RevokedKeyIDs, AdminIssuers and the
+ *  SIGHUP: re-read the trust store, RevokedKeyIDs, RevokedKeyIDsFile,
+ *  AdminIssuers and the
  *  algorithm policy (CryptoProfile, AllowedAlgorithms, LegacyCryptoCompat)
  *  from newcfg, a freshly parsed configuration.  Called from the server
  *  main loop, never from a signal handler.  On success the security
@@ -1753,6 +1783,7 @@ int PINT_security_reload(struct server_configuration_s *newcfg)
     swap_str(&live->allowed_algorithms, &newcfg->allowed_algorithms);
     swap_str(&live->legacy_crypto_compat, &newcfg->legacy_crypto_compat);
     swap_str(&live->revoked_key_ids, &newcfg->revoked_key_ids);
+    swap_str(&live->revoked_key_ids_file, &newcfg->revoked_key_ids_file);
     swap_str(&live->admin_issuers, &newcfg->admin_issuers);
 
     gossip_err("Security: reload OK: TrustStore %s, CryptoProfile %s: "

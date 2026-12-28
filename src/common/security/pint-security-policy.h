@@ -18,6 +18,13 @@
  *                      PKCS#1 v1.5 key transport.  Only for rolling upgrades
  *                      from releases without the signature envelope.
  *   RevokedKeyIDs      comma separated hex key ids that are rejected
+ *   RevokedKeyIDsFile  file of hex key ids that are rejected (one or more
+ *                      per line, '#' comments), merged with RevokedKeyIDs
+ *                      and re-read on SIGHUP; a missing, unreadable or
+ *                      malformed file fails start-up or the reload (the
+ *                      previous ring stays active), an empty one revokes
+ *                      nothing.  fs.conf never changes when a key is
+ *                      revoked, so all servers keep serving the same bytes.
  *   CAKeyFile          certificate mode: CA private key used to issue user
  *                      certificates when ServerKey is not the CA key
  *   CryptoProfile      modern (default), strict or compat; the preset that

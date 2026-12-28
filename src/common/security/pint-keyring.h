@@ -66,6 +66,20 @@ int PINT_keyring_revoke(PINT_keyring *ring,
                         const unsigned char kid[PINT_SIG_KID_LEN]);
 /* parse a comma/space separated list of hex kids and revoke them */
 int PINT_keyring_revoke_list(PINT_keyring *ring, const char *list);
+/* parse RevokedKeyIDsFile text and revoke the kids: hex kids separated by
+ * commas, white space or new lines; '#' starts a comment that runs to the
+ * end of the line; blank lines are ignored.  Text with no kids (empty or
+ * comments only) is valid.  *count (optional) gets the number of kids.
+ * PINT_SIG_EINVAL on a malformed kid or a NUL byte; the ring may then hold
+ * some of the kids, so callers discard it. */
+int PINT_keyring_revoke_text(PINT_keyring *ring, const char *text,
+                             size_t len, int *count);
+/* read path (at most PINT_KEYRING_REVOKE_FILE_MAX bytes) and apply it with
+ * PINT_keyring_revoke_text.  PINT_SIG_EIO (errno set) if it cannot be
+ * opened or read, PINT_SIG_ETOOBIG if it is too large. */
+#define PINT_KEYRING_REVOKE_FILE_MAX (4 * 1024 * 1024)
+int PINT_keyring_revoke_file(PINT_keyring *ring, const char *path,
+                             int *count);
 int PINT_keyring_is_revoked(PINT_keyring *ring,
                             const unsigned char kid[PINT_SIG_KID_LEN]);
 

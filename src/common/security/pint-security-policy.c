@@ -7,6 +7,7 @@
  */
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 
 #include <openssl/evp.h>
 
@@ -180,11 +181,40 @@ static int new_ring(const struct server_configuration_s *config,
         PINT_keyring_free(ring);
         return -PVFS_EINVAL;
     }
+    if (config->revoked_key_ids_file)
+    {
+        const char *path = config->revoked_key_ids_file;
+        int nfile = 0, fret;
+
+        errno = 0;
+        fret = PINT_keyring_revoke_file(ring, path, &nfile);
+        if (fret == PINT_SIG_EIO)
+        {
+            gossip_err("Security: RevokedKeyIDsFile %s: cannot read: %s\n",
+                       path, strerror(errno ? errno : EIO));
+        }
+        else if (fret != PINT_SIG_OK)
+        {
+            gossip_err("Security: RevokedKeyIDsFile %s: %s; expected "
+                       "%d-digit hex key ids separated by commas, white "
+                       "space or new lines ('#' comments)\n", path,
+                       fret == PINT_SIG_ETOOBIG ? "file too large" :
+                       "malformed key id", 2 * PINT_SIG_KID_LEN);
+        }
+        if (fret != PINT_SIG_OK)
+        {
+            PINT_keyring_free(ring);
+            return -PVFS_EINVAL;
+        }
+        gossip_err("Security: RevokedKeyIDsFile %s: %d revoked key id%s\n",
+                   path, nfile, nfile == 1 ? "" : "s");
+    }
     if (signing_key && PINT_sig_key_id(signing_key, kid) == PINT_SIG_OK &&
         PINT_keyring_is_revoked(ring, kid))
     {
         gossip_err("Security: ServerKey (kid %s) is listed in "
-                   "RevokedKeyIDs\n", PINT_sig_kid_to_hex(kid, kidhex));
+                   "RevokedKeyIDs or RevokedKeyIDsFile\n",
+                   PINT_sig_kid_to_hex(kid, kidhex));
         PINT_keyring_free(ring);
         return -PVFS_EINVAL;
     }
