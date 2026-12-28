@@ -293,7 +293,7 @@ static KEYWORD_CB(mount)
     {
         strncpy(options->mount_point,
                 options->mounts.mounts[0].mount_point, MAX_PATH - 1);
-        options->mount_point[MAX_PATH - 1] = ' ';
+        options->mount_point[MAX_PATH - 1] = '\0';
     }
 
     return 0;
