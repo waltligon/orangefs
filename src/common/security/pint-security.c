@@ -628,7 +628,7 @@ int PINT_verify_capability(const PVFS_capability *cap)
     PINT_sig_cap_fields fields;
     unsigned char *canon = NULL;
     EVP_PKEY *bound_key = NULL;
-    int nsegs, ret;
+    int nsegs, ret, pre;
     
     if (cap == NULL || cap->issuer == NULL || cap->signature == NULL ||
         (cap->num_handles != 0 && cap->handle_array == NULL))
@@ -648,40 +648,28 @@ int PINT_verify_capability(const PVFS_capability *cap)
     PINT_debug_capability(cap, "Verifying");
 
     /* only servers issue capabilities: the issuer must be "S:<alias>" and
-     * (below) the verifying key must carry the server role; a client key,
-     * even one in the KeyStore, can never mint a capability */
-    if (strncmp(cap->issuer, "S:", 2) != 0 || cap->issuer[2] == '\0')
+     * (below) the verifying key must carry the server role, so a client
+     * key, even one in the KeyStore, can never mint a capability.  Unless
+     * timeouts are turned off the capability must not be expired and must
+     * not live longer than CapabilityTimeoutSecs (plus clock skew), so a
+     * compromised key cannot mint a long-lived capability either. */
+    pre = PINT_issuer_cap_precheck(cap->issuer, (uint64_t) cap->timeout,
+                                   (uint64_t) PINT_util_get_current_time(),
+                                   (uint64_t) config->capability_timeout +
+                                   PINT_SECURITY_CLOCK_SKEW,
+                                   !config->bypass_timeout_check);
+    if (pre != PINT_CAP_PRECHECK_OK)
     {
-        gossip_debug(GOSSIP_SECURITY_DEBUG, "Capability rejected: issuer "
-                     "'%s' is not a server\n", cap->issuer);
+        char buf[16];
+        gossip_debug(GOSSIP_SECURITY_DEBUG, "Capability (%s) from %s "
+                     "rejected: %s (timeout %llu)\n",
+                     PINT_util_bytes2str(cap->signature, buf, 4), cap->issuer,
+                     pre == PINT_CAP_PRECHECK_NOT_SERVER ?
+                         "issuer is not a server" :
+                     pre == PINT_CAP_PRECHECK_EXPIRED ? "expired" :
+                         "lifetime exceeds CapabilityTimeoutSecs",
+                     llu(cap->timeout));
         return 0;
-    }
-
-    /* Are we suppose to check for timeouts? */
-    if ( !config->bypass_timeout_check )
-    {
-       PVFS_time now = PINT_util_get_current_time();
-       /* Check capability timeout */
-       if (now > cap->timeout)
-       {
-           char buf[16];
-           gossip_debug(GOSSIP_SECURITY_DEBUG, "Capability (%s) expired "
-                                               "(timeout %llu)\n"
-                      ,PINT_util_bytes2str(cap->signature, buf, 4)
-                      ,llu(cap->timeout));
-           return 0;
-       }
-       /* lifetime ceiling: no issuer may grant more than
-        * CapabilityTimeoutSecs (plus clock skew) */
-       if (cap->timeout > now + (PVFS_time) config->capability_timeout +
-                          PINT_SECURITY_CLOCK_SKEW)
-       {
-           gossip_debug(GOSSIP_SECURITY_DEBUG, "Capability from %s rejected: "
-                        "timeout %llu exceeds the %d s lifetime ceiling\n",
-                        cap->issuer, llu(cap->timeout),
-                        config->capability_timeout + PINT_SECURITY_CLOCK_SKEW);
-           return 0;
-       }
     }
 
 #ifdef ENABLE_SECURITY_CERT

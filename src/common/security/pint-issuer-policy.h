@@ -30,4 +30,21 @@ int PINT_issuer_squash_root(uint32_t *uid, uint32_t num_groups,
                             uint32_t *groups, uint32_t squash_uid,
                             uint32_t squash_gid);
 
+/* Capability checks made before signature verification:
+ *   - only servers issue capabilities: issuer must be "S:<alias>";
+ *   - if check_time: not expired (timeout >= now) and not valid for longer
+ *     than max_lifetime seconds from now (CapabilityTimeoutSecs plus the
+ *     tolerated clock skew).
+ * Returns PINT_CAP_PRECHECK_OK or the reason for rejection. */
+enum
+{
+    PINT_CAP_PRECHECK_OK = 0,
+    PINT_CAP_PRECHECK_NOT_SERVER,
+    PINT_CAP_PRECHECK_EXPIRED,
+    PINT_CAP_PRECHECK_TOO_LONG
+};
+int PINT_issuer_cap_precheck(const char *issuer, uint64_t timeout,
+                             uint64_t now, uint64_t max_lifetime,
+                             int check_time);
+
 #endif /* PINT_ISSUER_POLICY_H */

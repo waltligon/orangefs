@@ -77,6 +77,28 @@ int PINT_issuer_squash_root(uint32_t *uid, uint32_t num_groups,
     return changed;
 }
 
+int PINT_issuer_cap_precheck(const char *issuer, uint64_t timeout,
+                             uint64_t now, uint64_t max_lifetime,
+                             int check_time)
+{
+    if (issuer == NULL || strncmp(issuer, "S:", 2) != 0 || issuer[2] == '\0')
+    {
+        return PINT_CAP_PRECHECK_NOT_SERVER;
+    }
+    if (check_time)
+    {
+        if (now > timeout)
+        {
+            return PINT_CAP_PRECHECK_EXPIRED;
+        }
+        if (timeout - now > max_lifetime)
+        {
+            return PINT_CAP_PRECHECK_TOO_LONG;
+        }
+    }
+    return PINT_CAP_PRECHECK_OK;
+}
+
 /*
  * Local variables:
  *  c-indent-level: 4
