@@ -297,6 +297,34 @@ AX_OPENSSL
 dnl check to see if the "fast" getgrouplist function is available
 AX_GETGROUPLIST
 
+dnl security mode: --enable-security=none|key|pki
+dnl   none  no signed credentials or capabilities (default)
+dnl   key   key-based security (KeyStore/TrustStore of public keys)
+dnl   pki   certificate-based security (X.509 user certificates, CA)
+dnl   cert  deprecated alias for pki
+dnl --disable-security is none.  The older --enable-security-key and
+dnl --enable-security-cert switches still work and mean key and pki.
+SECURITY_MODE=
+AC_ARG_ENABLE(security,
+[  --enable-security=MODE  Security mode: none (default), key or pki
+                          (cert is a deprecated alias for pki;
+                          --disable-security means none)],
+[case "x$enableval" in
+    xno|xnone)
+        SECURITY_MODE=none ;;
+    xkey)
+        SECURITY_MODE=key ;;
+    xpki)
+        SECURITY_MODE=pki ;;
+    xcert)
+        SECURITY_MODE=pki
+        AC_MSG_WARN([--enable-security=cert is deprecated; use --enable-security=pki]) ;;
+    xyes)
+        AC_MSG_ERROR([--enable-security needs a mode: none, key or pki]) ;;
+    *)
+        AC_MSG_ERROR([unknown security mode '$enableval' (use none, key or pki)]) ;;
+esac])
+
 dnl check for key-based security
 AC_ARG_ENABLE(security-key,
 [  --enable-security-key   Enables key-based security],
@@ -321,6 +349,35 @@ else
 fi],
 [ENABLE_SECURITY_CERT=]
 )
+
+dnl reconcile --enable-security=MODE with the older switches
+if test "x$SECURITY_MODE" != "x"; then
+    if test "x$SECURITY_MODE" != "xkey" -a "x$ENABLE_SECURITY_KEY" = "x1"; then
+        AC_MSG_ERROR([--enable-security=$SECURITY_MODE conflicts with --enable-security-key])
+    fi
+    if test "x$SECURITY_MODE" != "xpki" -a "x$ENABLE_SECURITY_CERT" = "x1"; then
+        AC_MSG_ERROR([--enable-security=$SECURITY_MODE conflicts with --enable-security-cert])
+    fi
+    if test "x$SECURITY_MODE" = "xkey" -a "x$ENABLE_SECURITY_KEY" != "x1"; then
+        ENABLE_SECURITY_KEY=1
+        AC_DEFINE(ENABLE_SECURITY_KEY, 1, Define if key-based security is enabled)
+    fi
+    if test "x$SECURITY_MODE" = "xpki" -a "x$ENABLE_SECURITY_CERT" != "x1"; then
+        ENABLE_SECURITY_CERT=1
+        AC_DEFINE(ENABLE_SECURITY_CERT, 1, Define if certificate-based security is enabled)
+    fi
+elif test "x$ENABLE_SECURITY_KEY" = "x1" -a "x$ENABLE_SECURITY_CERT" != "x1"; then
+    SECURITY_MODE=key
+elif test "x$ENABLE_SECURITY_CERT" = "x1" -a "x$ENABLE_SECURITY_KEY" != "x1"; then
+    SECURITY_MODE=pki
+elif test "x$ENABLE_SECURITY_CERT" != "x1" -a "x$ENABLE_SECURITY_KEY" != "x1"; then
+    SECURITY_MODE=none
+fi
+AC_MSG_CHECKING([security mode])
+AC_MSG_RESULT([$SECURITY_MODE])
+AC_DEFINE_UNQUOTED(PVFS2_SECURITY_MODE, "$SECURITY_MODE", [Security mode: none, key or pki])
+AC_SUBST(SECURITY_MODE)
+AC_SUBST(ENABLE_SECURITY_KEY)
 AC_SUBST(ENABLE_SECURITY_CERT)
 
 dnl check for capability cache
