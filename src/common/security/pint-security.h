@@ -30,6 +30,14 @@
 /* permission to remove multiple objects */
 #define PINT_CAP_BATCH_REMOVE (1 << 8)
 
+/* Clock skew tolerated between servers (seconds).  A capability whose
+ * timeout lies further in the future than CapabilityTimeoutSecs plus this
+ * allowance is rejected, so even a stolen server key cannot mint a
+ * long-lived capability. */
+#ifndef PINT_SECURITY_CLOCK_SKEW
+#define PINT_SECURITY_CLOCK_SKEW 300
+#endif
+
 #ifdef WIN32
 #define PINT_SECURITY_CHECK(rc, label, format, ...) \
     do { \
@@ -130,6 +138,13 @@ int PINT_security_initialize(void);
 
 int PINT_security_finalize(void);
 
+#if defined(ENABLE_SECURITY_KEY) || defined(ENABLE_SECURITY_CERT)
+struct server_configuration_s;
+/* SIGHUP live reload of trust store, revocation, AdminIssuers and policy;
+ * see pint-security.c.  Never call from a signal handler. */
+int PINT_security_reload(struct server_configuration_s *newcfg);
+#endif
+
 #ifdef ENABLE_CERTCACHE
 int PINT_security_cache_ca_cert(void);
 #endif
@@ -150,6 +165,28 @@ int PINT_init_credential(PVFS_credential *cred);
 int PINT_sign_credential(PVFS_credential *cred);
 
 int PINT_verify_credential(const PVFS_credential *cred);
+
+/* Issuer-scoped administration (server, key and certificate modes).
+ *
+ * uid 0 is only root -- and so only receives PINT_CAP_ADMIN and bypasses
+ * permission checks -- when the credential comes from an admin issuer:
+ *   - "S:<alias>" of a server of this file system;
+ *   - with AdminIssuers set: an issuer (key mode) or certificate subject
+ *     DN (certificate mode) matching the list ("S:*", "C:*" and other
+ *     trailing-'*' prefixes allowed);
+ *   - without AdminIssuers: any issuer with a key in the local KeyStore
+ *     (key mode), or any certificate that chains to the local CA
+ *     (certificate mode), which keeps single-organization setups as
+ *     before.
+ * Any other issuer is root squashed (uid 0 and gid 0 become 65534).
+ *
+ * PINT_security_cred_is_admin returns 1 for an admin issuer, else 0.
+ * PINT_security_squash_non_admin applies the squash to mapped ids and
+ * returns 1 if it changed them. */
+int PINT_security_cred_is_admin(const PVFS_credential *cred);
+int PINT_security_squash_non_admin(const PVFS_credential *cred,
+                                   PVFS_uid *uid, uint32_t num_groups,
+                                   PVFS_gid *group_array);
 
 void PINT_security_error(const char *prefix, 
                          int err);

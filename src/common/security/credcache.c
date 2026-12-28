@@ -103,7 +103,16 @@ static uint16_t PINT_credcache_get_index(void *data,
 }
 
 /** PINT_credcache_compare
- * Compare credential subjects
+ * Compare a presented credential with a cached (previously verified) one.
+ *
+ * A cache hit lets the server skip signature verification, so every field
+ * covered by the signature (userid, groups, issuer, timeout) must match in
+ * addition to the signature bytes themselves; in certificate mode the
+ * attached certificate must match too.  Matching on the signature alone
+ * would let a client pair a cached signature with a different uid/group
+ * list and be accepted without verification.
+ *
+ * Returns 0 if the credentials are identical, nonzero otherwise.
  */
 static int PINT_credcache_compare(void *data,
                                   void *entry)
@@ -134,7 +143,45 @@ static int PINT_credcache_compare(void *data,
     }
 
     /* compare signatures */
-    return memcmp(kcred->signature, ecred->signature, kcred->sig_size);
+    if (memcmp(kcred->signature, ecred->signature, kcred->sig_size) != 0)
+    {
+        return 1;
+    }
+
+    /* compare every signed field */
+    if (kcred->userid != ecred->userid ||
+        kcred->timeout != ecred->timeout ||
+        kcred->num_groups != ecred->num_groups)
+    {
+        return 1;
+    }
+    if (kcred->num_groups > 0 &&
+        (kcred->group_array == NULL || ecred->group_array == NULL ||
+         memcmp(kcred->group_array, ecred->group_array,
+                kcred->num_groups * sizeof(PVFS_gid)) != 0))
+    {
+        return 1;
+    }
+    if ((kcred->issuer == NULL) != (ecred->issuer == NULL) ||
+        (kcred->issuer != NULL && strcmp(kcred->issuer, ecred->issuer) != 0))
+    {
+        return 1;
+    }
+
+    /* the certificate supplies the verification key in cert mode */
+    if (kcred->certificate.buf_size != ecred->certificate.buf_size)
+    {
+        return 1;
+    }
+    if (kcred->certificate.buf_size > 0 &&
+        (kcred->certificate.buf == NULL || ecred->certificate.buf == NULL ||
+         memcmp(kcred->certificate.buf, ecred->certificate.buf,
+                kcred->certificate.buf_size) != 0))
+    {
+        return 1;
+    }
+
+    return 0;
 }
 
 /** PINT_credcache_cleanup()
@@ -238,7 +285,36 @@ int PINT_credcache_finalize(void)
  */
 seccache_entry_t * PINT_credcache_lookup(PVFS_credential *cred)
 {
-    return PINT_seccache_lookup(credcache, cred);
+    struct server_configuration_s *config =
+        PINT_server_config_mgr_get_config();
+    seccache_entry_t *entry;
+
+    entry = PINT_seccache_lookup(credcache, cred);
+
+    /* a hit skips verification, so the signing key must still be trusted:
+     * a kid revoked since the credential was cached is an immediate miss */
+    if (entry != NULL)
+    {
+        credcache_data_t *d = (credcache_data_t *) entry->data;
+        if (d->has_kid && PINT_seccache_kid_revoked(d->kid))
+        {
+            gossip_debug(GOSSIP_SECCACHE_DEBUG, "%s: cached credential "
+                         "signed by a revoked key\n", __func__);
+            PINT_seccache_remove(credcache, entry);
+            return NULL;
+        }
+    }
+
+    /* a hit skips verification, so it must not outlive the credential */
+    if (entry != NULL && (config == NULL || !config->bypass_timeout_check) &&
+        PINT_util_get_current_time() > cred->timeout)
+    {
+        gossip_debug(GOSSIP_SECCACHE_DEBUG, "%s: cached credential "
+                     "expired\n", __func__);
+        return NULL;
+    }
+
+    return entry;
 }
 
 /** PINT_credcache_insert
@@ -248,6 +324,7 @@ seccache_entry_t * PINT_credcache_lookup(PVFS_credential *cred)
 int PINT_credcache_insert(const PVFS_credential *cred)
 {
     PVFS_credential *cachecred;
+    credcache_data_t *d = NULL;
     int ret = 0;
 
     cachecred = PINT_dup_credential(cred);
@@ -255,11 +332,31 @@ int PINT_credcache_insert(const PVFS_credential *cred)
     {
         ret = -PVFS_ENOMEM;
     }
+    else
+    {
+        d = (credcache_data_t *) calloc(1, sizeof(*d));
+        if (d == NULL)
+        {
+            PINT_cleanup_credential(cachecred);
+            ret = -PVFS_ENOMEM;
+        }
+        else
+        {
+            d->cred = *cachecred;
+            d->has_kid = PINT_seccache_sig_kid(cred->signature,
+                                               cred->sig_size, d->kid);
+        }
+        free(cachecred);
+    }
 
     if (ret == 0)
     {
-        ret = PINT_seccache_insert(credcache, cachecred, 
-                                   sizeof(PVFS_credential));
+        ret = PINT_seccache_insert(credcache, d, sizeof(*d));
+        if (ret != 0)
+        {
+            PINT_cleanup_credential(&d->cred);
+            free(d);
+        }
     }
 
     if (ret != 0)
@@ -268,6 +365,52 @@ int PINT_credcache_insert(const PVFS_credential *cred)
     }
 
     return ret;
+}
+
+static int credcache_kid_match(void *arg, void *entry)
+{
+    seccache_entry_t *e = (seccache_entry_t *) entry;
+    credcache_data_t *d;
+    if (e == NULL || e->data == NULL)
+    {
+        return 1;
+    }
+    d = (credcache_data_t *) e->data;
+    return !(d->has_kid && memcmp(d->kid, arg, SECCACHE_KID_LEN) == 0);
+}
+
+/** PINT_credcache_purge_by_kid
+ * Removes every credential signed with kid (e.g. after revocation).
+ * Returns the number of entries removed.
+ */
+int PINT_credcache_purge_by_kid(const unsigned char *kid)
+{
+    if (kid == NULL)
+    {
+        return -PVFS_EINVAL;
+    }
+    return PINT_seccache_purge(credcache, credcache_kid_match, (void *) kid);
+}
+
+static int credcache_match_all(void *arg, void *entry)
+{
+    seccache_entry_t *e = (seccache_entry_t *) entry;
+    (void) arg;
+    /* keep each chain's placeholder entry (no data) */
+    return (e == NULL || e->data == NULL);
+}
+
+/** PINT_credcache_purge_all
+ * Removes every entry (e.g. after the CA trust store changed).
+ * Returns the number of entries removed.
+ */
+int PINT_credcache_purge_all(void)
+{
+    if (credcache == NULL)
+    {
+        return 0;
+    }
+    return PINT_seccache_purge(credcache, credcache_match_all, NULL);
 }
 
 #endif /* ENABLE_CREDCACHE */

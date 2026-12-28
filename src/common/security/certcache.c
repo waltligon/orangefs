@@ -15,6 +15,7 @@
 
 #include <openssl/x509.h>
 #include <openssl/asn1.h>
+#include <openssl/evp.h>
 
 #include "certcache.h"
 #include "pvfs2-debug.h"
@@ -114,7 +115,7 @@ static ASN1_UTCTIME *get_expiration(const PVFS_certificate *cert)
         return 0;
     }
 
-    notAfter = (ASN1_STRING *)X509_get_notAfter(xcert);
+    notAfter = (ASN1_STRING *)X509_get0_notAfter(xcert);
     certexp  = (ASN1_UTCTIME *)(ASN1_STRING_dup(notAfter));
     //certexp = M_ASN1_UTCTIME_dup(X509_get_notAfter(xcert));
 
@@ -145,6 +146,20 @@ static certcache_data_t *PINT_certcache_new_data(
 
     strncpy(data->subject, subject, sizeof(subject));
 
+    /* digest of the full certificate, used to require an exact match */
+    data->digest_valid = 0;
+    if (cert->buf != NULL && cert->buf_size > 0)
+    {
+        unsigned int dlen = 0;
+
+        if (EVP_Digest(cert->buf, cert->buf_size, data->digest, &dlen,
+                       EVP_sha256(), NULL) == 1 &&
+            dlen == CERTCACHE_DIGEST_SIZE)
+        {
+            data->digest_valid = 1;
+        }
+    }
+
     /* copy other fields */
     data->uid = uid;
     data->num_groups = num_groups;
@@ -162,6 +177,7 @@ static certcache_data_t *PINT_certcache_new_data(
     else
     {
         data->num_groups = 0;
+        data->group_array = NULL;
     }
 
     data->expiration = get_expiration(cert);
@@ -214,12 +230,21 @@ static uint16_t PINT_certcache_get_index(void * data,
 }
 
 /** PINT_certcache_compare
- * Compare certificate subjects
+ * Compare certificates.
+ *
+ * A certificate cache hit skips CA chain verification and supplies the
+ * mapped uid/groups, so subject equality alone is not sufficient: anyone
+ * can mint a self-signed certificate with a cached subject (including the
+ * CA subject, which is cached as root).  Require the same subject AND an
+ * identical certificate (SHA-256 over the certificate bytes).
+ *
+ * Returns 0 if the certificates are identical, nonzero otherwise.
  */
 static int PINT_certcache_compare(void * data,
                                   void * entry)
 {
     certcache_data_t *certdata = (certcache_data_t *) data;
+    certcache_data_t *edata;
     seccache_entry_t *pentry = (seccache_entry_t *) entry;
 
     /* ignore chain end marker */
@@ -228,9 +253,21 @@ static int PINT_certcache_compare(void * data,
         return 1;
     }
 
+    edata = (certcache_data_t *) pentry->data;
+
     /* compare subjects */
-    return strcmp(certdata->subject, 
-                  ((certcache_data_t *) pentry->data)->subject);
+    if (strcmp(certdata->subject, edata->subject) != 0)
+    {
+        return 1;
+    }
+
+    /* compare certificate digests */
+    if (!certdata->digest_valid || !edata->digest_valid)
+    {
+        return 1;
+    }
+
+    return memcmp(certdata->digest, edata->digest, CERTCACHE_DIGEST_SIZE);
 }
 
 /** PINT_certcache_cleanup_data
@@ -367,3 +404,24 @@ int PINT_certcache_insert(const PVFS_certificate * cert,
 }
 
 #endif /* ENABLE_CERTCACHE */
+
+static int certcache_match_all(void *arg, void *entry)
+{
+    seccache_entry_t *e = (seccache_entry_t *) entry;
+    (void) arg;
+    /* keep each chain's placeholder entry (no data) */
+    return (e == NULL || e->data == NULL);
+}
+
+/** PINT_certcache_purge_all
+ * Removes every entry (e.g. after the CA trust store changed).
+ * Returns the number of entries removed.
+ */
+int PINT_certcache_purge_all(void)
+{
+    if (certcache == NULL)
+    {
+        return 0;
+    }
+    return PINT_seccache_purge(certcache, certcache_match_all, NULL);
+}

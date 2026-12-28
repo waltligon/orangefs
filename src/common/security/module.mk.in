@@ -2,7 +2,7 @@ DIR := src/common/security
 SERVERSRC += $(DIR)/security-util.c \
              $(DIR)/pint-uid-map.c
 
-NEEDCACHE = $(or ENABLE_CAPCACHE, ENABLE_CERTCACHE, ENABLE_CERTCACHE)
+NEEDCACHE := $(or $(ENABLE_CAPCACHE),$(ENABLE_CREDCACHE),$(ENABLE_CERTCACHE))
 
 ifdef NEEDCACHE
 SERVERSRC += $(DIR)/seccache.c
@@ -17,7 +17,14 @@ LIBSRC += $(DIR)/security-util.c \
 
 ifdef ENABLE_SECURITY_KEY
 SERVERSRC += $(DIR)/pint-security.c \
-             $(DIR)/security-hash.c
+             $(DIR)/security-hash.c \
+             $(DIR)/pint-crypto-agile.c \
+             $(DIR)/pint-keyring.c \
+             $(DIR)/pint-security-policy.c \
+             $(DIR)/pint-issuer-policy.c
+
+LIBSRC += $(DIR)/pint-crypto-agile.c \
+          $(DIR)/pint-keyring.c
 
 ifdef ENABLE_CREDCACHE
 SERVERSRC += $(DIR)/credcache.c
@@ -26,11 +33,19 @@ endif
 else ifdef ENABLE_SECURITY_CERT
 SERVERSRC += $(DIR)/pint-security.c \
              $(DIR)/security-hash.c \
+             $(DIR)/pint-crypto-agile.c \
+             $(DIR)/pint-keyring.c \
+             $(DIR)/pint-security-policy.c \
+             $(DIR)/pint-issuer-policy.c \
+             $(DIR)/pint-key-transport.c \
              $(DIR)/pint-cert.c \
              $(DIR)/cert-util.c \
              $(DIR)/pint-ldap-map.c
 
-LIBSRC += $(DIR)/cert-util.c
+LIBSRC += $(DIR)/cert-util.c \
+          $(DIR)/pint-key-transport.c \
+          $(DIR)/pint-crypto-agile.c \
+          $(DIR)/pint-keyring.c
 
 ifdef ENABLE_CREDCACHE
 SERVERSRC += $(DIR)/credcache.c

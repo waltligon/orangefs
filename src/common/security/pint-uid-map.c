@@ -5,7 +5,7 @@
  *
  * Identity-mapping functions                                                                
  *
- */
+*/
 
 #include <stdlib.h>
 #include <stdio.h>
@@ -30,7 +30,6 @@
 #include "certcache.h"
 #endif
 
-extern X509_STORE *trust_store;
 #endif
 
 #if defined(ENABLE_SECURITY_CERT) && !defined(ENABLE_CERTCACHE)
@@ -41,8 +40,9 @@ static int check_ca_cert(PVFS_credential *cred)
     int ret;
     X509 *xcert;
     X509_STORE_CTX *ctx;
+    X509_STORE *store;
     X509_NAME *subject;
-    X509_OBJECT obj;
+    X509_OBJECT *obj;
 
     if (cred == NULL)
     {
@@ -64,28 +64,34 @@ static int check_ca_cert(PVFS_credential *cred)
         return -PVFS_ESECURITY;
     }
 
-    /* load trust store into context */
-    if (!X509_STORE_CTX_init(ctx, trust_store, NULL, NULL))
+    /* load trust store into context (a reference: SIGHUP may swap it) */
+    store = PINT_trust_store_get();
+    if (store == NULL || !X509_STORE_CTX_init(ctx, store, NULL, NULL))
     {
+        PINT_trust_store_put(store);
         X509_STORE_CTX_free(ctx);
         X509_free(xcert);
         return -PVFS_ESECURITY;
     }
 
     /* get cert subject */
-    if ((subject = X509_get_subject_name(xcert)) == NULL)
+    if ((subject = X509_get_subject_name(xcert)) == NULL ||
+        (obj = X509_OBJECT_new()) == NULL)
     {
         X509_STORE_CTX_cleanup(ctx);
         X509_STORE_CTX_free(ctx);
+        PINT_trust_store_put(store);
         X509_free(xcert);
         return -PVFS_ESECURITY;
     }
 
     /* search trust store by subject */
-    ret = X509_STORE_get_by_subject(ctx, X509_LU_X509, subject, &obj);
+    ret = X509_STORE_CTX_get_by_subject(ctx, X509_LU_X509, subject, obj);
 
+    X509_OBJECT_free(obj);
     X509_STORE_CTX_cleanup(ctx);
     X509_STORE_CTX_free(ctx);
+    PINT_trust_store_put(store);
     X509_free(xcert);
 
     return ret;
@@ -93,10 +99,10 @@ static int check_ca_cert(PVFS_credential *cred)
 #endif
 
 /* map credential to uid/group list */
-int PINT_map_credential(PVFS_credential *cred, 
-                        PVFS_uid *uid,
-                        uint32_t *num_groups,
-                        PVFS_gid *group_array)
+static int map_credential_ids(PVFS_credential *cred,
+                              PVFS_uid *uid,
+                              uint32_t *num_groups,
+                              PVFS_gid *group_array)
 {
     int ret = 0; 
 #ifdef ENABLE_CERTCACHE
@@ -104,22 +110,13 @@ int PINT_map_credential(PVFS_credential *cred,
     certcache_data_t *data;
 #endif
 
-    gossip_ldebug(GOSSIP_SECURITY_DEBUG, 
-                  "mapping credential to uid/group list\n");
-
-    if (cred == NULL || uid == NULL || 
-        num_groups == NULL || group_array == NULL)
+    if (cred == NULL || uid == NULL || num_groups == NULL)
     {
-        gossip_ldebug(GOSSIP_SECURITY_DEBUG,
-                      "Invalid *cred, *uid, *num_groups or *group_array");
         return -PVFS_EINVAL;
     }
 
-    //DEBUG_PVFS_CREDENTIAL(GOSSIP_SECURITY_DEBUG, cred);
-
 #ifdef ENABLE_SECURITY_CERT
 
-    gossip_ldebug(GOSSIP_SECURITY_DEBUG, "ENABLE CERTS\n");
     /* do not map unsigned credential (fields won't be used) */
     if (IS_UNSIGNED_CRED(cred))
     {
@@ -132,7 +129,6 @@ int PINT_map_credential(PVFS_credential *cred,
 
 #ifdef ENABLE_CERTCACHE
     /* check certificate cache -- note: CA cert is cached as root */
-    gossip_ldebug(GOSSIP_SECURITY_DEBUG, "ENABLE CERTCACHE\n");
     entry = PINT_certcache_lookup(&cred->certificate);
     if (entry != NULL)
     {        
@@ -162,12 +158,11 @@ int PINT_map_credential(PVFS_credential *cred,
             }
         }
     }
-#else /* NOT ENABLE_CERTCACHE */
+#else /* ENABLE_CERTCACHE */
     /* if provided certificate is the CA certificate, map to root user 
      * this is used primarily when creating a new file system 
      * note that the credential must have been signed by the CA private key
      */
-    gossip_ldebug(GOSSIP_SECURITY_DEBUG, "NOT ENABLE CERTCACHE\n");
     ret = check_ca_cert(cred);
     if (ret > 0)
     {
@@ -175,7 +170,7 @@ int PINT_map_credential(PVFS_credential *cred,
         *num_groups = 1;
         group_array[0] = 0;
 
-        gossip_ldebug(GOSSIP_SECURITY_DEBUG, "Mapped credential to root\n");
+        gossip_debug(GOSSIP_SECURITY_DEBUG, "Mapped credential to root\n");
 
         return 0;
     }
@@ -189,34 +184,84 @@ int PINT_map_credential(PVFS_credential *cred,
     ret = PINT_ldap_map_credential(cred, uid, num_groups, group_array);
 #endif  /* ENABLE_CERTCACHE */
 
-#else /* NOT ENABLE_SECURITY_CERT */
-    gossip_ldebug(GOSSIP_SECURITY_DEBUG, "NOT ENABLE CERTS\n");
-    /* return info in credential */
+#else /* ENABLE_SECURITY_CERT */
+    /* return info in credential; callers supply a group_array of
+       PVFS_SYS_LIMIT_GROUPS entries */
+    if (cred->num_groups > PVFS_SYS_LIMIT_GROUPS ||
+        (cred->num_groups > 0 && cred->group_array == NULL))
+    {
+        return -PVFS_EINVAL;
+    }
     *uid = cred->userid;
     *num_groups = cred->num_groups;
     memcpy(group_array, cred->group_array, 
            cred->num_groups * sizeof(PVFS_gid));
 #endif /* ENABLE_SECURITY_CERT */
 
-    gossip_ldebug(GOSSIP_SECURITY_DEBUG, "*uid %d *num_groups %d\n",
-           *uid, *num_groups);
-
     /* return -PVFS_EINVAL if no groups */
-    if (ret == 0 && *num_groups == 0)
+    if (ret == 0 && num_groups == 0)
     {
-        gossip_err("%s: No groups found in map_credential\n", __func__);
         ret = -PVFS_EINVAL;
     }
     
     return ret;
 }
 
-/*      
- * Local variables:
- *  c-indent-level: 4
- *  c-basic-offset: 4
- * End:
- *  
- * vim: ts=8 sts=4 sw=4 expandtab
- */ 
+#ifdef ENABLE_SECURITY_CERT
+/* ids carried in the credential itself (server-issued credentials) */
+static int credential_ids(PVFS_credential *cred, PVFS_uid *uid,
+                          uint32_t *num_groups, PVFS_gid *group_array)
+{
+    if (cred->num_groups == 0 || cred->num_groups > PVFS_SYS_LIMIT_GROUPS ||
+        cred->group_array == NULL)
+    {
+        return -PVFS_EINVAL;
+    }
+    *uid = cred->userid;
+    *num_groups = cred->num_groups;
+    memcpy(group_array, cred->group_array,
+           cred->num_groups * sizeof(PVFS_gid));
+    return 0;
+}
+#endif
 
+int PINT_map_credential(PVFS_credential *cred, 
+                        PVFS_uid *uid,
+                        uint32_t *num_groups,
+                        PVFS_gid *group_array)
+{
+    int ret;
+
+    if (cred == NULL || uid == NULL || num_groups == NULL)
+    {
+        return -PVFS_EINVAL;
+    }
+
+#ifdef ENABLE_SECURITY_CERT
+    /* "S:" credentials are only accepted from local servers with a server
+     * key (PINT_verify_credential); their ids are authoritative.  This is
+     * how a root squash applied in the prelude (which re-signs the
+     * credential as the server) survives in certificate mode instead of
+     * being re-mapped from the user certificate back to root. */
+    if (!IS_UNSIGNED_CRED(cred) && cred->issuer &&
+        strncmp(cred->issuer, "S:", 2) == 0)
+    {
+        ret = credential_ids(cred, uid, num_groups, group_array);
+    }
+    else
+#endif
+    {
+        ret = map_credential_ids(cred, uid, num_groups, group_array);
+    }
+
+#if defined(ENABLE_SECURITY_KEY) || defined(ENABLE_SECURITY_CERT)
+    /* issuer-scoped root squash: uid/gid 0 is root only for admin
+     * issuers (see PINT_security_cred_is_admin) */
+    if (ret == 0 && !IS_UNSIGNED_CRED(cred))
+    {
+        PINT_security_squash_non_admin(cred, uid, *num_groups, group_array);
+    }
+#endif
+
+    return ret;
+}

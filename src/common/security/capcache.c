@@ -120,9 +120,15 @@ static uint16_t PINT_capcache_get_index(void *data,
     return index;
 }
 
-/** PINT_capcache_capability_cmp
- * Compares two PVFS_capability structures. Returns 0 if the
- * capabilities are equivalent. Returns nonzero otherwise.
+/** PINT_capcache_compare
+ * Compares a presented capability with a cached (server-issued) one.
+ *
+ * A cache hit lets the server skip signature verification, so the hit is
+ * only valid when every signed field (issuer, fsid, timeout, op_mask,
+ * handle list) and the signature bytes match.  Hash-bucket placement alone
+ * is not a sufficient check: a modified capability can share a bucket.
+ *
+ * Returns 0 if the capabilities are identical, nonzero otherwise.
  */
 static int PINT_capcache_compare(void * data,
                                  void * entry)
@@ -153,7 +159,33 @@ static int PINT_capcache_compare(void * data,
     }
 
     /* compare signatures */
-    return memcmp(kcap->signature, ecap->signature, kcap->sig_size);
+    if (memcmp(kcap->signature, ecap->signature, kcap->sig_size) != 0)
+    {
+        return 1;
+    }
+
+    /* compare every signed field */
+    if (kcap->fsid != ecap->fsid ||
+        kcap->timeout != ecap->timeout ||
+        kcap->op_mask != ecap->op_mask ||
+        kcap->num_handles != ecap->num_handles)
+    {
+        return 1;
+    }
+    if ((kcap->issuer == NULL) != (ecap->issuer == NULL) ||
+        (kcap->issuer != NULL && strcmp(kcap->issuer, ecap->issuer) != 0))
+    {
+        return 1;
+    }
+    if (kcap->num_handles > 0 &&
+        (kcap->handle_array == NULL || ecap->handle_array == NULL ||
+         memcmp(kcap->handle_array, ecap->handle_array,
+                kcap->num_handles * sizeof(PVFS_handle)) != 0))
+    {
+        return 1;
+    }
+
+    return 0;
 }
 
 /** PINT_capcache_cleanup
@@ -285,6 +317,14 @@ int PINT_capcache_quick_sign(PVFS_capability * cap)
 
     /* copy capability timeout & signature */
     curr_cap = (PVFS_capability *) curr_entry->data;
+    /* never reuse a signature made with a since-revoked key */
+    if (((capcache_data_t *) curr_entry->data)->has_kid &&
+        PINT_seccache_kid_revoked(((capcache_data_t *) curr_entry->data)->kid))
+    {
+        gossip_debug(GOSSIP_SECCACHE_DEBUG, "%s: entry signed by a revoked "
+                     "key\n", __func__);
+        return 1;
+    }
     /* check timeout */
     if (PINT_util_get_current_time() > curr_cap->timeout)
     {
@@ -340,13 +380,43 @@ int PINT_capcache_finalize(void)
 /* lookup entry using capability */
 seccache_entry_t * PINT_capcache_lookup(PVFS_capability * cap)
 {
-    return PINT_seccache_lookup(capcache, cap);
+    struct server_configuration_s *config =
+        PINT_server_config_mgr_get_config();
+    seccache_entry_t *entry;
+
+    entry = PINT_seccache_lookup(capcache, cap);
+
+    /* a hit skips verification, so the signing key must still be trusted:
+     * a kid revoked since the capability was cached is an immediate miss */
+    if (entry != NULL)
+    {
+        capcache_data_t *d = (capcache_data_t *) entry->data;
+        if (d->has_kid && PINT_seccache_kid_revoked(d->kid))
+        {
+            gossip_debug(GOSSIP_SECCACHE_DEBUG, "%s: cached capability "
+                         "signed by a revoked key\n", __func__);
+            PINT_seccache_remove(capcache, entry);
+            return NULL;
+        }
+    }
+
+    /* a hit skips verification, so it must not outlive the capability */
+    if (entry != NULL && (config == NULL || !config->bypass_timeout_check) &&
+        PINT_util_get_current_time() > cap->timeout)
+    {
+        gossip_debug(GOSSIP_SECCACHE_DEBUG, "%s: cached capability "
+                     "expired\n", __func__);
+        return NULL;
+    }
+
+    return entry;
 }
 
 /* insert entry for capability */
 int PINT_capcache_insert(PVFS_capability *cap)
 {
     PVFS_capability *cachecap;
+    capcache_data_t *d = NULL;
     int ret = 0;
 
     cachecap = PINT_dup_capability(cap);
@@ -354,11 +424,31 @@ int PINT_capcache_insert(PVFS_capability *cap)
     {
         ret = -PVFS_ENOMEM;
     }
+    else
+    {
+        d = (capcache_data_t *) calloc(1, sizeof(*d));
+        if (d == NULL)
+        {
+            PINT_cleanup_capability(cachecap);
+            ret = -PVFS_ENOMEM;
+        }
+        else
+        {
+            d->cap = *cachecap;
+            d->has_kid = PINT_seccache_sig_kid(cap->signature,
+                                               cap->sig_size, d->kid);
+        }
+        free(cachecap);
+    }
 
     if (ret == 0)
     {
-        ret = PINT_seccache_insert(capcache, cachecap, 
-                                   sizeof(PVFS_capability));
+        ret = PINT_seccache_insert(capcache, d, sizeof(*d));
+        if (ret != 0)
+        {
+            PINT_cleanup_capability(&d->cap);
+            free(d);
+        }
     }
 
     if (ret != 0)
@@ -373,6 +463,28 @@ int PINT_capcache_insert(PVFS_capability *cap)
 int PINT_capcache_remove(seccache_entry_t * entry)
 {    
     return PINT_seccache_remove(capcache, entry);
+}
+
+static int capcache_kid_match(void *arg, void *entry)
+{
+    seccache_entry_t *e = (seccache_entry_t *) entry;
+    capcache_data_t *d;
+    if (e == NULL || e->data == NULL)
+    {
+        return 1;
+    }
+    d = (capcache_data_t *) e->data;
+    return !(d->has_kid && memcmp(d->kid, arg, SECCACHE_KID_LEN) == 0);
+}
+
+/* remove every capability signed with kid; returns count */
+int PINT_capcache_purge_by_kid(const unsigned char *kid)
+{
+    if (kid == NULL)
+    {
+        return -PVFS_EINVAL;
+    }
+    return PINT_seccache_purge(capcache, capcache_kid_match, (void *) kid);
 }
 
 #endif /* ENABLE_CAPCACHE */
