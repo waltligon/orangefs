@@ -71,8 +71,12 @@ static int security_init_status = 0;
 /* CA public key - used for encryption */
 EVP_PKEY *security_pubkey;
 
-/* CA cert */
+/* CA cert: the first certificate of the TrustStore (CAFile) bundle */
 X509 *ca_cert = NULL;
+
+/* every certificate of the live TrustStore (CAFile) bundle; used to tell
+ * whether a SIGHUP reload changed the trusted CAs */
+static STACK_OF(X509) *trust_ca_certs = NULL;
 #endif
 /* private key used for signing */
 EVP_PKEY *security_privkey = NULL;
@@ -260,21 +264,22 @@ int PINT_security_initialize(void)
 
 #elif defined(ENABLE_SECURITY_CERT)
 
-    /* load the CA cert */
-    ret = PINT_init_trust_store();
-    PINT_SECURITY_CHECK(ret, init_error, "could not initialize trust store\n");
-
+    /* load the CA certificate(s): one PEM file, one or more CA certs */
     PINT_SECURITY_CHECK_NULL(config->ca_file, init_error,
                              "CAFile not defined in configuration file... "
                              "aborting\n");
 
-    ret = PINT_load_cert_from_file(config->ca_file, &ca_cert);
-    PINT_SECURITY_CHECK(ret, init_error, "could not open cert file %s:\n", 
-                        config->ca_file);
-    
-    ret = PINT_add_trusted_certificate(ca_cert);
-    PINT_SECURITY_CHECK(ret, init_error, 
-                        "could not add CA cert to trust store\n");
+    {
+        X509_STORE *store = NULL;
+
+        ret = PINT_trust_store_load_file(config->ca_file, &store,
+                                         &trust_ca_certs);
+        PINT_SECURITY_CHECK(ret, init_error, "could not load CA "
+                            "certificate file %s\n", config->ca_file);
+        PINT_trust_store_swap(store);
+        ca_cert = sk_X509_value(trust_ca_certs, 0);
+        X509_up_ref(ca_cert);
+    }
 
     /* load private key */
     ret = PINT_load_key_from_file(config->serverkey_path, &security_privkey);
@@ -306,6 +311,13 @@ init_error:
 
 #ifdef ENABLE_SECURITY_CERT
     PINT_cleanup_trust_store();
+    if (trust_ca_certs)
+    {
+        sk_X509_pop_free(trust_ca_certs, X509_free);
+        trust_ca_certs = NULL;
+    }
+    X509_free(ca_cert);
+    ca_cert = NULL;
 
     PINT_ldap_finalize();
 
@@ -361,6 +373,13 @@ int PINT_security_finalize(void)
 
 #ifdef ENABLE_SECURITY_CERT
     PINT_cleanup_trust_store();
+    if (trust_ca_certs)
+    {
+        sk_X509_pop_free(trust_ca_certs, X509_free);
+        trust_ca_certs = NULL;
+    }
+    X509_free(ca_cert);
+    ca_cert = NULL;
 
     PINT_ldap_finalize();
 
@@ -1570,6 +1589,39 @@ static int reload_purge(const unsigned char *kid, void *arg)
     return n;
 }
 
+#ifdef ENABLE_SECURITY_CERT
+/* reload: the CA bundle changed; drop every cached certificate mapping
+ * and credential, since cache hits skip certificate verification (a
+ * certificate from a removed CA must be refused on the next request).
+ * Capabilities are server-signed and keep their (short) lifetimes. */
+static int reload_purge_ca(void)
+{
+    int n = 0, r;
+    (void) r;
+#ifdef ENABLE_CERTCACHE
+    r = PINT_certcache_purge_all();
+    if (r > 0)
+    {
+        n += r;
+    }
+    /* the CA certificate itself is cached as root (file system creation) */
+    if (PINT_security_cache_ca_cert() != 0)
+    {
+        gossip_err("Security: reload: could not cache the new CA "
+                   "certificate\n");
+    }
+#endif
+#ifdef ENABLE_CREDCACHE
+    r = PINT_credcache_purge_all();
+    if (r > 0)
+    {
+        n += r;
+    }
+#endif
+    return n;
+}
+#endif
+
 static void swap_str(char **a, char **b)
 {
     char *t = *a;
@@ -1596,6 +1648,11 @@ int PINT_security_reload(struct server_configuration_s *newcfg)
     PINT_keyring *ring;
     const char *store;
     int ret;
+#ifdef ENABLE_SECURITY_CERT
+    STACK_OF(X509) *new_certs = NULL;
+    X509_STORE *ca_store = NULL;
+    int ca_changed = 0, ca_purged = 0, ca_count = 0;
+#endif
 
     if (newcfg == NULL || live == NULL)
     {
@@ -1611,13 +1668,6 @@ int PINT_security_reload(struct server_configuration_s *newcfg)
     store = newcfg->keystore_path;
 #else
     store = newcfg->keystore_path ? newcfg->keystore_path : newcfg->ca_file;
-    if (live->ca_file && newcfg->ca_file &&
-        strcmp(live->ca_file, newcfg->ca_file) != 0)
-    {
-        gossip_err("Security: reload: the CA certificate (TrustStore/CAFile) "
-                   "is re-read only at restart in pki mode; keeping %s\n",
-                   live->ca_file);
-    }
     if ((newcfg->keystore_path != NULL) != (cert_mode_server_keys != 0))
     {
         gossip_err("Security: reload: adding or removing KeyStore in pki "
@@ -1625,6 +1675,41 @@ int PINT_security_reload(struct server_configuration_s *newcfg)
         ret = -PVFS_EINVAL;
         goto failed;
     }
+    /* the CA bundle (TrustStore/CAFile): parse and validate the new one
+     * completely before anything changes */
+    if (newcfg->ca_file == NULL)
+    {
+        gossip_err("Security: reload: no TrustStore (CAFile) set\n");
+        ret = -PVFS_EINVAL;
+        goto failed;
+    }
+    ret = PINT_trust_store_load_file(newcfg->ca_file, &ca_store, &new_certs);
+    if (ret < 0)
+    {
+        goto failed;
+    }
+    ca_count = sk_X509_num(new_certs);
+    if (!cert_mode_server_keys &&
+        PINT_cert_stack_find_key(new_certs, security_pubkey) < 0)
+    {
+        /* without a KeyStore, servers sign capabilities with the CA key */
+        gossip_err("Security: reload: TrustStore %s no longer holds the CA "
+                   "certificate whose key the servers sign with (no "
+                   "KeyStore); changing that CA needs a KeyStore or a "
+                   "restart\n", newcfg->ca_file);
+        ret = -PVFS_EINVAL;
+        goto failed;
+    }
+    if (security_ca_privkey &&
+        PINT_cert_stack_find_key(new_certs, security_ca_privkey) < 0)
+    {
+        gossip_err("Security: reload: CAKeyFile does not match any CA "
+                   "certificate in TrustStore %s; change both and restart\n",
+                   newcfg->ca_file);
+        ret = -PVFS_EINVAL;
+        goto failed;
+    }
+    ca_changed = !PINT_cert_stack_equal(trust_ca_certs, new_certs);
 #endif
 
     ret = PINT_security_policy_reload(newcfg, security_privkey,
@@ -1635,6 +1720,33 @@ int PINT_security_reload(struct server_configuration_s *newcfg)
         goto failed;
     }
 
+#ifdef ENABLE_SECURITY_CERT
+    if (ca_changed)
+    {
+        /* cannot fail from here on */
+        PINT_trust_store_swap(ca_store);
+        ca_store = NULL;
+        sk_X509_pop_free(trust_ca_certs, X509_free);
+        trust_ca_certs = new_certs;
+        new_certs = NULL;
+        X509_free(ca_cert);
+        ca_cert = sk_X509_value(trust_ca_certs, 0);
+        X509_up_ref(ca_cert);
+        ca_purged = reload_purge_ca();
+    }
+    else
+    {
+        X509_STORE_free(ca_store);
+        ca_store = NULL;
+        sk_X509_pop_free(new_certs, X509_free);
+        new_certs = NULL;
+    }
+    swap_str(&live->ca_file, &newcfg->ca_file);
+    gossip_err("Security: reload: CA TrustStore %s: %d CA certificate%s, "
+               "%s; purged %d cached certificates/credentials\n",
+               live->ca_file, ca_count, ca_count == 1 ? "" : "s",
+               ca_changed ? "changed" : "unchanged", ca_purged);
+#endif
     swap_str(&live->keystore_path, &newcfg->keystore_path);
     swap_str(&live->trust_store, &newcfg->trust_store);
     swap_str(&live->crypto_profile, &newcfg->crypto_profile);
@@ -1655,6 +1767,16 @@ int PINT_security_reload(struct server_configuration_s *newcfg)
     return 0;
 
 failed:
+#ifdef ENABLE_SECURITY_CERT
+    if (ca_store)
+    {
+        X509_STORE_free(ca_store);
+    }
+    if (new_certs)
+    {
+        sk_X509_pop_free(new_certs, X509_free);
+    }
+#endif
     ring = PINT_security_keyring_get();
     {
         char ebuf[64];
