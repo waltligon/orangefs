@@ -38,7 +38,7 @@ else()
     file(MAKE_DIRECTORY ${SC_GEN})
     BISON_TARGET(sc_parser ${SC_DIR}/parser.y ${SC_GEN}/parser.c
                  DEFINES_FILE ${SC_GEN}/parser.h)
-    if (WIN32)
+    if (WIN32 AND FLEX_EXECUTABLE MATCHES "win_flex")
         set(SC_FLEX_FLAGS "--wincompat")
     else()
         set(SC_FLEX_FLAGS "")
@@ -51,10 +51,15 @@ else()
         ${BISON_sc_parser_OUTPUTS} ${FLEX_sc_scanner_OUTPUTS})
     target_include_directories(statecomp PRIVATE
         ${SC_GEN} ${SC_DIR} ${OFS_TOP}/include/windows ${OFS_TOP}/include
-        ${OFS_TOP}/src/common/misc ${OFS_TOP})
+        ${OFS_TOP}/src/common/misc ${OFS_TOP}/src/common/windows
+        ${OFS_TOP}/src/common/quicklist ${OFS_TOP})
     if (WIN32)
         target_compile_definitions(statecomp PRIVATE
-            WIN32 _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE YY_NO_UNISTD_H)
+            WIN32 _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE)
+    endif()
+    if (MSVC)
+        # no unistd.h with MSVC; win_flex --wincompat uses io.h
+        target_compile_definitions(statecomp PRIVATE YY_NO_UNISTD_H)
     endif()
     if (MSVC)
         target_compile_options(statecomp PRIVATE /W1)
