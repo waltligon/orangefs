@@ -31,6 +31,7 @@
 #include "str-utils.h"
 #include "pvfs2-internal.h"
 #include "cert-util.h"
+#include "pint-openssl-compat.h"
 #include "security-util.h"
 
 struct options {
@@ -521,7 +522,6 @@ int store_cert_and_key(struct options *options,
                        PVFS_security_key *key)
 {
     X509 *xcert = NULL;
-    RSA *rsa_privkey;
     PVFS_key_data keybuf;
     EVP_PKEY *privkey;
     char keypath[MAX_PATH], certpath[MAX_PATH];
@@ -568,13 +568,13 @@ int store_cert_and_key(struct options *options,
     }
 #endif
 
-    /* convert key to OpenSSL format */
+    /* convert key to OpenSSL format (PKCS#1 or PKCS#8 DER) */
     keybuf = key->buf;
-    rsa_privkey = d2i_RSAPrivateKey(NULL, 
+    privkey = d2i_AutoPrivateKey(NULL,
         (const unsigned char **) &keybuf,
         key->buf_size);
 
-    if (rsa_privkey == NULL)
+    if (privkey == NULL)
     {
         sec_error("Error: could not load user private key", -PVFS_ESECURITY);
         ret = -PVFS_ESECURITY;
@@ -582,31 +582,9 @@ int store_cert_and_key(struct options *options,
         return ret;
     }
 
-    /* setup EVP key */
-    privkey = EVP_PKEY_new();
-    if (privkey == NULL)
-    {
-        sec_error("Error: could not allocate EVP_PKEY object", -PVFS_ESECURITY);
-        ret = -PVFS_ESECURITY;
-        RSA_free(rsa_privkey);
-
-        return ret;
-    }
-
-    if (!EVP_PKEY_assign_RSA(privkey, rsa_privkey))
-    {
-        sec_error("Error: could not assign RSA key", -PVFS_ESECURITY);
-        ret = -PVFS_ESECURITY;
-        EVP_PKEY_free(privkey);
-        RSA_free(rsa_privkey);
-
-        return ret;
-    }
-
     /* save key to file */
     ret = PINT_save_privkey_to_file(keypath, privkey);
 
-    /* will also free RSA object */
     EVP_PKEY_free(privkey);
 
     if (ret != 0)
@@ -839,8 +817,7 @@ int main(int argc, char **argv)
     }    
 
     /* init OpenSSL */
-    ERR_load_crypto_strings();
-    OpenSSL_add_all_algorithms();
+    PINT_OPENSSL_INIT();
 
     /* prompt for userid if necessary */
     if (options.fs_userid != NULL)
@@ -1043,8 +1020,7 @@ exit_main:
     }
 
     /* finalize OpenSSL */
-    EVP_cleanup();
-    ERR_free_strings();
+    PINT_OPENSSL_CLEANUP();
 
     /* keep Windows console open to view error messages */
 #ifdef WIN32

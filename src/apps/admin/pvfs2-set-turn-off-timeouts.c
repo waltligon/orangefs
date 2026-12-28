@@ -18,6 +18,7 @@
 
 #include "pvfs2.h"
 #include "pvfs2-mgmt.h"
+#include "pvfs2-setparam-status.h"
 #include "pint-cached-config.h"
 #include "pvfs2-config.h"
 
@@ -89,12 +90,9 @@ int main(int argc, char **argv)
     param_value.type = PVFS_MGMT_PARAM_TYPE_STRING;
     param_value.u.string_value = user_opts->turn_off_timeouts;
 
-    ret = PVFS_mgmt_setparam_all(cur_fs,
-                                 &creds,
-     		                 PVFS_SERV_PARAM_TURN_OFF_TIMEOUTS,
-                                 &param_value,
-  	                         NULL,/* status details */
-                                 NULL /* hints */);
+    ret = setparam_all_checked(cur_fs, &creds,
+                               PVFS_SERV_PARAM_TURN_OFF_TIMEOUTS,
+                               &param_value, "pvfs2-set-turn-off-timeouts");
 
     if (ret)
     {
@@ -115,7 +113,8 @@ int main(int argc, char **argv)
 out:
     PVFS_sys_finalize();
 
-    return(ret);
+    /* a negative PVFS error is not a portable exit status */
+    return (ret == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
 

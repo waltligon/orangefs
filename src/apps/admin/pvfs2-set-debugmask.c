@@ -18,6 +18,7 @@
 
 #include "pvfs2.h"
 #include "pvfs2-mgmt.h"
+#include "pvfs2-setparam-status.h"
 
 #ifndef PVFS2_VERSION
 #define PVFS2_VERSION "Unknown"
@@ -98,12 +99,9 @@ int main(int argc, char **argv)
 
         param_value.type = PVFS_MGMT_PARAM_TYPE_MASK;
         param_value.u.mask_value = user_opts->debug_mask;
-        ret = PVFS_mgmt_setparam_all(cur_fs,
-                                     &creds,
-                                     PVFS_SERV_PARAM_GOSSIP_MASK,
-                                     &param_value,
-                                     NULL,
-                                     NULL);
+        ret = setparam_all_checked(cur_fs, &creds,
+                                   PVFS_SERV_PARAM_GOSSIP_MASK, &param_value,
+                                   "pvfs2-set-debugmask");
     }
 
     if (ret)
@@ -112,7 +110,9 @@ int main(int argc, char **argv)
         PVFS_strerror_r(ret, buf, 64);
         fprintf(stderr, "Setparam failure: %s (%d)\n", buf, ret);
     }
-    return PVFS_sys_finalize();
+    PVFS_sys_finalize();
+    /* the tool used to exit 0 even when a server denied the change */
+    return (ret == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
 /* parse_args()

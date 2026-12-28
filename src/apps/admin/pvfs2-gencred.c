@@ -49,12 +49,15 @@
 #include "src/proto/pvfs2-req-proto.h"
 
 #include "pvfs2-util.h"
+#include "pint-crypto-agile.h"
+#include "pint-openssl-compat.h"
 
 typedef struct {
     const char *user;
     const char *group;
     int timeout;
     const char *keypath;
+    const char *sigalg;
 #ifdef ENABLE_SECURITY_CERT
     const char *certpath;
 #endif
@@ -168,11 +171,19 @@ static void usage(void)
 {
 #ifdef ENABLE_SECURITY_CERT
     puts("usage: pvfs2-gencred [-u uid] [-g gid] [-t timeout] "
-         "[-k keyfile] [-c certfile]");
+         "[-k keyfile] [-c certfile] [-a sigalg]");
 #else
     puts("usage: pvfs2-gencred [-u uid] [-g gid] [-t timeout] "
-         "[-k keyfile]");
+         "[-k keyfile] [-a sigalg]");
 #endif
+    puts("  -a sigalg  signature algorithm (default: from the key type, or "
+         "$PVFS2_SIGNING_ALG):\n"
+         "             ed25519, ecdsa-p256-sha256, ecdsa-p384-sha384, "
+         "rsa-pss-sha256,\n"
+         "             rsa-pss-sha384, or legacy-rsa-sha1 for servers "
+         "without the\n"
+         "             signature envelope (needs LegacyCryptoCompat on "
+         "upgraded servers)");
 }
 
 static int safe_write(int fd,
@@ -202,9 +213,9 @@ static int parse_options(int argc,
 {
     int ch;
 #ifdef ENABLE_SECURITY_CERT
-    const char optstr[] = "?u:g:t:k:c:";
+    const char optstr[] = "?u:g:t:k:c:a:";
 #else
-    const char optstr[] = "?u:g:t:k:";
+    const char optstr[] = "?u:g:t:k:a:";
 #endif
     
     while ((ch = getopt(argc, argv, optstr)) != -1)
@@ -229,6 +240,9 @@ static int parse_options(int argc,
                 break;
             case 'k':
                 opts->keypath = optarg;
+                break;
+            case 'a':
+                opts->sigalg = optarg;
                 break;
 #ifdef ENABLE_SECURITY_CERT
             case 'c':
@@ -430,23 +444,18 @@ create_exit:
 
 static int sign_credential(PVFS_credential *cred,
                            time_t timeout,
-                           const char *keypath)
+                           const char *keypath,
+                           const char *sigalg)
 {
     FILE *keyfile = NULL;
     int keyfile_open = 0;
     struct stat stats;
     EVP_PKEY *privkey = NULL;
-    const EVP_MD *md = NULL;
-
-    EVP_MD_CTX *tmp_mdctx = NULL;
-#ifdef HAVE_OPENSSL_1_1
-    EVP_MD_CTX *mdctx = EVP_MD_CTX_new();
-    tmp_mdctx = mdctx;
-#else
-    EVP_MD_CTX mdctx = {0};
-    tmp_mdctx = &mdctx;
-#endif
-
+    PINT_sig_seg segs[PINT_SIG_MAX_PAYLOAD_SEGS];
+    PINT_sig_cred_fields fields;
+    unsigned char *canon = NULL;
+    int nsegs = 0, alg, preferred = 0;
+    uint32_t sig_len = 0;
     int err;
     int ret=EXIT_FAILURE;
 
@@ -475,34 +484,48 @@ static int sign_credential(PVFS_credential *cred,
 
     CHECK_NULL(privkey, sign_error, "security error:\n");
 
-    cred->sig_size = EVP_PKEY_size(privkey);
-    cred->signature = malloc(cred->sig_size);
+    /* choose the algorithm: explicit, else from the key type */
+    if (sigalg != NULL && sigalg[0] != '\0' && strcmp(sigalg, "auto") != 0)
+    {
+        preferred = PINT_sig_alg_from_name(sigalg);
+        CHECK_ERROR_BOOL((preferred > 0), sign_error, "error: unknown "
+                         "signature algorithm '%s'\n", sigalg);
+    }
+    alg = PINT_sig_alg_for_key(privkey, preferred);
+    CHECK_ERROR_BOOL((alg > 0), sign_error, "error: key %s cannot sign with "
+                     "%s: %s\n", keypath,
+                     preferred ? PINT_sig_alg_name(preferred) : "a modern "
+                     "algorithm (RSA keys must be >= 2048 bits)",
+                     PINT_sig_strerror(alg));
+
+    cred->signature = malloc(PVFS_REQ_LIMIT_SIGNATURE);
     CHECK_NULL(cred->signature, sign_error, "error: out of memory\n");
 
-    md = EVP_sha1();
-    EVP_MD_CTX_init(tmp_mdctx);
+    /* signed payload: canonical little-endian encoding for envelope
+       algorithms, historical layout for legacy RSA/SHA-1 (see
+       pint-crypto-agile.h; must match PINT_verify_credential) */
+    fields.userid = (uint32_t) cred->userid;
+    fields.num_groups = cred->num_groups;
+    fields.groups = (const uint32_t *) cred->group_array;
+    fields.issuer = cred->issuer;
+    fields.timeout = (uint64_t) cred->timeout;
+    nsegs = PINT_sig_cred_payload(&fields,
+                                  alg == PINT_SIG_ALG_LEGACY_RSA_SHA1,
+                                  segs, &canon);
+    CHECK_ERROR_BOOL((nsegs > 0), sign_error, "error: cannot encode "
+                     "credential: %s\n", PINT_sig_strerror(nsegs));
 
     /* sign credential; an unsigned credential will result 
        if errors occur */
-
-    ret = EVP_SignInit_ex(tmp_mdctx, md, NULL);
-    ret &= EVP_SignUpdate(tmp_mdctx, &cred->userid, sizeof(PVFS_uid));
-    ret &= EVP_SignUpdate(tmp_mdctx, &cred->num_groups, sizeof(uint32_t));
-    if (cred->num_groups)
-    {
-        ret &= EVP_SignUpdate(tmp_mdctx, cred->group_array, 
-            cred->num_groups * sizeof(PVFS_gid));
-    }
-    if (cred->issuer)
-    {
-        ret &= EVP_SignUpdate(tmp_mdctx, cred->issuer, 
-            strlen(cred->issuer) * sizeof(char));
-    }
-    ret &= EVP_SignUpdate(tmp_mdctx, &cred->timeout, sizeof(PVFS_time));
-    CHECK_ERROR_BOOL(ret, sign_error, "security_error:\n");
-
-    ret = EVP_SignFinal(tmp_mdctx, cred->signature, &cred->sig_size, privkey);
-    CHECK_ERROR_BOOL(ret, sign_error, "security_error:\n");
+    ret = PINT_sig_sign(PINT_SIG_CTX_CREDENTIAL, alg, privkey, segs, nsegs,
+                        (unsigned char *) cred->signature,
+                        PVFS_REQ_LIMIT_SIGNATURE, &sig_len);
+    PINT_sig_payload_free(canon);
+    canon = NULL;
+    CHECK_ERROR_BOOL((ret == PINT_SIG_OK), sign_error, "security error: "
+                     "%s signing failed: %s\n", PINT_sig_alg_name(alg),
+                     PINT_sig_strerror(ret));
+    cred->sig_size = sig_len;
 
     ret = EXIT_SUCCESS;
 
@@ -511,6 +534,7 @@ static int sign_credential(PVFS_credential *cred,
 sign_error:
 
     ERR_print_errors_fp(stderr);
+    ret = EXIT_FAILURE;
 
     if (keyfile_open)
     {
@@ -526,12 +550,6 @@ sign_error:
     cred->sig_size = 0;
 
 sign_exit: 
-#ifdef HAVE_OPENSSL_1_1
-    EVP_MD_CTX_free(tmp_mdctx);
-#else
-    EVP_MD_CTX_cleanup(tmp_mdctx);
-#endif
-
     if (privkey != NULL)
     {
         EVP_PKEY_free(privkey);
@@ -700,8 +718,7 @@ int main(int argc, char **argv)
 
     memset(&opts, 0, sizeof(opts));
     
-    OpenSSL_add_all_algorithms();
-    ERR_load_crypto_strings();
+    PINT_OPENSSL_INIT();
 
     ret = parse_options(argc, argv, &opts);
     CHECK_ERROR(ret, main_fatal, "fatal: could not parse arguments\n");
@@ -860,7 +877,9 @@ main_create:
                               (opts.timeout ? (time_t) opts.timeout :
                                   PVFS2_DEFAULT_CREDENTIAL_TIMEOUT),
                               (opts.keypath ? opts.keypath : 
-                                  PVFS2_DEFAULT_CREDENTIAL_KEYPATH));
+                                  PVFS2_DEFAULT_CREDENTIAL_KEYPATH),
+                              (opts.sigalg ? opts.sigalg :
+                                  getenv("PVFS2_SIGNING_ALG")));
 
         /* this will mean we got an unsigned cred back--we'll log a warning */
         if (ret != EXIT_SUCCESS)
@@ -892,8 +911,7 @@ main_fatal:
 
 main_exit:
 
-    ERR_free_strings();
-    EVP_cleanup();
+    PINT_OPENSSL_CLEANUP();
 
     return ret;
 }

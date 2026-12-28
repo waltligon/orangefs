@@ -18,6 +18,7 @@
 
 #include "pvfs2.h"
 #include "pvfs2-mgmt.h"
+#include "pvfs2-setparam-status.h"
 #include "pint-cached-config.h"
 
 #ifndef PVFS2_VERSION
@@ -123,12 +124,8 @@ int main(int argc, char **argv)
     }
     else
     {
-        ret = PVFS_mgmt_setparam_all(cur_fs,
-	                             &creds,
-				     PVFS_SERV_PARAM_MODE,
-                                     &param_value,
-				     NULL,/* details */
-				     NULL /* hints */);
+        ret = setparam_all_checked(cur_fs, &creds, PVFS_SERV_PARAM_MODE,
+                                   &param_value, "pvfs2-set-mode");
         if (ret)
         {
            fprintf(stderr,
@@ -149,7 +146,8 @@ int main(int argc, char **argv)
 out:
     PVFS_sys_finalize();
 
-    return(ret);
+    /* a negative PVFS error is not a portable exit status */
+    return (ret == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
 
