@@ -3,12 +3,13 @@
 # fs.conf, re-read on SIGHUP), the server-side credential lifetime ceiling
 # (MaxCredentialTimeoutSecs) and the pvfs2-ls / pvfs2-stat exit status on
 # permission errors.
-# usage: revoke-file-smoke.sh <install-prefix> <tcp-port> <cred-ttl-check>
+# usage: [CACHES=no] revoke-file-smoke.sh <install-prefix> <tcp-port> <cred-ttl-check>
 # Needs a key-mode build installed at <install-prefix> (make install) and
 # the cred-ttl-check helper built against it; it overwrites
 # <install-prefix>/etc/pvfs2-clientkey.pem and uses /tmp.
 set -u
 INST=$1; PORT=$2; CTC=$3
+CACHES=$(printenv CACHES || echo yes)
 ADM=$INST/bin
 export LD_LIBRARY_PATH=$INST/lib
 CKEY=$INST/etc/pvfs2-clientkey.pem
@@ -122,8 +123,10 @@ $ADM/pvfs2-ls $MNT/d 2>&1 | head -2 | sed 's/^/     untrusted pvfs2-ls: /'
 use $T/A.pem; $ADM/pvfs2-ls $MNT/d >/dev/null 2>&1   # A credential now cached
 echo "$KIDA   # client key A" >> $RF
 hup
+# CACHES=no for builds without the credential/capability caches
+if [ "$CACHES" = no ]; then PURGED='purged 0 cached entries for 1 kids'; else PURGED='purged [1-9][0-9]* cached entries for 1 kids'; fi
 res "2a reload OK, one newly revoked kid, cached entries purged" ok \
-    $(last | grep -q 'reload OK' && last | grep -q '(1 new)' && last | grep -qE 'purged [1-9][0-9]* cached entries for 1 kids' && echo ok || echo no)
+    $(last | grep -q 'reload OK' && last | grep -q '(1 new)' && last | grep -qE "$PURGED" && echo ok || echo no)
 res "2b log: RevokedKeyIDsFile with 1 revoked key id" ok \
     $(grep "RevokedKeyIDsFile $RF:" $W/server.log | tail -1 | grep -q ': 1 revoked key id$' && echo ok || echo no)
 use $T/A.pem

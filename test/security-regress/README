@@ -141,7 +141,7 @@ Client-side encrypted objects and in-process credential signing
       paths (also after an in-place key rotation), and latency numbers.
       Build inproc-sign-bench.c against the build tree (see the script).
 
-  revoke-file-smoke.sh <install-prefix> <tcp-port> <cred-ttl-check>
+  [CACHES=no] revoke-file-smoke.sh <install-prefix> <tcp-port> <cred-ttl-check>
       Live key-mode test: RevokedKeyIDsFile read at start-up and on SIGHUP
       (kid added -> rejected at once and purged, malformed / missing /
       directory file -> reload FAILED with revocations kept, two kids on
