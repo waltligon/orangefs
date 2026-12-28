@@ -5,6 +5,8 @@
 # SIGHUP live reload of the CA bundle with immediate cache purge; and
 # fail-safe refusal of a bad CA bundle.
 # usage: pki-smoke.sh <install-prefix> <tcp-port> [ldap-port]
+# Set CRED_TTL_CHECK to a cred-ttl-check binary built against the pki
+# build to also check the server-side credential lifetime ceiling.
 # Needs a pki-mode build (--enable-security=pki) installed at
 # <install-prefix>, openssl, ldap-utils and slapd.  slapd runs
 # unprivileged on 127.0.0.1:<ldap-port> with its config and database under
@@ -116,6 +118,12 @@ as() { # cn cmd...  (run an admin tool with that user's certificate)
   local cn=$1; shift
   PVFS2CERT_FILE=$T/$cn.pem PVFS2KEY_FILE=$T/$cn.key "$@"
 }
+rc() { "$@" >/dev/null 2>&1 && echo 0 || echo nonzero; }
+ttl() { # cn timeout [sleep] -> ok|deny (cred-ttl-check with cn's certificate)
+  local cn=$1 r; shift
+  as $cn $CRED_TTL_CHECK "$@" >$W/ctc.out 2>&1; r=$?
+  case $r in 0) echo ok;; 1) echo deny;; *) echo "error$r";; esac
+}
 owner() { as ofs-admin $ADM/pvfs2-stat $MNT/$1 2>/dev/null | awk '/Owner/ {print $3; exit}'; }
 head -c 20000000 /dev/urandom > $W/in.bin
 io() { # cn label want: 20 MB write + read back + ls
@@ -147,6 +155,17 @@ io ofs-user "4b CA A user again (certificate now cached)" ok
 as ofs-user $ADM/pvfs2-mkdir $MNT/d/userdir >/dev/null 2>&1
 res "4c CA A user mkdir owned by LDAP uid 5001" 5001 "$(owner d/userdir)"
 io ofs-userb "4d CA B user before CA B is trusted: rejected" deny
+res "4e untrusted-CA user: pvfs2-ls exits non-zero" nonzero $(rc as ofs-userb $ADM/pvfs2-ls $MNT/d)
+res "4f untrusted-CA user: pvfs2-stat exits non-zero" nonzero $(rc as ofs-userb $ADM/pvfs2-stat $MNT/d)
+res "4g trusted user: pvfs2-ls and pvfs2-stat exit 0" 0:0 \
+  "$(rc as ofs-user $ADM/pvfs2-ls $MNT/d):$(rc as ofs-user $ADM/pvfs2-stat $MNT/d)"
+if [ -n "${CRED_TTL_CHECK:-}" ]; then
+  res "4h pki: 3600 s credential accepted" ok $(ttl ofs-user 3600)
+  res "4i pki: ten-year (315360000 s) credential rejected" deny $(ttl ofs-user 315360000)
+  res "4j pki: expired credential (5 s, used after 7 s) rejected" deny $(ttl ofs-user 5 7)
+  res "4k pki: log: lifetime exceeds MaxCredentialTimeoutSecs" ok \
+    $(grep -q 'rejected: remaining lifetime .* exceeds MaxCredentialTimeoutSecs' $W/server.log && echo ok || echo no)
+fi
 
 reloads() { grep -cE 'Security: reload (OK|FAILED)' $W/server.log; }
 hup() {
@@ -164,6 +183,8 @@ res "6a SIGHUP with TrustStore = CA B: reload OK" ok $(last_ok)
 io ofs-userb "6b CA B user accepted right after SIGHUP" ok
 io ofs-user "6c CA A user (cached before) rejected right after SIGHUP" deny
 res "6d CA A admin DN rejected too" deny $(admin_op ofs-admin)
+res "6d2 rejected CA A user: pvfs2-ls and pvfs2-stat exit non-zero" nonzero:nonzero \
+  "$(rc as ofs-user $ADM/pvfs2-ls $MNT/d):$(rc as ofs-user $ADM/pvfs2-stat $MNT/d)"
 as ofs-userb $ADM/pvfs2-ls $MNT/d >/dev/null 2>&1
 res "6e reload reported the CA change and a cache purge" ok \
   $(grep 'CA TrustStore' $W/server.log | tail -1 | grep -qE 'changed; purged [1-9]' && echo ok || echo no)

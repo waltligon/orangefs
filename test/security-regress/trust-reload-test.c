@@ -341,6 +341,178 @@ static void pki_checks(void)
 }
 #endif /* ENABLE_SECURITY_CERT */
 
+/* RevokedKeyIDsFile: start-up and SIGHUP loading, merge, fail-closed */
+static char rfdir[64], rfpath[96];
+static void rfwrite(const char *text, size_t len)
+{
+    FILE *f = fopen(rfpath, "w");
+    if (len) fwrite(text, 1, len, f);
+    fclose(f);
+}
+static void revoked_file_checks(void)
+{
+    PINT_security_reload_stats st;
+    PINT_keyring *ring;
+    unsigned long gen0;
+    char buf[512], hex_b[33];
+    int ret, n;
+
+    printf("== RevokedKeyIDsFile\n");
+    PINT_sig_kid_to_hex(kid_b, hex_b);
+    snprintf(rfdir, sizeof(rfdir), "/tmp/ofs-revfile.%d", (int) getpid());
+    mkdir(rfdir, 0700);
+    snprintf(rfpath, sizeof(rfpath), "%s/revoked-kids", rfdir);
+    test_config.revoked_key_ids = NULL;
+    test_config.crypto_profile = NULL;
+    test_config.allowed_algorithms = NULL;
+
+    /* parser on its own */
+    ring = PINT_keyring_new();
+    snprintf(buf, sizeof(buf), "# comment\n\n  %s  # trailing\n%s,%s\n",
+             hex_a, hex_b, hex_a);
+    ret = PINT_keyring_revoke_text(ring, buf, strlen(buf), &n);
+    CHECK(ret == PINT_SIG_OK && n == 3 && PINT_keyring_is_revoked(ring, kid_a)
+          && PINT_keyring_is_revoked(ring, kid_b) &&
+          !PINT_keyring_is_revoked(ring, kid_s),
+          "revoke_text: comments, blank lines, commas, white space");
+    PINT_keyring_free(ring);
+    ring = PINT_keyring_new();
+    CHECK(PINT_keyring_revoke_text(ring, "", 0, &n) == PINT_SIG_OK && n == 0,
+          "revoke_text: empty text is 0 kids");
+    CHECK(PINT_keyring_revoke_text(ring, "# only\n\n#x\n", 11, &n) ==
+          PINT_SIG_OK && n == 0, "revoke_text: comment-only text is 0 kids");
+    CHECK(PINT_keyring_revoke_text(ring, "abc\n", 4, &n) == PINT_SIG_EINVAL,
+          "revoke_text: short kid refused");
+    snprintf(buf, sizeof(buf), "%sff\n", hex_a);
+    CHECK(PINT_keyring_revoke_text(ring, buf, strlen(buf), &n) ==
+          PINT_SIG_EINVAL, "revoke_text: long kid refused");
+    CHECK(PINT_keyring_revoke_text(ring,
+          "zz0123456789abcdef0123456789abcd\n", 33, &n) == PINT_SIG_EINVAL,
+          "revoke_text: non-hex kid refused");
+    snprintf(buf, sizeof(buf), "%s", hex_a);
+    buf[32] = '\n'; buf[33] = '\0'; buf[34] = '\n';
+    CHECK(PINT_keyring_revoke_text(ring, buf, 35, &n) == PINT_SIG_EINVAL,
+          "revoke_text: NUL byte refused");
+    unlink(rfpath);
+    CHECK(PINT_keyring_revoke_file(ring, rfpath, &n) == PINT_SIG_EIO,
+          "revoke_file: missing file is EIO");
+    CHECK(PINT_keyring_revoke_file(ring, rfdir, &n) == PINT_SIG_EIO,
+          "revoke_file: a directory is EIO");
+    PINT_keyring_free(ring);
+
+    /* start-up (policy init) */
+    test_config.revoked_key_ids_file = rfpath;
+    CHECK(PINT_security_policy_init(&test_config, srv) < 0,
+          "start-up with a missing RevokedKeyIDsFile fails");
+    rfwrite("not-a-kid\n", 10);
+    CHECK(PINT_security_policy_init(&test_config, srv) < 0,
+          "start-up with a malformed RevokedKeyIDsFile fails");
+    rfwrite("", 0);
+    CHECK(PINT_security_policy_init(&test_config, srv) == 0 &&
+          PINT_security_policy_add_key("S:server-a", srv) == 0 &&
+          PINT_security_policy_add_key("C:client-a", ka) == 0 &&
+          !PINT_security_kid_revoked(kid_a),
+          "start-up with an empty RevokedKeyIDsFile: 0 revoked kids");
+    snprintf(buf, sizeof(buf), "# revoked at start-up\n%s\n", hex_a);
+    rfwrite(buf, strlen(buf));
+    CHECK(PINT_security_policy_init(&test_config, srv) == 0 &&
+          PINT_security_kid_revoked(kid_a),
+          "start-up applies RevokedKeyIDsFile");
+
+    /* SIGHUP reloads */
+    rfwrite("", 0);
+    ret = PINT_security_policy_reload(&test_config, srv, load_sab, NULL,
+                                      purge, NULL, &st);
+    CHECK(ret == 0 && st.revoked == 0 && !PINT_security_kid_revoked(kid_a),
+          "reload F1: empty file, 0 revoked kids");
+    rfwrite("# none yet\n\n   \n", 16);
+    ret = PINT_security_policy_reload(&test_config, srv, load_sab, NULL,
+                                      purge, NULL, &st);
+    CHECK(ret == 0 && st.revoked == 0, "reload F2: comment-only file ok");
+#ifdef ENABLE_CREDCACHE
+    {
+        PVFS_credential c;
+        cred(&c, 6001, "C:client-a", env(2, kid_a));
+        CHECK(PINT_credcache_insert(&c) == 0 && PINT_credcache_lookup(&c),
+              "cache a credential signed by A (file test)");
+    }
+#endif
+    snprintf(buf, sizeof(buf), "# compromised laptop\n  %s   # A\n", hex_a);
+    rfwrite(buf, strlen(buf));
+    purge_calls = 0;
+    ret = PINT_security_policy_reload(&test_config, srv, load_sab, NULL,
+                                      purge, NULL, &st);
+    CHECK(ret == 0 && st.revoked == 1 && st.newly_revoked == 1 &&
+          purge_calls == 1 && PINT_security_kid_revoked(kid_a) &&
+          !PINT_security_kid_revoked(kid_b),
+          "reload F3: kid added to the file is revoked and purged");
+#ifdef ENABLE_CREDCACHE
+    {
+        PVFS_credential c;
+        cred(&c, 6001, "C:client-a", envs[2]);
+        CHECK(st.purged_entries >= 1 && PINT_credcache_lookup(&c) == NULL,
+              "reload F3: cached A credential purged");
+    }
+#endif
+    gen0 = PINT_security_trust_generation();
+    unlink(rfpath);
+    ret = PINT_security_policy_reload(&test_config, srv, load_sab, NULL,
+                                      purge, NULL, &st);
+    CHECK(ret < 0 && PINT_security_trust_generation() == gen0 &&
+          PINT_security_kid_revoked(kid_a),
+          "reload F4: missing file refused, A stays revoked");
+    rfwrite("garbage-line\n", 13);
+    ret = PINT_security_policy_reload(&test_config, srv, load_sab, NULL,
+                                      purge, NULL, &st);
+    CHECK(ret < 0 && PINT_security_trust_generation() == gen0 &&
+          PINT_security_kid_revoked(kid_a),
+          "reload F5: malformed file refused, A stays revoked");
+    snprintf(buf, sizeof(buf), "%s\n%s\n", hex_a, "0123456789abcdef");
+    rfwrite(buf, strlen(buf));
+    ret = PINT_security_policy_reload(&test_config, srv, load_sab, NULL,
+                                      purge, NULL, &st);
+    CHECK(ret < 0 && PINT_security_kid_revoked(kid_a),
+          "reload F6: one bad kid among good ones refuses the whole file");
+    chmod(rfpath, 0);
+    if (access(rfpath, R_OK) != 0)
+    {
+        ret = PINT_security_policy_reload(&test_config, srv, load_sab, NULL,
+                                          purge, NULL, &st);
+        CHECK(ret < 0 && PINT_security_kid_revoked(kid_a),
+              "reload F7: unreadable file refused, A stays revoked");
+    }
+    else
+    {
+        CHECK(1, "reload F7: unreadable file (skipped as root)");
+    }
+    chmod(rfpath, 0600);
+    snprintf(buf, sizeof(buf), "%s\n", hex_a);
+    rfwrite(buf, strlen(buf));
+    test_config.revoked_key_ids = hex_b;
+    ret = PINT_security_policy_reload(&test_config, srv, load_sab, NULL,
+                                      purge, NULL, &st);
+    CHECK(ret == 0 && st.revoked == 2 && PINT_security_kid_revoked(kid_a) &&
+          PINT_security_kid_revoked(kid_b),
+          "reload F8: file merged with inline RevokedKeyIDs");
+    test_config.revoked_key_ids = NULL;
+    snprintf(buf, sizeof(buf), "%s,%s\n", hex_a, hex_s);
+    rfwrite(buf, strlen(buf));
+    ret = PINT_security_policy_reload(&test_config, srv, load_sab, NULL,
+                                      purge, NULL, &st);
+    CHECK(ret < 0 && !PINT_security_kid_revoked(kid_s) &&
+          PINT_security_kid_revoked(kid_b),
+          "reload F9: own ServerKey in the file refused");
+    rfwrite("", 0);
+    ret = PINT_security_policy_reload(&test_config, srv, load_sab, NULL,
+                                      purge, NULL, &st);
+    CHECK(ret == 0 && st.revoked == 0 && !PINT_security_kid_revoked(kid_a) &&
+          !PINT_security_kid_revoked(kid_b),
+          "reload F10: emptied file lifts the revocations");
+    test_config.revoked_key_ids_file = NULL;
+    unlink(rfpath);
+    rmdir(rfdir);
+}
+
 int main(void)
 {
     PINT_security_reload_stats st;
@@ -525,6 +697,8 @@ int main(void)
     CHECK(ret == 0 && pol.legacy_compat == 1,
           "reload 10: CryptoProfile compat live (legacy accepted)");
     test_config.crypto_profile = NULL;
+
+    revoked_file_checks();
 
 #ifdef ENABLE_SECURITY_CERT
     pki_checks();

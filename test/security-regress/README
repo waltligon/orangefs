@@ -46,6 +46,16 @@ directory; nothing is installed.
                           store swap, refusal of empty/corrupt/truncated/
                           leaf/missing files, CA change detection, and the
                           certificate and credential cache purge.
+                          Also RevokedKeyIDsFile: parser (comments, blank
+                          lines, commas, NUL bytes, bad lengths), start-up
+                          refusal of a missing/malformed file, SIGHUP adding
+                          a kid (revoked and purged), missing / malformed /
+                          unreadable files keeping the previous revocations,
+                          merge with RevokedKeyIDs, own ServerKey refused.
+      panel-fixes-test also checks the credential lifetime ceiling
+                          (MaxCredentialTimeoutSecs + skew; 10-year
+                          credential rejected); trust-config-test parses
+                          RevokedKeyIDsFile and MaxCredentialTimeoutSecs.
       On an unpatched tree only the message-level wire checks are compiled
       (-DLEGACY_TREE), which is how the pre-fix crash is reproduced.
 
@@ -130,3 +140,19 @@ Client-side encrypted objects and in-process credential signing
       unknown algorithm), byte-identical Ed25519 credentials from both
       paths (also after an in-place key rotation), and latency numbers.
       Build inproc-sign-bench.c against the build tree (see the script).
+
+  revoke-file-smoke.sh <install-prefix> <tcp-port> <cred-ttl-check>
+      Live key-mode test: RevokedKeyIDsFile read at start-up and on SIGHUP
+      (kid added -> rejected at once and purged, malformed / missing /
+      directory file -> reload FAILED with revocations kept, two kids on
+      one line, comment-only file lifts them), fs.conf byte-identical
+      throughout and after a restart, start-up refused with a missing or
+      malformed file; credential lifetime ceiling with the cred-ttl-check
+      helper (60/3600/3900 s accepted, 4000 s, 1 day, 10 years and expired
+      rejected, raised MaxCredentialTimeoutSecs); pvfs2-ls / pvfs2-stat
+      exit status (0 when trusted, non-zero for untrusted or revoked keys
+      and missing paths).
+  cred-ttl-check.c
+      Helper: mints a credential with a given timeout, optionally waits,
+      then lookup + getattr of the root; exit 0 accepted, 1 refused.
+      pki-smoke.sh runs it too when CRED_TTL_CHECK points at a build of it.
