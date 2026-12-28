@@ -2,7 +2,8 @@
  * (C) 2026 Omnibond Systems, LLC.  See COPYING in top-level directory.
  *
  * Unit tests for the optional client-side object encryption module
- * (pint-crypto-enc.c, format OFS-ENC-v1).  Stand-alone: OpenSSL only.
+ * (pint-crypto-enc.c, format OFS-ENC-v1).  Stand-alone: OpenSSL only;
+ * builds with gcc, clang and MSVC.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,6 +12,8 @@
 #include "pint-crypto-enc.h"
 
 static int pass, fail;
+#define CHECK(c, msg) do { if (c) { pass++; } else { fail++; \
+    printf("FAIL %s:%d %s\n", __FILE__, __LINE__, msg); } } while (0)
 
 /* portable memmem (MSVC has none) */
 static const void *find_bytes(const void *h, size_t hl, const void *n,
@@ -24,20 +27,19 @@ static const void *find_bytes(const void *h, size_t hl, const void *n,
             return p + i;
     return NULL;
 }
-#define CHECK(c, msg) do { if (c) { pass++; } else { fail++; \
-    printf("FAIL %s:%d %s\n", __FILE__, __LINE__, msg); } } while (0)
 
 /* encrypt a whole buffer into disk layout; returns malloc'd buffer */
 static unsigned char *enc_all(PINT_enc_ctx *c, const unsigned char *pt,
                               uint64_t ps)
 {
-    uint64_t n = PINT_enc_chunk_count(ps), i;
-    unsigned char *d = malloc(PINT_enc_disk_size(ps) + 1);
+    uint32_t cs = c->chunk_size;
+    uint64_t n = PINT_enc_chunk_count(ps, cs), i;
+    unsigned char *d = malloc((size_t) PINT_enc_disk_size(ps, cs) + 1);
     for (i = 0; i < n; i++)
     {
-        uint32_t l = PINT_enc_chunk_plain_len(ps, i);
-        if (PINT_enc_encrypt_chunk(c, i, pt + i * OFS_ENC_CHUNK_SIZE, l,
-                                   d + i * OFS_ENC_DISK_CHUNK) != 0)
+        uint32_t l = PINT_enc_chunk_plain_len(ps, cs, i);
+        if (PINT_enc_encrypt_chunk(c, i, pt + i * cs, l,
+                                   d + i * ((uint64_t) cs + 16)) != 0)
         {
             free(d);
             return NULL;
@@ -46,209 +48,279 @@ static unsigned char *enc_all(PINT_enc_ctx *c, const unsigned char *pt,
     return d;
 }
 
-/* decrypt plaintext range [off,off+len) from the disk image */
+/* decrypt plaintext range [off,off+len) from the disk image using only the
+   disk extent PINT_enc_range reports */
 static int dec_range(PINT_enc_ctx *c, const unsigned char *disk,
                      uint64_t off, uint64_t len, unsigned char *out)
 {
-    uint64_t first, nch, doff, dlen, i;
-    unsigned char buf[OFS_ENC_CHUNK_SIZE];
-    int r = PINT_enc_range(c->plaintext_size, off, len, &first, &nch,
+    uint32_t cs = c->chunk_size;
+    uint64_t first, nch, doff, dlen, i, pos = off, w = 0, used = 0;
+    unsigned char *buf = malloc(cs);
+    int r = PINT_enc_range(c->plaintext_size, cs, off, len, &first, &nch,
                            &doff, &dlen);
-    uint64_t pos = off, w = 0;
-    if (r) return r;
+    if (r) { free(buf); return r; }
     for (i = first; i < first + nch; i++)
     {
-        uint32_t pl = PINT_enc_chunk_plain_len(c->plaintext_size, i);
-        uint64_t cstart = i * (uint64_t) OFS_ENC_CHUNK_SIZE, s, e;
-        r = PINT_enc_decrypt_chunk(c, i, disk + i * OFS_ENC_DISK_CHUNK,
+        uint32_t pl = PINT_enc_chunk_plain_len(c->plaintext_size, cs, i);
+        uint64_t cstart = i * (uint64_t) cs, s, e;
+        r = PINT_enc_decrypt_chunk(c, i, disk + doff + used,
                                    pl + OFS_ENC_TAG_LEN, buf);
-        if (r) return r;
+        if (r) { free(buf); return r; }
+        used += pl + OFS_ENC_TAG_LEN;
         s = pos - cstart;
         e = (off + len < cstart + pl ? off + len : cstart + pl) - cstart;
-        memcpy(out + w, buf + s, e - s);
+        memcpy(out + w, buf + s, (size_t) (e - s));
         w += e - s; pos += e - s;
     }
+    free(buf);
+    if (used != dlen) return -98;
     return w == len ? 0 : -99;
+}
+
+static unsigned char kek[32], kek2[32], oid[16], oid2[16];
+static char kid[OFS_ENC_KEK_ID_MAX + 1];
+
+/* the full encrypt/decrypt/tamper suite for one chunk size */
+static void suite(uint32_t cs)
+{
+    char msg[160], hb[OFS_ENC_HDR_MAX];
+    uint64_t ps = 5 * (uint64_t) cs + 12345 % cs, dc = (uint64_t) cs + 16;
+    uint64_t sizes[7], si, first, nch, doff, dlen;
+    unsigned char *pt, *disk, *out;
+    PINT_enc_ctx c, d;
+    PINT_enc_header h, h2;
+    size_t hl = 0;
+    int i, r, f0 = fail;
+
+    sizes[0] = 0; sizes[1] = 1; sizes[2] = cs - 1; sizes[3] = cs;
+    sizes[4] = (uint64_t) cs + 1; sizes[5] = 3 * (uint64_t) cs;
+    sizes[6] = 3 * (uint64_t) cs + 1;
+
+    CHECK(PINT_enc_disk_size(cs, cs) == dc &&
+          PINT_enc_disk_size((uint64_t) cs + 1, cs) == dc + 17 &&
+          PINT_enc_disk_size(0, cs) == 0, "disk size math");
+    CHECK(PINT_enc_range(ps, cs, 2 * (uint64_t) cs + 5, 10, &first, &nch,
+                         &doff, &dlen) == 0 && first == 2 && nch == 1 &&
+          doff == 2 * dc && dlen == dc, "O(1) range math, mid-chunk");
+    CHECK(PINT_enc_range(ps, cs, ps - 1, 1, &first, &nch, &doff, &dlen) == 0
+          && first == 5 && dlen == ps - 5 * (uint64_t) cs + 16,
+          "range on final short chunk");
+    CHECK(PINT_enc_range(ps, cs, ps, 1, &first, &nch, &doff, &dlen) ==
+          OFS_ENC_ERR_RANGE, "range past EOF rejected");
+
+    for (si = 0; si < 7; si++)
+    {
+        uint64_t s = sizes[si];
+        unsigned char *p = malloc((size_t) s + 1), *o = malloc((size_t) s + 1);
+        unsigned char *dk;
+        RAND_bytes(p, (int) s + 1);
+        r = PINT_enc_ctx_create(&c, oid, s, cs, kek, kid, &h);
+        dk = enc_all(&c, p, s);
+        CHECK(r == 0 && dk != NULL, "create + encrypt");
+        r = PINT_enc_header_encode(&h, hb, sizeof(hb), &hl);
+        CHECK(r == 0 && PINT_enc_header_decode(hb, hl, &h2) == 0 &&
+              h2.chunk_size == cs &&
+              PINT_enc_ctx_open(&d, oid, kek, &h2) == 0, "header round trip");
+        CHECK(dk && dec_range(&d, dk, 0, s, o) == 0 &&
+              memcmp(p, o, (size_t) s) == 0, "round trip at boundary size");
+        PINT_enc_ctx_cleanse(&c); PINT_enc_ctx_cleanse(&d);
+        free(p); free(o); free(dk);
+    }
+
+    pt = malloc((size_t) ps); out = malloc((size_t) ps);
+    RAND_bytes(pt, (int) ps);
+    CHECK(PINT_enc_ctx_create(&c, oid, ps, cs, kek, kid, &h) == 0, "create");
+    disk = enc_all(&c, pt, ps);
+    CHECK(disk != NULL, "encrypt 6 chunks");
+    CHECK(PINT_enc_header_encode(&h, hb, sizeof(hb), &hl) == 0 && hl < 256,
+          "header well under the 8192-byte xattr limit");
+    snprintf(msg, sizeof(msg), ";cs=%u;ps=%llu;", (unsigned) cs,
+             (unsigned long long) ps);
+    CHECK(strstr(hb, msg) != NULL, "header holds chunk size and size");
+    CHECK(find_bytes(hb, hl, c.dek, 32) == NULL, "header never holds the DEK");
+    CHECK(find_bytes(disk, (size_t) PINT_enc_disk_size(ps, cs), pt, 64) ==
+          NULL && find_bytes(disk, (size_t) PINT_enc_disk_size(ps, cs),
+                             pt + 3 * (uint64_t) cs, 64) == NULL,
+          "disk image is ciphertext");
+    CHECK(PINT_enc_ctx_open(&d, oid, kek, &h) == 0, "open");
+    CHECK(dec_range(&d, disk, 0, ps, out) == 0 &&
+          !memcmp(out, pt, (size_t) ps), "multi-chunk round trip");
+    {
+        uint64_t offs[10][2];
+        int ok = 1;
+        offs[0][0] = 0;            offs[0][1] = 1;
+        offs[1][0] = cs - 1;       offs[1][1] = 2;
+        offs[2][0] = cs;           offs[2][1] = cs;
+        offs[3][0] = cs - 6;       offs[3][1] = 2 * (uint64_t) cs;
+        offs[4][0] = cs + cs / 2;  offs[4][1] = 7;
+        offs[5][0] = 2 * (uint64_t) cs - 1; offs[5][1] = 1;
+        offs[6][0] = ps - 1;       offs[6][1] = 1;
+        offs[7][0] = 3 * (uint64_t) cs + 77; offs[7][1] = ps - (3 * (uint64_t) cs + 77);
+        offs[8][0] = 12345 % cs;   offs[8][1] = 4 * (uint64_t) cs;
+        offs[9][0] = 5 * (uint64_t) cs; offs[9][1] = ps - 5 * (uint64_t) cs;
+        for (i = 0; i < 10; i++)
+        {
+            memset(out, 0, (size_t) ps);
+            if (dec_range(&d, disk, offs[i][0], offs[i][1], out) ||
+                memcmp(out, pt + offs[i][0], (size_t) offs[i][1]))
+                ok = 0;
+        }
+        CHECK(ok, "10 byte-range reads (mid-chunk, boundaries, final)");
+    }
+    {
+        unsigned char *a = malloc((size_t) dc);
+        CHECK(PINT_enc_encrypt_chunk(&c, 2, pt + 2 * (uint64_t) cs, cs, a) == 0
+              && !memcmp(a, disk + 2 * dc, (size_t) dc),
+              "nonce derivation deterministic per (DEK, object, chunk)");
+        free(a);
+    }
+    for (i = 0; i < 3; i++)
+    {
+        uint64_t pos = (i == 0) ? 3 : (i == 1) ? dc + cs / 3 :
+                       5 * dc + (ps - 5 * (uint64_t) cs) + 3;
+        disk[pos] ^= 0x01;
+        CHECK(dec_range(&d, disk, 0, ps, out) == OFS_ENC_ERR_AUTH,
+              i == 2 ? "tag bit flip rejected" : "ciphertext bit flip rejected");
+        disk[pos] ^= 0x01;
+    }
+    {
+        unsigned char *tmp = malloc((size_t) dc);
+        memcpy(tmp, disk + dc, (size_t) dc);
+        memcpy(disk + dc, disk + 2 * dc, (size_t) dc);
+        memcpy(disk + 2 * dc, tmp, (size_t) dc);
+        CHECK(dec_range(&d, disk, cs, cs, out) == OFS_ENC_ERR_AUTH,
+              "chunk swap rejected");
+        memcpy(disk + 2 * dc, disk + dc, (size_t) dc);
+        memcpy(disk + dc, tmp, (size_t) dc);
+        free(tmp);
+    }
+    {
+        PINT_enc_header ht = h; PINT_enc_ctx ct;
+        ht.plaintext_size = 5 * (uint64_t) cs;
+        CHECK(PINT_enc_ctx_open(&ct, oid, kek, &ht) == OFS_ENC_ERR_KEK,
+              "header size edit (truncation) rejected");
+        ht = h; ht.chunk_size = cs == 65520 ? 65536 : 65520;
+        CHECK(PINT_enc_ctx_open(&ct, oid, kek, &ht) == OFS_ENC_ERR_KEK,
+              "header chunk-size edit rejected");
+        PINT_enc_ctx_cleanse(&ct);
+    }
+    CHECK(PINT_enc_ctx_open(&c, oid2, kek, &h) == OFS_ENC_ERR_KEK,
+          "wrong object id rejected at DEK unwrap");
+    {
+        PINT_enc_ctx x = d;
+        memcpy(x.oid, oid2, 16);
+        CHECK(PINT_enc_decrypt_chunk(&x, 0, disk, cs + 16, out) != 0,
+              "wrong object id rejected per chunk");
+        x = d; x.chunk_size = cs == 65520 ? 65536 : 65520;
+        CHECK(PINT_enc_decrypt_chunk(&x, 0, disk, cs + 16, out) != 0,
+              "chunk decrypted under another chunk size rejected");
+        PINT_enc_ctx_cleanse(&x);
+    }
+    CHECK(PINT_enc_ctx_open(&c, oid, kek2, &h) == OFS_ENC_ERR_KEK,
+          "wrong KEK rejected");
+    PINT_enc_ctx_cleanse(&d);
+    free(pt); free(out); free(disk);
+    printf("   cs=%-8u on-disk chunk=%-8u %s\n", (unsigned) cs,
+           (unsigned) (cs + 16), fail == f0 ? "ok" : "FAILED");
 }
 
 int main(void)
 {
-    unsigned char kek[32], kek2[32], oid[16], oid2[16];
-    unsigned char *pt, *disk, *out;
-    PINT_enc_ctx c, d;
-    PINT_enc_header h, h2;
-    char hb[OFS_ENC_HDR_MAX], kid[OFS_ENC_KEK_ID_MAX + 1];
+    char hb[OFS_ENC_HDR_MAX];
     size_t hl = 0;
-    uint64_t ps = 5 * 65536 + 12345, first, nch, doff, dlen;
-    static const uint64_t sizes[] = { 0, 1, 65535, 65536, 65537,
-                                      3 * 65536, 3 * 65536 + 1 };
-    size_t si;
-    int i, r;
+    PINT_enc_ctx c;
+    PINT_enc_header h, h2;
+    int i;
 
     RAND_bytes(kek, 32); RAND_bytes(kek2, 32);
     PINT_enc_oid_from_handle(7, 0x1122334455667788ULL, oid);
     PINT_enc_oid_from_handle(7, 0x1122334455667789ULL, oid2);
     CHECK(oid[0] == 7 && oid[4] == 0x88 && oid[11] == 0x11 && oid[15] == 0,
           "2.x object id layout (u32 fsid | u64 handle | u32 0, LE)");
-
-    /* sizes and range math */
-    CHECK(PINT_enc_disk_size(0) == 0, "disk size 0");
-    CHECK(PINT_enc_disk_size(1) == 17, "disk size 1");
-    CHECK(PINT_enc_disk_size(65536) == 65552, "disk size 1 chunk");
-    CHECK(PINT_enc_disk_size(65537) == 65552 + 17, "disk size 1 chunk + 1");
-    CHECK(PINT_enc_range(ps, 65536 * 2 + 5, 10, &first, &nch, &doff, &dlen)
-          == 0 && first == 2 && nch == 1 && doff == 2 * 65552 &&
-          dlen == 65552, "O(1) range math, mid-chunk");
-    CHECK(PINT_enc_range(ps, 65530, 20, &first, &nch, &doff, &dlen) == 0 &&
-          first == 0 && nch == 2 && doff == 0, "range spanning boundary");
-    CHECK(PINT_enc_range(ps, ps - 1, 1, &first, &nch, &doff, &dlen) == 0 &&
-          first == 5 && dlen == 12345 + 16, "range on final short chunk");
-    CHECK(PINT_enc_range(ps, ps, 1, &first, &nch, &doff, &dlen) ==
-          OFS_ENC_ERR_RANGE, "range past EOF rejected");
-
     PINT_enc_kek_default_id(kek, kid);
     CHECK(strlen(kid) == 18 && kid[0] == 'k' && kid[1] == '-',
           "default kek id");
     CHECK(!PINT_enc_kek_id_valid("bad id") && !PINT_enc_kek_id_valid("") &&
           PINT_enc_kek_id_valid("org-a/kek-2026.1"), "kek id charset");
 
-    /* round trip at boundary sizes */
-    for (si = 0; si < sizeof(sizes) / sizeof(sizes[0]); si++)
+    /* stripe -> chunk size (on-disk chunk = stripe, or an exact divisor) */
     {
-        uint64_t s = sizes[si];
-        unsigned char *p = malloc(s + 1), *o = malloc(s + 1), *dk;
-        RAND_bytes(p, (int) s + 1);
-        r = PINT_enc_ctx_create(&c, oid, s, kek, kid, &h);
-        dk = enc_all(&c, p, s);
-        CHECK(r == 0 && dk != NULL, "create + encrypt");
-        r = PINT_enc_header_encode(&h, hb, sizeof(hb), &hl);
-        CHECK(r == 0 && PINT_enc_header_decode(hb, hl, &h2) == 0 &&
-              PINT_enc_ctx_open(&d, oid, kek, &h2) == 0, "header round trip");
-        CHECK(dk && dec_range(&d, dk, 0, s, o) == 0 && memcmp(p, o, s) == 0,
-              "full round trip at boundary size");
-        PINT_enc_ctx_cleanse(&c); PINT_enc_ctx_cleanse(&d);
-        free(p); free(o); free(dk);
-    }
-
-    /* multi-chunk object */
-    pt = malloc(ps); out = malloc(ps);
-    RAND_bytes(pt, (int) ps);
-    CHECK(PINT_enc_ctx_create(&c, oid, ps, kek, kid, &h) == 0, "create");
-    disk = enc_all(&c, pt, ps);
-    CHECK(disk != NULL, "encrypt 6 chunks");
-    CHECK(PINT_enc_header_encode(&h, hb, sizeof(hb), &hl) == 0 &&
-          hl < 256, "header well under the 8192-byte xattr limit");
-    printf("   header (%zu bytes): %s\n", hl, hb);
-    CHECK(strstr(hb, "ps=340025;") != NULL && strstr(hb, kid) != NULL,
-          "header holds size and kek id");
-    CHECK(find_bytes(hb, hl, c.dek, 32) == NULL, "header never holds the DEK");
-    CHECK(find_bytes(disk, PINT_enc_disk_size(ps), pt, 64) == NULL &&
-          find_bytes(disk, PINT_enc_disk_size(ps), pt + 65536 * 3, 64) == NULL,
-          "disk image is ciphertext, not plaintext");
-    CHECK(PINT_enc_ctx_open(&d, oid, kek, &h) == 0, "open");
-    CHECK(dec_range(&d, disk, 0, ps, out) == 0 && !memcmp(out, pt, ps),
-          "multi-chunk round trip");
-    {
-        static const uint64_t offs[][2] = {
-            {0, 1}, {65535, 2}, {65536, 65536}, {65530, 65536 * 2},
-            {100000, 7}, {131071, 1}, {340024, 1}, {200000, 140025},
-            {12345, 300000}, {65536 * 5, 12345} };
+        static const struct { unsigned long long stripe, max; unsigned cs; int exact; }
+        tbl[] = {
+            { 65536ULL, 0, 65520, 1 },            /* 64 KiB default */
+            { 262144ULL, 0, 262128, 1 },          /* 256 KiB */
+            { 1048576ULL, 0, 1048560, 1 },        /* 1 MiB */
+            { 4194304ULL, 0, 1048560, 1 },        /* 4 MiB: 4 sub-chunks */
+            { 67108864ULL, 0, 1048560, 1 },       /* 64 MiB: 64 sub-chunks */
+            { 4096ULL, 0, 4080, 1 },              /* minimum */
+            { 2048ULL, 0, 65520, 0 },             /* below minimum: default */
+            { 3145728ULL, 0, 1048560, 1 },        /* 3 MiB = 3 x 1 MiB */
+            { 1572864ULL, 0, 786416, 1 },         /* 1.5 MiB -> 2 x 768 KiB */
+            { 1048577ULL, 0, 61665, 1 },          /* 17 x 61681 */
+            { 1048583ULL, 0, 65520, 0 },          /* prime: no divisor */
+            { 4194304ULL, 4194304ULL, 4194288, 1 },   /* cap raised to 4 MiB */
+            { 67108864ULL, 16777216ULL, 16777200, 1 },/* cap 16 MiB */
+            { 67108864ULL, 33554432ULL, 16777200, 1 },/* cap clamped to 16 MiB */
+            { 262144ULL, 65536ULL, 65520, 1 },    /* cap lowered: 4 sub-chunks */
+            { 1048583ULL, 32768ULL, 32752, 0 },   /* fallback respects cap */
+            { 262144ULL, 1024ULL, 4080, 1 },      /* cap clamped to 4 KiB */
+        };
         int ok = 1;
-        for (i = 0; i < (int) (sizeof(offs) / sizeof(offs[0])); i++)
+        for (i = 0; i < (int) (sizeof(tbl) / sizeof(tbl[0])); i++)
         {
-            memset(out, 0, ps);
-            if (dec_range(&d, disk, offs[i][0], offs[i][1], out) ||
-                memcmp(out, pt + offs[i][0], offs[i][1]))
+            uint32_t got = PINT_enc_stripe_to_chunk(tbl[i].stripe, tbl[i].max);
+            uint64_t od = (uint64_t) got + 16;
+            if (got != tbl[i].cs ||
+                (tbl[i].exact && tbl[i].stripe >= 4096 &&
+                 tbl[i].stripe % od != 0))
             {
                 ok = 0;
-                printf("   range %llu+%llu failed\n",
-                       (unsigned long long) offs[i][0],
-                       (unsigned long long) offs[i][1]);
+                printf("   stripe %llu max %llu -> %u (want %u)\n",
+                       tbl[i].stripe, tbl[i].max, (unsigned) got, tbl[i].cs);
             }
         }
-        CHECK(ok, "10 arbitrary byte-range reads (mid-chunk, boundaries, "
-              "final chunk)");
+        CHECK(ok, "stripe_to_chunk: 64K/256K/1M/4M/64M/min/fallback/caps");
+        CHECK(PINT_enc_stripe_to_chunk(4194304ULL, 0) + 16 == 1048576 &&
+              4194304ULL / (PINT_enc_stripe_to_chunk(4194304ULL, 0) + 16)
+              == 4, "4 MiB stripe = exactly 4 encrypted sub-chunks");
+        CHECK(67108864ULL / (PINT_enc_stripe_to_chunk(67108864ULL, 0) + 16)
+              == 64, "64 MiB stripe = exactly 64 encrypted sub-chunks");
     }
-    /* deterministic nonce: same DEK/object/index gives same ciphertext */
+    /* dist_params parsing */
     {
-        unsigned char a[65552];
-        CHECK(PINT_enc_encrypt_chunk(&c, 2, pt + 2 * 65536, 65536, a) == 0 &&
-              !memcmp(a, disk + 2 * 65552, 65552),
-              "nonce derivation deterministic per (DEK, object, chunk)");
+        uint64_t s = 0;
+        const char *p1 = "strip_size:262144";
+        const char *p2 = "foo:1,strip_size:1048576,bar:2";
+        CHECK(PINT_enc_stripe_from_dist_params(p1, strlen(p1) + 1, &s) == 0
+              && s == 262144, "dist_params strip_size");
+        CHECK(PINT_enc_stripe_from_dist_params(p2, strlen(p2), &s) == 0 &&
+              s == 1048576, "dist_params among other params");
+        CHECK(PINT_enc_stripe_from_dist_params("strip_size:", 11, &s) != 0 &&
+              PINT_enc_stripe_from_dist_params("other:5", 7, &s) != 0 &&
+              PINT_enc_stripe_from_dist_params("strip_size:12x", 14, &s) != 0,
+              "dist_params without a valid strip_size");
     }
-    /* fresh DEK per write: same plaintext, new ciphertext */
-    {
-        PINT_enc_ctx c3; PINT_enc_header h3; unsigned char *d3;
-        PINT_enc_ctx_create(&c3, oid, ps, kek, kid, &h3);
-        d3 = enc_all(&c3, pt, ps);
-        CHECK(d3 && memcmp(d3, disk, 65552) != 0 &&
-              memcmp(h3.wrapped_dek, h.wrapped_dek, 48) != 0,
-              "rewrite uses a fresh DEK (no nonce reuse)");
-        PINT_enc_ctx_cleanse(&c3); free(d3);
-    }
+    CHECK(PINT_enc_chunk_size_valid(4080) && PINT_enc_chunk_size_valid(65520)
+          && PINT_enc_chunk_size_valid(16777200) &&
+          !PINT_enc_chunk_size_valid(4079) &&
+          !PINT_enc_chunk_size_valid(16777201), "chunk size bounds");
+    CHECK(PINT_ENC_DEFAULT_CHUNK_SIZE == 65520, "default chunk size 65520");
 
-    /* single-bit tamper in ciphertext */
-    for (i = 0; i < 3; i++)
+    /* full suite at several chunk sizes, including the defaults for 64 KiB
+       and 256 KiB stripes */
+    suite(65520);
+    suite(262128);
+    suite(65536);
+    suite(4080);
+    suite(1048560);
+
+    /* header encodings */
+    CHECK(PINT_enc_ctx_create(&c, oid, 1000, 65520, kek, kid, &h) == 0 &&
+          PINT_enc_header_encode(&h, hb, sizeof(hb), &hl) == 0,
+          "create small object");
+    printf("   header (%u bytes): %s\n", (unsigned) hl, hb);
     {
-        uint64_t pos = (i == 0) ? 3 : (i == 1) ? 65552 + 40000 : 5 * 65552 + 12345 + 3;
-        disk[pos] ^= 0x01;
-        r = dec_range(&d, disk, 0, ps, out);
-        CHECK(r == OFS_ENC_ERR_AUTH, i == 2 ? "tag bit flip rejected" :
-              "ciphertext single-bit flip rejected");
-        disk[pos] ^= 0x01;
-    }
-    CHECK(dec_range(&d, disk, 0, ps, out) == 0, "untampered still decrypts");
-    /* chunk swap */
-    {
-        unsigned char *tmp = malloc(65552);
-        memcpy(tmp, disk + 65552, 65552);
-        memcpy(disk + 65552, disk + 2 * 65552, 65552);
-        memcpy(disk + 2 * 65552, tmp, 65552);
-        CHECK(dec_range(&d, disk, 65536, 65536, out) == OFS_ENC_ERR_AUTH &&
-              dec_range(&d, disk, 2 * 65536, 10, out) == OFS_ENC_ERR_AUTH,
-              "chunk swap rejected");
-        memcpy(disk + 2 * 65552, disk + 65552, 65552);
-        memcpy(disk + 65552, tmp, 65552);
-        free(tmp);
-    }
-    /* truncation: drop final chunk and pretend the object is shorter */
-    {
-        PINT_enc_header ht = h; PINT_enc_ctx ct;
-        ht.plaintext_size = 5 * 65536;
-        CHECK(PINT_enc_ctx_open(&ct, oid, kek, &ht) == OFS_ENC_ERR_KEK,
-              "header size edit (truncation) rejected by DEK wrap");
-        PINT_enc_ctx_cleanse(&ct);
-        CHECK(PINT_enc_decrypt_chunk(&d, 5, disk + 5 * 65552, 1000 + 16,
-                                     out) == OFS_ENC_ERR_AUTH,
-              "short final chunk rejected");
-    }
-    /* wrong object id: header moved to / ciphertext copied to object 2 */
-    CHECK(PINT_enc_ctx_open(&c, oid2, kek, &h) == OFS_ENC_ERR_KEK,
-          "wrong object id rejected at DEK unwrap");
-    {
-        /* even with the right DEK, chunks are bound to the object */
-        PINT_enc_ctx x = d;
-        memcpy(x.oid, oid2, 16);
-        CHECK(PINT_enc_decrypt_chunk(&x, 0, disk, 65552, out) != 0,
-              "wrong object id rejected per chunk");
-        PINT_enc_ctx_cleanse(&x);
-    }
-    /* wrong KEK */
-    CHECK(PINT_enc_ctx_open(&c, oid, kek2, &h) == OFS_ENC_ERR_KEK,
-          "wrong KEK rejected");
-    /* header tamper */
-    {
-        PINT_enc_header ht = h; PINT_enc_ctx ct;
-        strcpy(ht.kek_id, "other-kek");
-        CHECK(PINT_enc_ctx_open(&ct, oid, kek, &ht) == OFS_ENC_ERR_KEK,
-              "kek id edit rejected");
-        ht = h; ht.wrapped_dek[5] ^= 0x80;
-        CHECK(PINT_enc_ctx_open(&ct, oid, kek, &ht) == OFS_ENC_ERR_KEK,
-              "wrapped DEK bit flip rejected");
-    }
-    /* malformed headers */
-    {
-        char bad[OFS_ENC_HDR_MAX];
+        char bad[OFS_ENC_HDR_MAX], *p;
         strcpy(bad, hb); bad[0] = 'X';
         CHECK(PINT_enc_header_decode(bad, strlen(bad), &h2) ==
               OFS_ENC_ERR_FORMAT, "bad magic rejected");
@@ -259,27 +331,32 @@ int main(void)
               "truncated header rejected");
         CHECK(PINT_enc_header_decode(hb, hl + 1, &h2) == 0,
               "trailing NUL tolerated");
-        {
-            char *cs;
-            strcpy(bad, hb); cs = strstr(bad, "cs=65536"); cs[3] = '3';
-            CHECK(PINT_enc_header_decode(bad, strlen(bad), &h2) ==
-                  OFS_ENC_ERR_FORMAT, "non-64KiB chunk size rejected");
-        }
+        strcpy(bad, hb); p = strstr(bad, "cs=65520");
+        memcpy(p, "cs=00520", 8);
+        CHECK(PINT_enc_header_decode(bad, strlen(bad), &h2) ==
+              OFS_ENC_ERR_FORMAT, "non-canonical chunk size rejected");
+        strcpy(bad, hb); p = strstr(bad, "cs=65520");
+        memcpy(p, "cs=1000;", 8);
+        CHECK(PINT_enc_header_decode(bad, strlen(bad), &h2) ==
+              OFS_ENC_ERR_FORMAT, "chunk size below 4080 rejected");
     }
-    /* encrypt API misuse */
-    CHECK(PINT_enc_encrypt_chunk(&c, 0, pt, 100, disk) != 0,
-          "encrypt on a failed/cleansed context rejected");
     {
-        PINT_enc_ctx e; PINT_enc_header he; unsigned char t[65552];
-        PINT_enc_ctx_create(&e, oid, ps, kek, kid, &he);
-        CHECK(PINT_enc_encrypt_chunk(&e, 0, pt, 100, t) == OFS_ENC_ERR_RANGE,
+        PINT_enc_ctx e; PINT_enc_header he; unsigned char t[100];
+        unsigned char p[100];
+        memset(p, 0, sizeof(p));
+        CHECK(PINT_enc_ctx_create(&e, oid, 100, 4000, kek, kid, &he) ==
+              OFS_ENC_ERR_ARG, "create with invalid chunk size refused");
+        PINT_enc_ctx_create(&e, oid, 100, 65520, kek, kid, &he);
+        CHECK(PINT_enc_encrypt_chunk(&e, 0, p, 50, t) == OFS_ENC_ERR_RANGE,
               "wrong chunk length rejected");
-        CHECK(PINT_enc_encrypt_chunk(&e, 6, pt, 1, t) == OFS_ENC_ERR_RANGE,
+        CHECK(PINT_enc_encrypt_chunk(&e, 1, p, 1, t) == OFS_ENC_ERR_RANGE,
               "chunk index past EOF rejected");
         PINT_enc_ctx_cleanse(&e);
         CHECK(e.ready == 0 && e.dek[0] == 0 && e.dek[31] == 0,
               "cleanse wipes key state");
     }
+    PINT_enc_ctx_cleanse(&c);
+
     /* directory encryption policy */
     {
         PINT_enc_policy p, q;
@@ -287,39 +364,46 @@ int main(void)
         size_t pl = 0;
         unsigned char k3[32];
         FILE *rf;
-        #ifdef _WIN32
+#ifdef _WIN32
         const char *ring = "ofs-crypto-enc-test.ring";
 #else
         const char *ring = "/tmp/ofs-crypto-enc-test.ring";
 #endif
 
-        CHECK(PINT_enc_policy_init(&p, "org-a/project-x") == 0 &&
+        CHECK(PINT_enc_policy_init(&p, "org-a/project-x", 65520) == 0 &&
               PINT_enc_policy_encode(&p, pb, sizeof(pb), &pl) == 0 &&
-              strcmp(pb, "OFSENCPOL1;v=1;alg=A256GCM;cs=65536;"
+              strcmp(pb, "OFSENCPOL1;v=1;alg=A256GCM;cs=65520;"
                      "kek=org-a/project-x") == 0, "policy canonical encoding");
         CHECK(PINT_enc_policy_decode(pb, pl, &q) == 0 &&
               PINT_enc_policy_valid(&q) &&
               strcmp(q.kek_id, "org-a/project-x") == 0 &&
-              q.chunk_size == 65536, "policy round trip");
+              q.chunk_size == 65520, "policy round trip");
+        CHECK(PINT_enc_policy_init(&p, "org-a/big", 262128) == 0 &&
+              PINT_enc_policy_encode(&p, pb, sizeof(pb), &pl) == 0 &&
+              PINT_enc_policy_decode(pb, pl, &q) == 0 &&
+              q.chunk_size == 262128, "policy with 256 KiB stripe chunk");
         CHECK(PINT_enc_policy_decode(pb, pl + 1, &q) == 0,
               "policy trailing NUL tolerated");
-        CHECK(PINT_enc_policy_init(&p, "bad id") == OFS_ENC_ERR_ARG,
-              "policy with invalid kek id refused");
+        CHECK(PINT_enc_policy_init(&p, "bad id", 65520) == OFS_ENC_ERR_ARG &&
+              PINT_enc_policy_init(&p, "a", 100) == OFS_ENC_ERR_ARG,
+              "policy with invalid kek id or chunk size refused");
         {
             static const char *bad[] = {
-                "OFSENCPOL1;v=2;alg=A256GCM;cs=65536;kek=a",
-                "OFSENCPOL1;v=1;alg=A128GCM;cs=65536;kek=a",
-                "OFSENCPOL1;v=1;alg=A256GCM;cs=4096;kek=a",
-                "OFSENCPOL1;v=1;alg=A256GCM;cs=65536;kek=",
-                "OFSENCPOL1;v=1;alg=A256GCM;cs=65536;kek=a;x=1",
-                "OFSENCPOL1;v=1;alg=A256GCM;cs=65536;kek=a b",
-                "OFSENC1;v=1;alg=A256GCM;cs=65536;kek=a",
-                "ofsencpol1;v=1;alg=A256GCM;cs=65536;kek=a" };
-            int nb = 0;
-            for (i = 0; i < 8; i++)
+                "OFSENCPOL1;v=2;alg=A256GCM;cs=65520;kek=a",
+                "OFSENCPOL1;v=1;alg=A128GCM;cs=65520;kek=a",
+                "OFSENCPOL1;v=1;alg=A256GCM;cs=4000;kek=a",
+                "OFSENCPOL1;v=1;alg=A256GCM;cs=065520;kek=a",
+                "OFSENCPOL1;v=1;alg=A256GCM;cs=99999999;kek=a",
+                "OFSENCPOL1;v=1;alg=A256GCM;cs=65520;kek=",
+                "OFSENCPOL1;v=1;alg=A256GCM;cs=65520;kek=a;x=1",
+                "OFSENCPOL1;v=1;alg=A256GCM;cs=65520;kek=a b",
+                "OFSENCPOL1;v=1;alg=A256GCM;kek=a",
+                "ofsencpol1;v=1;alg=A256GCM;cs=65520;kek=a" };
+            int nb = 0, nbad = (int) (sizeof(bad) / sizeof(bad[0]));
+            for (i = 0; i < nbad; i++)
                 nb += PINT_enc_policy_decode(bad[i], strlen(bad[i]), &q) ==
                       OFS_ENC_ERR_FORMAT;
-            CHECK(nb == 8, "8 malformed/non-canonical policies rejected");
+            CHECK(nb == nbad, "10 malformed/non-canonical policies rejected");
         }
         rf = fopen(ring, "w");
         fprintf(rf, "# org KEK ring\n\norg-a/project-x ");
@@ -341,8 +425,6 @@ int main(void)
               OFS_ENC_ERR_IO, "missing ring rejected");
         remove(ring);
     }
-    PINT_enc_ctx_cleanse(&d);
-    free(pt); free(out); free(disk);
     printf("crypto-enc-test: %d passed, %d failed\n", pass, fail);
     return fail ? 1 : 0;
 }

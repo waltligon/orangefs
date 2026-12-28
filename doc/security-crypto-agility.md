@@ -390,16 +390,19 @@ user tool is pvfs2-enc.
 
 Format:
 
-* Plaintext is cut into 64 KiB chunks.  Chunk i is stored at offset
-  i * 65552 as [AES-256-GCM ciphertext | 16-byte tag], so random access is
-  O(1) and a byte-range read decrypts only the chunks it touches.
+* Plaintext is cut into chunks of cs bytes (default 65520).  Chunk i is
+  stored at offset i * (cs + 16) as [AES-256-GCM ciphertext | 16-byte
+  tag], so random access is O(1) and a byte-range read decrypts only the
+  chunks it touches.  cs is chosen so that cs + 16 equals the stripe unit
+  (see "Chunk size and stripe alignment") and is recorded in the header,
+  so readers never need to know how it was chosen.
 * Each object has its own random 32-byte DEK, generated fresh on every
   write of the object.  The per-chunk 12-byte nonce is derived, never
   stored: HMAC-SHA256(HKDF(DEK), "OFS-ENC-v1" || object id || chunk index).
   Because the DEK is new on every write, a (key, nonce) pair is never
   reused.
 * The per-chunk AAD binds "OFS-ENC-v1", the 16-byte object id, the chunk
-  index, the plaintext size and a final-chunk flag, so a flipped bit, a
+  index, the plaintext size, the chunk size and a final-chunk flag, so a flipped bit, a
   swapped or reordered chunk, a truncated object, or ciphertext copied onto
   another object all fail authentication.  The 16-byte object id is
   u32 fs_id || u64 handle || u32 0 on 2.x and the 16-byte metafile OID on
@@ -408,7 +411,7 @@ Format:
   the object id and every header field) and kept in the xattr
   user.ofs.enc.hdr, a short ASCII string well under the 8192-byte xattr
   limit:
-  OFSENC1;alg=A256GCM;cs=65536;ps=<size>;kek=<kek_id>;wrap=A256GCM;wn=..;wd=..
+  OFSENC1;alg=A256GCM;cs=65520;ps=<size>;kek=<kek_id>;wrap=A256GCM;wn=..;wd=..
   It never holds a plaintext key.  The header is written after the data,
   and a rewrite removes the old header first.
 * v1 objects are written whole.  Changing an object rewrites it under a new
@@ -418,9 +421,10 @@ Format:
 
 Usage:
 
-    pvfs2-enc put  [--kek-file K [--kek-id ID]] [--kek-ring R] <local> <ofs path>
+    pvfs2-enc put  [--kek-file K [--kek-id ID]] [--kek-ring R] [SIZING] <local> <ofs path>
     pvfs2-enc get  [--kek-file K] [--kek-ring R] [--offset N] [--length N] <ofs path> <local|->
     pvfs2-enc info <ofs path>
+    SIZING: --chunk-size N | --stripe-size N | --max-chunk N
 
 A KEK file holds 32 raw bytes or 64 hex digits ($PVFS2_ENC_KEK_FILE).  A
 KEK ring holds "<kek_id> <64 hex digits>" lines ($PVFS2_ENC_KEK_RING).
@@ -434,16 +438,65 @@ Windows in CI) and enc-smoke.sh (live server).  In enc-smoke.sh a plaintext
 marker written into encrypted files never appears in the server's storage
 directory, while the same marker in a plaintext control file does.  On a
 loopback single-server setup, a 256 MiB encrypted put/get ran at about
-1.14 GiB/s each way, against about 1.9 GiB/s write / 1.7 GiB/s read for
+1.1 GiB/s each way, against about 1.9 GiB/s write / 1.7 GiB/s read for
 plain pvfs2-cp (single client process, encryption not yet parallelized).
+
+### Chunk size and stripe alignment
+
+Each encrypted chunk (cs plaintext bytes + 16-byte tag) is sized to fill
+one stripe unit exactly, so a chunk never straddles two servers and a
+stripe-aligned read touches one server per chunk:
+
+    cs = on_disk_chunk - 16
+
+    stripe < 4096                      -> on_disk_chunk = 65536
+    stripe <= max                      -> on_disk_chunk = stripe
+    stripe > max, stripe % max == 0    -> on_disk_chunk = max
+    otherwise                          -> stripe / k for the smallest
+                                          k >= ceil(stripe / max) that
+                                          divides stripe with a quotient
+                                          >= 4096 (else 65536)
+
+max is the on-disk chunk cap: 1 MiB by default, configurable from 4096 up
+to a hard ceiling of 16 MiB (PINT_enc_stripe_to_chunk(stripe, max), 0 =
+default; --max-chunk on pvfs2-enc).  Examples with the default cap:
+
+| stripe unit | cs | on-disk chunk | chunks per stripe unit |
+|---|---|---|---|
+| 64 KiB (default) | 65520 | 65536 | 1 |
+| 256 KiB | 262128 | 262144 | 1 |
+| 1 MiB | 1048560 | 1048576 | 1 |
+| 4 MiB | 1048560 | 1048576 | 4 |
+| 64 MiB | 1048560 | 1048576 | 64 |
+
+The cap keeps per-chunk buffers and the cost of a small random read
+bounded; raising it to 4 MiB (cs 4194288) suits large sequential reads.
+
+pvfs2-enc picks cs for a new object (or a new policy) from, in order:
+--chunk-size N (4080..16777200), --stripe-size N, else the directory's
+user.pvfs2.dist_params strip_size (default 65536), each capped by
+--max-chunk.  Files written under a directory policy use the policy's cs.
+Valid chunk sizes are 4080..16777200 and the header and policy carry them
+as canonical decimals; get and info always use the header's cs.
+
+    pvfs2-enc mkdir --stripe-size 262144 /mnt/ofs/big   # simple_stripe hint
+    pvfs2-enc set-policy --kek-id org-a/project-x /mnt/ofs/big
+    # -> OFSENCPOL1;v=1;alg=A256GCM;cs=262128;kek=org-a/project-x
+
+Note: the server returns directory hints set with pvfs2-xattr or setfattr
+(no trailing NUL) with a length that excludes the terminator, and the
+2.x client can then fail to match the distribution name ("Invalid
+argument" on create).  pvfs2-enc mkdir --stripe-size stores the hint
+NUL-terminated, which avoids this; fixing the hint decoding in the client
+is a separate change.
 
 ## Directory encryption policy (user.ofs.enc.policy)
 
 A directory can ask for every file written into it to be encrypted:
 
     pvfs2-enc policy set --kek-id org-a/project-x /mnt/ofs/enc-project
-    # -> OFSENCPOL1;v=1;alg=A256GCM;cs=65536;kek=org-a/project-x
-    pvfs2-enc policy get|clear <dir>
+    # -> OFSENCPOL1;v=1;alg=A256GCM;cs=65520;kek=org-a/project-x
+    pvfs2-enc policy get|clear <dir>      # or set-policy / get-policy / clear-policy
     pvfs2-enc mkdir /mnt/ofs/enc-project/run-42      # inherits the policy
 
 * pvfs2-enc put into a directory with a policy encrypts automatically with

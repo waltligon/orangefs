@@ -12,17 +12,24 @@
  * On-disk layout of an encrypted object (all in the object's own byte
  * stream; the servers only ever see ciphertext):
  *
- *   plaintext is cut into OFS_ENC_CHUNK_SIZE (64 KiB) chunks; chunk i is
- *   stored at disk offset i * OFS_ENC_DISK_CHUNK as
- *       [ AES-256-GCM ciphertext (<= 64 KiB) | 16-byte GCM tag ]
- *   so random access is O(1): chunk = off / 65536, disk = chunk * 65552.
+ *   plaintext is cut into chunks of cs bytes; chunk i is stored at disk
+ *   offset i * (cs + 16) as
+ *       [ AES-256-GCM ciphertext (<= cs bytes) | 16-byte GCM tag ]
+ *   so random access is O(1): chunk = off / cs, disk = chunk * (cs + 16).
+ *   cs is chosen so that cs + 16 equals the file's stripe size (or an exact
+ *   divisor of it, at most 1 MiB): every encrypted chunk then lies wholly
+ *   inside one stripe on one I/O server, with no 16-byte drift across
+ *   servers.  The default is 65520 (64 KiB stripe); see
+ *   PINT_enc_stripe_to_chunk.  On-disk chunks are capped at 1 MiB by
+ *   default (configurable up to 16 MiB), bounding read amplification and
+ *   buffer memory; readers accept any cs in 4080 .. 16777200.
  *
  * Per-chunk nonce (12 bytes), deterministic, never stored:
  *   nk    = HKDF-SHA256(ikm = DEK, salt = "OFS-ENC-v1", info = "nonce-key")
  *   nonce = HMAC-SHA256(nk, "OFS-ENC-v1" || object_id[16] || u64le(i))[0..11]
  * Per-chunk AAD:
  *   "OFS-ENC-v1" || object_id[16] || u64le(i) || u64le(plaintext_size)
- *   || u8(final)
+ *   || u32le(cs) || u8(final)
  * The object id is 16 bytes: on 2.x u32le(fs_id) || u64le(handle) ||
  * u32le(0); on v3 it is the 16-byte metafile OID.  Binding chunks to the
  * object id, index, total size and the final-chunk flag rejects tamper,
@@ -34,7 +41,7 @@
  * kek_id; the wrap AAD covers the object id and every header field.  The
  * header is a short ASCII string kept in the xattr "user.ofs.enc.hdr":
  *
- *   OFSENC1;alg=A256GCM;cs=65536;ps=<size>;kek=<kek_id>;wrap=A256GCM;
+ *   OFSENC1;alg=A256GCM;cs=<cs>;ps=<size>;kek=<kek_id>;wrap=A256GCM;
  *   wn=<b64 wrap nonce>;wd=<b64 wrapped DEK + tag>
  *
  * It never holds a plaintext key.  v1 objects are written whole
@@ -52,9 +59,19 @@ extern "C" {
 
 #define OFS_ENC_FORMAT          "OFS-ENC-v1"
 #define OFS_ENC_XATTR_NAME      "user.ofs.enc.hdr"
-#define OFS_ENC_CHUNK_SIZE      65536u
 #define OFS_ENC_TAG_LEN         16u
-#define OFS_ENC_DISK_CHUNK      (OFS_ENC_CHUNK_SIZE + OFS_ENC_TAG_LEN)
+/* on-disk chunk = plaintext chunk + tag.  Chunk selection caps it at a
+   configurable max_on_disk_chunk (default 1 MiB, never above 16 MiB);
+   readers accept any cs in [4080, 16777200] from the header. */
+#define OFS_ENC_MIN_ON_DISK_CHUNK       4096u
+#define OFS_ENC_DEFAULT_MAX_ON_DISK_CHUNK 1048576u
+#define OFS_ENC_HARD_MAX_ON_DISK_CHUNK  16777216u
+#define OFS_ENC_MIN_CHUNK_SIZE  (OFS_ENC_MIN_ON_DISK_CHUNK - OFS_ENC_TAG_LEN)
+#define OFS_ENC_MAX_CHUNK_SIZE  (OFS_ENC_HARD_MAX_ON_DISK_CHUNK - OFS_ENC_TAG_LEN)
+/* OrangeFS default strip size and the matching plaintext chunk */
+#define OFS_ENC_DEFAULT_STRIPE_SIZE 65536u
+#define OFS_ENC_DEFAULT_CHUNK_SIZE  (OFS_ENC_DEFAULT_STRIPE_SIZE - OFS_ENC_TAG_LEN)
+#define PINT_ENC_DEFAULT_CHUNK_SIZE OFS_ENC_DEFAULT_CHUNK_SIZE
 #define OFS_ENC_NONCE_LEN       12u
 #define OFS_ENC_DEK_LEN         32u
 #define OFS_ENC_KEK_LEN         32u
@@ -80,7 +97,7 @@ extern "C" {
 typedef struct PINT_enc_header_s
 {
     uint64_t plaintext_size;
-    uint32_t chunk_size;                    /* always 65536 in v1 */
+    uint32_t chunk_size;                    /* plaintext chunk (cs) */
     char kek_id[OFS_ENC_KEK_ID_MAX + 1];
     unsigned char wrap_nonce[OFS_ENC_NONCE_LEN];
     unsigned char wrapped_dek[OFS_ENC_WRAPPED_LEN];
@@ -93,6 +110,7 @@ typedef struct PINT_enc_ctx_s
     unsigned char nonce_key[32];
     unsigned char oid[OFS_ENC_OID_LEN];
     uint64_t plaintext_size;
+    uint32_t chunk_size;
     int ready;
 } PINT_enc_ctx;
 
@@ -109,21 +127,41 @@ void PINT_enc_kek_default_id(const unsigned char kek[OFS_ENC_KEK_LEN],
                              char out[OFS_ENC_KEK_ID_MAX + 1]);
 int PINT_enc_kek_id_valid(const char *kek_id);
 
-/* sizes and range math */
-uint64_t PINT_enc_chunk_count(uint64_t plaintext_size);
-uint64_t PINT_enc_disk_size(uint64_t plaintext_size);
+/* chunk size (cs) selection */
+int PINT_enc_chunk_size_valid(uint32_t cs);
+/*
+ * Plaintext chunk for a stripe size, with on-disk chunks capped at
+ * max_on_disk (0 = 1 MiB default; clamped to [4 KiB, 16 MiB]):
+ * on-disk chunk (cs + 16) = stripe when 4 KiB <= stripe <= max; a larger
+ * stripe is cut into equal sub-chunks that divide it exactly (max when the
+ * stripe is a multiple of max, else the largest exact divisor <= max and
+ * >= 4 KiB); a stripe below 4 KiB, or with no such divisor, falls back to
+ * the 64 KiB default.  With the 1 MiB default: 64 KiB -> 65520,
+ * 256 KiB -> 262128, 1 MiB / 4 MiB / 64 MiB -> 1048560.
+ */
+uint32_t PINT_enc_stripe_to_chunk(uint64_t stripe_size,
+                                  uint64_t max_on_disk);
+/* parse "strip_size:<N>" out of a user.pvfs2.dist_params value
+   (comma/semicolon separated name:value pairs); 0 if found, -1 if not */
+int PINT_enc_stripe_from_dist_params(const char *params, size_t len,
+                                     uint64_t *stripe_size);
+
+/* sizes and range math for chunk size cs */
+uint64_t PINT_enc_chunk_count(uint64_t plaintext_size, uint32_t cs);
+uint64_t PINT_enc_disk_size(uint64_t plaintext_size, uint32_t cs);
 /* plaintext length of chunk idx */
-uint32_t PINT_enc_chunk_plain_len(uint64_t plaintext_size, uint64_t idx);
+uint32_t PINT_enc_chunk_plain_len(uint64_t plaintext_size, uint32_t cs,
+                                  uint64_t idx);
 /* chunks covering plaintext [off, off+len) and their disk extent */
-int PINT_enc_range(uint64_t plaintext_size, uint64_t off, uint64_t len,
-                   uint64_t *first_chunk, uint64_t *nchunks,
+int PINT_enc_range(uint64_t plaintext_size, uint32_t cs, uint64_t off,
+                   uint64_t len, uint64_t *first_chunk, uint64_t *nchunks,
                    uint64_t *disk_off, uint64_t *disk_len);
 
-/* writer: new random DEK for an object of plaintext_size bytes, wrapped
-   under kek/kek_id into hdr */
+/* writer: new random DEK for an object of plaintext_size bytes in chunks
+   of cs bytes, wrapped under kek/kek_id into hdr */
 int PINT_enc_ctx_create(PINT_enc_ctx *ctx,
                         const unsigned char oid[OFS_ENC_OID_LEN],
-                        uint64_t plaintext_size,
+                        uint64_t plaintext_size, uint32_t cs,
                         const unsigned char kek[OFS_ENC_KEK_LEN],
                         const char *kek_id, PINT_enc_header *hdr);
 /* reader: unwrap the DEK from hdr for object oid */
@@ -133,7 +171,7 @@ int PINT_enc_ctx_open(PINT_enc_ctx *ctx,
                       const PINT_enc_header *hdr);
 void PINT_enc_ctx_cleanse(PINT_enc_ctx *ctx);
 
-/* out must hold PINT_enc_chunk_plain_len + OFS_ENC_TAG_LEN bytes */
+/* out must hold chunk plain length + OFS_ENC_TAG_LEN bytes */
 int PINT_enc_encrypt_chunk(const PINT_enc_ctx *ctx, uint64_t idx,
                            const unsigned char *in, uint32_t in_len,
                            unsigned char *out);
@@ -152,7 +190,11 @@ int PINT_enc_header_decode(const char *buf, size_t len,
 /*
  * Directory encryption policy (xattr "user.ofs.enc.policy").
  *
- *   OFSENCPOL1;v=1;alg=A256GCM;cs=65536;kek=<kek_id>
+ *   OFSENCPOL1;v=1;alg=A256GCM;cs=<cs>;kek=<kek_id>
+ *
+ * cs is normally derived from the directory's stripe size (cs + 16 =
+ * stripe, see PINT_enc_stripe_to_chunk); files written under the policy
+ * use that chunk size.
  *
  * A directory carrying a policy asks policy-aware clients to encrypt every
  * file written into it with the named KEK, and new subdirectories created
@@ -167,12 +209,13 @@ int PINT_enc_header_decode(const char *buf, size_t len,
 typedef struct PINT_enc_policy_s
 {
     uint32_t version;                       /* 1 */
-    uint32_t chunk_size;                    /* 65536 */
+    uint32_t chunk_size;                    /* plaintext chunk (cs) */
     char kek_id[OFS_ENC_KEK_ID_MAX + 1];
 } PINT_enc_policy;
 
-/* fill a v1 policy for kek_id */
-int PINT_enc_policy_init(PINT_enc_policy *pol, const char *kek_id);
+/* fill a v1 policy for kek_id with chunk size cs */
+int PINT_enc_policy_init(PINT_enc_policy *pol, const char *kek_id,
+                         uint32_t cs);
 int PINT_enc_policy_valid(const PINT_enc_policy *pol);
 int PINT_enc_policy_encode(const PINT_enc_policy *pol, char *buf,
                            size_t buf_len, size_t *out_len);

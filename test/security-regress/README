@@ -109,14 +109,19 @@ Client-side encrypted objects and in-process credential signing
 
   enc-smoke.sh <key-mode install prefix> <port>
       live server: pvfs2-enc put/get/info; stored size follows the
-      64 KiB + 16-byte tag layout; a plaintext marker never reaches the
+      chunk + 16-byte tag layout; a plaintext marker never reaches the
       server's storage directory (while a plaintext control file's does);
       exact whole-file and byte-range reads; wrong KEK, storage-side bit
       flip, header copied onto another object all rejected; rewrite uses a
       fresh DEK; directory policy: /enc-project policy -> inherited by
       subdirectories -> files encrypted automatically, sibling
       /plain-project stays plaintext, unheld or malformed policy fails
-      closed.
+      closed; stripe-aligned chunk sizes (64 KiB stripe -> cs 65520,
+      256 KiB -> 262128, --stripe-size/--max-chunk/--chunk-size) with
+      multi-chunk range reads and rewrites, readers using the header's cs.
+      crypto-enc-test also checks the stripe-to-chunk rule (1 MiB default
+      cap, 4 MiB and 64 MiB stripes split into 1 MiB chunks, configurable
+      cap up to 16 MiB) and runs its tamper suite at five chunk sizes.
 
   inproc-sign-smoke.sh <key-mode install prefix> <port> <inproc-sign-bench> [n]
       in-process vs pvfs2-gencred credential signing: which path runs

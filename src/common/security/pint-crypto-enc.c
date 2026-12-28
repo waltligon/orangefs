@@ -196,19 +196,125 @@ int PINT_enc_kek_id_valid(const char *id)
 
 /* ------------------------------------------------------------- sizes */
 
-uint64_t PINT_enc_chunk_count(uint64_t ps)
+int PINT_enc_chunk_size_valid(uint32_t cs)
 {
-    return (ps + OFS_ENC_CHUNK_SIZE - 1) / OFS_ENC_CHUNK_SIZE;
+    return cs >= OFS_ENC_MIN_CHUNK_SIZE && cs <= OFS_ENC_MAX_CHUNK_SIZE;
 }
 
-uint64_t PINT_enc_disk_size(uint64_t ps)
+uint32_t PINT_enc_stripe_to_chunk(uint64_t stripe, uint64_t max)
 {
-    return ps + PINT_enc_chunk_count(ps) * OFS_ENC_TAG_LEN;
+    uint64_t k, on_disk = 0;
+
+    if (max == 0)
+    {
+        max = OFS_ENC_DEFAULT_MAX_ON_DISK_CHUNK;
+    }
+    if (max < OFS_ENC_MIN_ON_DISK_CHUNK)
+    {
+        max = OFS_ENC_MIN_ON_DISK_CHUNK;
+    }
+    if (max > OFS_ENC_HARD_MAX_ON_DISK_CHUNK)
+    {
+        max = OFS_ENC_HARD_MAX_ON_DISK_CHUNK;
+    }
+    if (stripe < OFS_ENC_MIN_ON_DISK_CHUNK)
+    {
+        on_disk = OFS_ENC_DEFAULT_STRIPE_SIZE;
+    }
+    else if (stripe <= max)
+    {
+        on_disk = stripe;
+    }
+    else if (stripe % max == 0)
+    {
+        on_disk = max;
+    }
+    else
+    {
+        /* largest exact divisor <= max: smallest k >= ceil(stripe / max)
+           with stripe % k == 0 */
+        for (k = (stripe + max - 1) / max;
+             stripe / k >= OFS_ENC_MIN_ON_DISK_CHUNK; k++)
+        {
+            if (stripe % k == 0)
+            {
+                on_disk = stripe / k;
+                break;
+            }
+        }
+        if (on_disk == 0)
+        {
+            on_disk = OFS_ENC_DEFAULT_STRIPE_SIZE;
+        }
+    }
+    /* a 64 KiB fallback above a lowered cap still respects the cap */
+    if (on_disk > max)
+    {
+        on_disk = max;
+    }
+    return (uint32_t) (on_disk - OFS_ENC_TAG_LEN);
 }
 
-uint32_t PINT_enc_chunk_plain_len(uint64_t ps, uint64_t idx)
+int PINT_enc_stripe_from_dist_params(const char *params, size_t len,
+                                     uint64_t *stripe)
 {
-    uint64_t n = PINT_enc_chunk_count(ps);
+    static const char key[] = "strip_size:";
+    size_t i = 0, kl = sizeof(key) - 1;
+
+    if (params == NULL || stripe == NULL)
+    {
+        return -1;
+    }
+    while (i < len && params[i] != '\0')
+    {
+        while (i < len && (params[i] == ',' || params[i] == ';' ||
+                           params[i] == ' '))
+        {
+            i++;
+        }
+        if (i + kl < len && memcmp(params + i, key, kl) == 0)
+        {
+            uint64_t v = 0;
+            size_t j = i + kl, nd = 0;
+            while (j < len && params[j] >= '0' && params[j] <= '9' && nd < 19)
+            {
+                v = v * 10 + (uint64_t) (params[j] - '0');
+                j++; nd++;
+            }
+            if (nd > 0 && v > 0 && (j == len || params[j] == '\0' ||
+                params[j] == ',' || params[j] == ';' || params[j] == ' '))
+            {
+                *stripe = v;
+                return 0;
+            }
+            return -1;
+        }
+        while (i < len && params[i] != '\0' && params[i] != ',' &&
+               params[i] != ';')
+        {
+            i++;
+        }
+    }
+    return -1;
+}
+
+uint64_t PINT_enc_chunk_count(uint64_t ps, uint32_t cs)
+{
+    if (cs == 0)
+    {
+        return 0;
+    }
+    return (ps + cs - 1) / cs;
+}
+
+uint64_t PINT_enc_disk_size(uint64_t ps, uint32_t cs)
+{
+    return ps + PINT_enc_chunk_count(ps, cs) * OFS_ENC_TAG_LEN;
+}
+
+uint32_t PINT_enc_chunk_plain_len(uint64_t ps, uint32_t cs, uint64_t idx)
+{
+    uint64_t n = PINT_enc_chunk_count(ps, cs);
 
     if (idx >= n)
     {
@@ -216,18 +322,19 @@ uint32_t PINT_enc_chunk_plain_len(uint64_t ps, uint64_t idx)
     }
     if (idx + 1 < n)
     {
-        return OFS_ENC_CHUNK_SIZE;
+        return cs;
     }
-    return (uint32_t) (ps - idx * (uint64_t) OFS_ENC_CHUNK_SIZE);
+    return (uint32_t) (ps - idx * (uint64_t) cs);
 }
 
-int PINT_enc_range(uint64_t ps, uint64_t off, uint64_t len,
+int PINT_enc_range(uint64_t ps, uint32_t cs, uint64_t off, uint64_t len,
                    uint64_t *first, uint64_t *nchunks,
                    uint64_t *disk_off, uint64_t *disk_len)
 {
-    uint64_t last, end;
+    uint64_t last, end, dc = (uint64_t) cs + OFS_ENC_TAG_LEN;
 
-    if (!first || !nchunks || !disk_off || !disk_len)
+    if (!first || !nchunks || !disk_off || !disk_len ||
+        !PINT_enc_chunk_size_valid(cs))
     {
         return OFS_ENC_ERR_ARG;
     }
@@ -237,17 +344,17 @@ int PINT_enc_range(uint64_t ps, uint64_t off, uint64_t len,
     }
     if (len == 0)
     {
-        *first = off / OFS_ENC_CHUNK_SIZE;
-        *nchunks = 0; *disk_off = *first * OFS_ENC_DISK_CHUNK; *disk_len = 0;
+        *first = off / cs;
+        *nchunks = 0; *disk_off = *first * dc; *disk_len = 0;
         return OFS_ENC_OK;
     }
     end = off + len;                      /* exclusive */
-    *first = off / OFS_ENC_CHUNK_SIZE;
-    last = (end - 1) / OFS_ENC_CHUNK_SIZE;
+    *first = off / cs;
+    last = (end - 1) / cs;
     *nchunks = last - *first + 1;
-    *disk_off = *first * (uint64_t) OFS_ENC_DISK_CHUNK;
-    *disk_len = (last - *first) * (uint64_t) OFS_ENC_DISK_CHUNK +
-                PINT_enc_chunk_plain_len(ps, last) + OFS_ENC_TAG_LEN;
+    *disk_off = *first * dc;
+    *disk_len = (last - *first) * dc +
+                PINT_enc_chunk_plain_len(ps, cs, last) + OFS_ENC_TAG_LEN;
     return OFS_ENC_OK;
 }
 
@@ -299,17 +406,18 @@ static int chunk_nonce(const PINT_enc_ctx *ctx, uint64_t idx,
     return OFS_ENC_OK;
 }
 
-#define CHUNK_AAD_LEN (ENC_LABEL_LEN + OFS_ENC_OID_LEN + 8 + 8 + 1)
+#define CHUNK_AAD_LEN (ENC_LABEL_LEN + OFS_ENC_OID_LEN + 8 + 8 + 4 + 1)
 
 static void chunk_aad(const PINT_enc_ctx *ctx, uint64_t idx,
                       unsigned char aad[CHUNK_AAD_LEN])
 {
-    uint64_t n = PINT_enc_chunk_count(ctx->plaintext_size);
+    uint64_t n = PINT_enc_chunk_count(ctx->plaintext_size, ctx->chunk_size);
 
     memcpy(aad, ENC_LABEL, ENC_LABEL_LEN);
     memcpy(aad + ENC_LABEL_LEN, ctx->oid, OFS_ENC_OID_LEN);
     put_u64le(aad + ENC_LABEL_LEN + OFS_ENC_OID_LEN, idx);
     put_u64le(aad + ENC_LABEL_LEN + OFS_ENC_OID_LEN + 8, ctx->plaintext_size);
+    put_u32le(aad + ENC_LABEL_LEN + OFS_ENC_OID_LEN + 16, ctx->chunk_size);
     aad[CHUNK_AAD_LEN - 1] = (unsigned char) (idx + 1 == n ? 1 : 0);
 }
 
@@ -403,7 +511,7 @@ static int wrap_aad(const PINT_enc_header *hdr,
 
 int PINT_enc_ctx_create(PINT_enc_ctx *ctx,
                         const unsigned char oid[OFS_ENC_OID_LEN],
-                        uint64_t plaintext_size,
+                        uint64_t plaintext_size, uint32_t cs,
                         const unsigned char kek[OFS_ENC_KEK_LEN],
                         const char *kek_id, PINT_enc_header *hdr)
 {
@@ -411,14 +519,15 @@ int PINT_enc_ctx_create(PINT_enc_ctx *ctx,
     size_t aad_len = 0;
     int ret;
 
-    if (!ctx || !oid || !kek || !hdr || !PINT_enc_kek_id_valid(kek_id))
+    if (!ctx || !oid || !kek || !hdr || !PINT_enc_kek_id_valid(kek_id) ||
+        !PINT_enc_chunk_size_valid(cs))
     {
         return OFS_ENC_ERR_ARG;
     }
     memset(ctx, 0, sizeof(*ctx));
     memset(hdr, 0, sizeof(*hdr));
     hdr->plaintext_size = plaintext_size;
-    hdr->chunk_size = OFS_ENC_CHUNK_SIZE;
+    hdr->chunk_size = cs;
     strcpy(hdr->kek_id, kek_id);
 
     if (RAND_bytes(ctx->dek, OFS_ENC_DEK_LEN) != 1 ||
@@ -441,6 +550,7 @@ int PINT_enc_ctx_create(PINT_enc_ctx *ctx,
     }
     memcpy(ctx->oid, oid, OFS_ENC_OID_LEN);
     ctx->plaintext_size = plaintext_size;
+    ctx->chunk_size = cs;
     ret = derive_nonce_key(ctx);
     if (ret != OFS_ENC_OK)
     {
@@ -468,7 +578,7 @@ int PINT_enc_ctx_open(PINT_enc_ctx *ctx,
         return OFS_ENC_ERR_ARG;
     }
     memset(ctx, 0, sizeof(*ctx));
-    if (hdr->chunk_size != OFS_ENC_CHUNK_SIZE ||
+    if (!PINT_enc_chunk_size_valid(hdr->chunk_size) ||
         !PINT_enc_kek_id_valid(hdr->kek_id))
     {
         return OFS_ENC_ERR_FORMAT;
@@ -488,6 +598,7 @@ int PINT_enc_ctx_open(PINT_enc_ctx *ctx,
     }
     memcpy(ctx->oid, oid, OFS_ENC_OID_LEN);
     ctx->plaintext_size = hdr->plaintext_size;
+    ctx->chunk_size = hdr->chunk_size;
     ret = derive_nonce_key(ctx);
     if (ret != OFS_ENC_OK)
     {
@@ -519,8 +630,8 @@ int PINT_enc_encrypt_chunk(const PINT_enc_ctx *ctx, uint64_t idx,
     {
         return OFS_ENC_ERR_ARG;
     }
-    if (idx >= PINT_enc_chunk_count(ctx->plaintext_size) ||
-        in_len != PINT_enc_chunk_plain_len(ctx->plaintext_size, idx))
+    if (idx >= PINT_enc_chunk_count(ctx->plaintext_size, ctx->chunk_size) ||
+        in_len != PINT_enc_chunk_plain_len(ctx->plaintext_size, ctx->chunk_size, idx))
     {
         return OFS_ENC_ERR_RANGE;
     }
@@ -552,8 +663,8 @@ int PINT_enc_decrypt_chunk(const PINT_enc_ctx *ctx, uint64_t idx,
     {
         return OFS_ENC_ERR_ARG;
     }
-    if (idx >= PINT_enc_chunk_count(ctx->plaintext_size) ||
-        pl != PINT_enc_chunk_plain_len(ctx->plaintext_size, idx))
+    if (idx >= PINT_enc_chunk_count(ctx->plaintext_size, ctx->chunk_size) ||
+        pl != PINT_enc_chunk_plain_len(ctx->plaintext_size, ctx->chunk_size, idx))
     {
         /* a short or long chunk is a truncation/extension */
         return OFS_ENC_ERR_AUTH;
@@ -584,7 +695,7 @@ int PINT_enc_header_encode(const PINT_enc_header *hdr, char *buf,
     int fl, r;
 
     if (!hdr || !buf || !PINT_enc_kek_id_valid(hdr->kek_id) ||
-        hdr->chunk_size != OFS_ENC_CHUNK_SIZE)
+        !PINT_enc_chunk_size_valid(hdr->chunk_size))
     {
         return OFS_ENC_ERR_ARG;
     }
@@ -606,6 +717,28 @@ int PINT_enc_header_encode(const PINT_enc_header *hdr, char *buf,
         *out_len = (size_t) r;
     }
     return OFS_ENC_OK;
+}
+
+/* canonical unsigned decimal (no sign, no leading zeros) */
+static int parse_dec(const char *s, uint64_t *v)
+{
+    size_t n = strlen(s), i;
+    uint64_t x = 0;
+
+    if (n == 0 || n > 19 || (n > 1 && s[0] == '0'))
+    {
+        return -1;
+    }
+    for (i = 0; i < n; i++)
+    {
+        if (s[i] < '0' || s[i] > '9')
+        {
+            return -1;
+        }
+        x = x * 10 + (uint64_t) (s[i] - '0');
+    }
+    *v = x;
+    return 0;
 }
 
 /* split on ';' in place (portable strtok_r; empty fields are kept so a
@@ -694,8 +827,11 @@ int PINT_enc_header_decode(const char *buf, size_t len,
         }
         else if (!strcmp(tok, "cs") && !(seen & 4))
         {
-            if (strcmp(eq, "65536")) return OFS_ENC_ERR_FORMAT;
-            hdr->chunk_size = OFS_ENC_CHUNK_SIZE;
+            uint64_t v;
+            if (parse_dec(eq, &v) || v > OFS_ENC_MAX_CHUNK_SIZE ||
+                !PINT_enc_chunk_size_valid((uint32_t) v))
+                return OFS_ENC_ERR_FORMAT;
+            hdr->chunk_size = (uint32_t) v;
             seen |= 4;
         }
         else if (!strcmp(tok, "ps") && !(seen & 8))
@@ -752,15 +888,17 @@ int PINT_enc_header_decode(const char *buf, size_t len,
 
 #define ENC_POL_MAGIC   "OFSENCPOL1"
 
-int PINT_enc_policy_init(PINT_enc_policy *pol, const char *kek_id)
+int PINT_enc_policy_init(PINT_enc_policy *pol, const char *kek_id,
+                         uint32_t cs)
 {
-    if (pol == NULL || !PINT_enc_kek_id_valid(kek_id))
+    if (pol == NULL || !PINT_enc_kek_id_valid(kek_id) ||
+        !PINT_enc_chunk_size_valid(cs))
     {
         return OFS_ENC_ERR_ARG;
     }
     memset(pol, 0, sizeof(*pol));
     pol->version = 1;
-    pol->chunk_size = OFS_ENC_CHUNK_SIZE;
+    pol->chunk_size = cs;
     strcpy(pol->kek_id, kek_id);
     return OFS_ENC_OK;
 }
@@ -768,7 +906,7 @@ int PINT_enc_policy_init(PINT_enc_policy *pol, const char *kek_id)
 int PINT_enc_policy_valid(const PINT_enc_policy *pol)
 {
     return pol != NULL && pol->version == 1 &&
-           pol->chunk_size == OFS_ENC_CHUNK_SIZE &&
+           PINT_enc_chunk_size_valid(pol->chunk_size) &&
            PINT_enc_kek_id_valid(pol->kek_id);
 }
 
@@ -782,7 +920,8 @@ int PINT_enc_policy_encode(const PINT_enc_policy *pol, char *buf,
         return OFS_ENC_ERR_ARG;
     }
     r = snprintf(buf, buf_len, ENC_POL_MAGIC ";v=1;alg=" ENC_ALG_NAME
-                 ";cs=65536;kek=%s", pol->kek_id);
+                 ";cs=%lu;kek=%s", (unsigned long) pol->chunk_size,
+                 pol->kek_id);
     if (r < 0 || (size_t) r >= buf_len)
     {
         return OFS_ENC_ERR_ARG;
@@ -797,28 +936,40 @@ int PINT_enc_policy_encode(const PINT_enc_policy *pol, char *buf,
 int PINT_enc_policy_decode(const char *buf, size_t len,
                            PINT_enc_policy *pol)
 {
-    static const char pre[] = ENC_POL_MAGIC ";v=1;alg=" ENC_ALG_NAME
-                              ";cs=65536;kek=";
-    char id[OFS_ENC_KEK_ID_MAX + 1];
+    static const char pre[] = ENC_POL_MAGIC ";v=1;alg=" ENC_ALG_NAME ";cs=";
+    char s[OFS_ENC_POLICY_MAX + 1], chk[OFS_ENC_POLICY_MAX + 1];
+    char *num, *kek;
     size_t pl = sizeof(pre) - 1;
+    uint64_t cs;
 
     if (buf == NULL || pol == NULL)
     {
         return OFS_ENC_ERR_ARG;
     }
+    memset(pol, 0, sizeof(*pol));
     while (len > 0 && buf[len - 1] == '\0')
     {
         len--;
     }
     if (len <= pl || len > OFS_ENC_POLICY_MAX ||
-        memchr(buf, '\0', len) || memcmp(buf, pre, pl) != 0 ||
-        len - pl > OFS_ENC_KEK_ID_MAX)
+        memchr(buf, '\0', len) || memcmp(buf, pre, pl) != 0)
     {
         return OFS_ENC_ERR_FORMAT;
     }
-    memcpy(id, buf + pl, len - pl);
-    id[len - pl] = '\0';
-    if (PINT_enc_policy_init(pol, id) != OFS_ENC_OK)
+    memcpy(s, buf, len);
+    s[len] = '\0';
+    num = s + pl;
+    kek = strstr(num, ";kek=");
+    if (kek == NULL)
+    {
+        return OFS_ENC_ERR_FORMAT;
+    }
+    *kek = '\0';
+    kek += 5;
+    if (parse_dec(num, &cs) || cs > OFS_ENC_MAX_CHUNK_SIZE ||
+        PINT_enc_policy_init(pol, kek, (uint32_t) cs) != OFS_ENC_OK ||
+        PINT_enc_policy_encode(pol, chk, sizeof(chk), NULL) != OFS_ENC_OK ||
+        strlen(chk) != len || memcmp(chk, buf, len) != 0)
     {
         memset(pol, 0, sizeof(*pol));
         return OFS_ENC_ERR_FORMAT;
