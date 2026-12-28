@@ -25,6 +25,14 @@
 #define CAPCACHE_TIMEOUT       10
 #endif
 
+/* cached capability; the capability must stay the first member (cache
+ * methods treat entry data as a PVFS_capability) */
+typedef struct capcache_data_s {
+    PVFS_capability cap;
+    unsigned char kid[SECCACHE_KID_LEN]; /* signing key id (envelope) */
+    int has_kid;
+} capcache_data_t;
+
 /* Externally Visible Capability Cache API */
 int PINT_capcache_init(void);
 
@@ -35,6 +43,9 @@ seccache_entry_t *PINT_capcache_lookup(PVFS_capability *cap);
 int PINT_capcache_insert(PVFS_capability *cap);
 
 int PINT_capcache_quick_sign(PVFS_capability *cap);
+
+/* drop every cached capability signed with kid; returns count */
+int PINT_capcache_purge_by_kid(const unsigned char *kid);
 
 /* End of Externally Visible Capability Cache API */
 #endif /* _CAPCACHE_H */

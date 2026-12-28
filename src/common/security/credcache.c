@@ -291,6 +291,20 @@ seccache_entry_t * PINT_credcache_lookup(PVFS_credential *cred)
 
     entry = PINT_seccache_lookup(credcache, cred);
 
+    /* a hit skips verification, so the signing key must still be trusted:
+     * a kid revoked since the credential was cached is an immediate miss */
+    if (entry != NULL)
+    {
+        credcache_data_t *d = (credcache_data_t *) entry->data;
+        if (d->has_kid && PINT_seccache_kid_revoked(d->kid))
+        {
+            gossip_debug(GOSSIP_SECCACHE_DEBUG, "%s: cached credential "
+                         "signed by a revoked key\n", __func__);
+            PINT_seccache_remove(credcache, entry);
+            return NULL;
+        }
+    }
+
     /* a hit skips verification, so it must not outlive the credential */
     if (entry != NULL && (config == NULL || !config->bypass_timeout_check) &&
         PINT_util_get_current_time() > cred->timeout)
@@ -310,6 +324,7 @@ seccache_entry_t * PINT_credcache_lookup(PVFS_credential *cred)
 int PINT_credcache_insert(const PVFS_credential *cred)
 {
     PVFS_credential *cachecred;
+    credcache_data_t *d = NULL;
     int ret = 0;
 
     cachecred = PINT_dup_credential(cred);
@@ -317,11 +332,31 @@ int PINT_credcache_insert(const PVFS_credential *cred)
     {
         ret = -PVFS_ENOMEM;
     }
+    else
+    {
+        d = (credcache_data_t *) calloc(1, sizeof(*d));
+        if (d == NULL)
+        {
+            PINT_cleanup_credential(cachecred);
+            ret = -PVFS_ENOMEM;
+        }
+        else
+        {
+            d->cred = *cachecred;
+            d->has_kid = PINT_seccache_sig_kid(cred->signature,
+                                               cred->sig_size, d->kid);
+        }
+        free(cachecred);
+    }
 
     if (ret == 0)
     {
-        ret = PINT_seccache_insert(credcache, cachecred, 
-                                   sizeof(PVFS_credential));
+        ret = PINT_seccache_insert(credcache, d, sizeof(*d));
+        if (ret != 0)
+        {
+            PINT_cleanup_credential(&d->cred);
+            free(d);
+        }
     }
 
     if (ret != 0)
@@ -330,6 +365,31 @@ int PINT_credcache_insert(const PVFS_credential *cred)
     }
 
     return ret;
+}
+
+static int credcache_kid_match(void *arg, void *entry)
+{
+    seccache_entry_t *e = (seccache_entry_t *) entry;
+    credcache_data_t *d;
+    if (e == NULL || e->data == NULL)
+    {
+        return 1;
+    }
+    d = (credcache_data_t *) e->data;
+    return !(d->has_kid && memcmp(d->kid, arg, SECCACHE_KID_LEN) == 0);
+}
+
+/** PINT_credcache_purge_by_kid
+ * Removes every credential signed with kid (e.g. after revocation).
+ * Returns the number of entries removed.
+ */
+int PINT_credcache_purge_by_kid(const unsigned char *kid)
+{
+    if (kid == NULL)
+    {
+        return -PVFS_EINVAL;
+    }
+    return PINT_seccache_purge(credcache, credcache_kid_match, (void *) kid);
 }
 
 #endif /* ENABLE_CREDCACHE */

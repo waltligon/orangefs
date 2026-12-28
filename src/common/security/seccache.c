@@ -9,6 +9,7 @@
  * See COPYING in top-level directory.
  */
 
+#include "pvfs2-config.h"
 #include <string.h>
 #include <malloc.h>
 #include <time.h>
@@ -18,6 +19,9 @@
 #include "gossip.h"
 
 #include "seccache.h"
+#if defined(ENABLE_SECURITY_KEY) || defined(ENABLE_SECURITY_CERT)
+#include "pint-crypto-agile.h"
+#endif
 
 /*** helper macros ***/
 #define __LOCK_LOCK(__lock, __ret) do { \
@@ -670,3 +674,61 @@ int PINT_seccache_remove(seccache_t *cache,
     return 0;
 }
 
+/* removes every entry matching arg (see seccache.h) */
+int PINT_seccache_purge(seccache_t *cache,
+                        int (*match)(void *arg, void *entry),
+                        void *arg)
+{
+    seccache_entry_t *rem_entry;
+    uint64_t i;
+    int removed = 0;
+
+    if (cache == NULL || match == NULL)
+    {
+        return -PVFS_EINVAL;
+    }
+    LOCK_LOCK(&cache->lock);
+    for (i = 0; i < cache->hash_limit; i++)
+    {
+        while ((rem_entry = PINT_llist_rem(cache->hash_table[i], arg,
+                                           match)) != NULL)
+        {
+            cache->methods.debug("*** Purging", rem_entry->data);
+            cache->methods.cleanup(rem_entry);
+            cache->stats.removed++;
+            cache->stats.entry_count--;
+            removed++;
+        }
+    }
+    LOCK_UNLOCK(&cache->lock);
+    return removed;
+}
+
+static PINT_seccache_kid_revoked_fn kid_revoked_fn = NULL;
+
+void PINT_seccache_set_kid_revoked_check(PINT_seccache_kid_revoked_fn fn)
+{
+    kid_revoked_fn = fn;
+}
+
+int PINT_seccache_kid_revoked(const unsigned char *kid)
+{
+    return (kid_revoked_fn != NULL && kid != NULL) ? kid_revoked_fn(kid) : 0;
+}
+
+int PINT_seccache_sig_kid(const void *sig, uint32_t sig_len,
+                          unsigned char kid[SECCACHE_KID_LEN])
+{
+#if defined(ENABLE_SECURITY_KEY) || defined(ENABLE_SECURITY_CERT)
+    PINT_sig_envelope env;
+    if (sig != NULL && sig_len > 0 &&
+        PINT_sig_parse((const unsigned char *) sig, sig_len, &env) ==
+        PINT_SIG_OK)
+    {
+        memcpy(kid, env.kid, SECCACHE_KID_LEN);
+        return 1;
+    }
+#endif
+    memset(kid, 0, SECCACHE_KID_LEN);
+    return 0;
+}

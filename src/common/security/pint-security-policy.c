@@ -30,6 +30,11 @@ PINT_keyring *PINT_security_keyring(void)
     return keyring;
 }
 
+int PINT_security_kid_revoked(const unsigned char *kid)
+{
+    return keyring != NULL && PINT_keyring_is_revoked(keyring, kid);
+}
+
 const PINT_sig_policy *PINT_security_sig_policy(void)
 {
     return &policy;

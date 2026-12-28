@@ -37,6 +37,8 @@ int PINT_security_policy_init(const struct server_configuration_s *config,
 void PINT_security_policy_finalize(void);
 
 PINT_keyring *PINT_security_keyring(void);
+/* nonzero if kid is revoked in the server key ring (security cache hook) */
+int PINT_security_kid_revoked(const unsigned char *kid);
 const PINT_sig_policy *PINT_security_sig_policy(void);
 int PINT_security_signing_alg(void);
 

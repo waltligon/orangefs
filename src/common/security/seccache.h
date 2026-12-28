@@ -142,5 +142,25 @@ int PINT_seccache_insert(seccache_t *cache,
 int PINT_seccache_remove(seccache_t *cache,
                          seccache_entry_t *entry);
 
+/* removes every entry for which match(arg, entry) returns 0 (PINT_llist
+ * comparison convention); returns the number removed */
+int PINT_seccache_purge(seccache_t *cache,
+                        int (*match)(void *arg, void *entry),
+                        void *arg);
+
+/*** key id (kid) revocation support ***/
+#define SECCACHE_KID_LEN 16
+
+/* revocation check consulted on every credential / capability cache hit;
+ * returns nonzero if kid is revoked */
+typedef int (*PINT_seccache_kid_revoked_fn)(const unsigned char *kid);
+void PINT_seccache_set_kid_revoked_check(PINT_seccache_kid_revoked_fn fn);
+int PINT_seccache_kid_revoked(const unsigned char *kid);
+
+/* extract the kid of an envelope signature; returns 1 and fills kid, or 0
+ * for a legacy / malformed signature (no kid) */
+int PINT_seccache_sig_kid(const void *sig, uint32_t sig_len,
+                          unsigned char kid[SECCACHE_KID_LEN]);
+
 #endif
 

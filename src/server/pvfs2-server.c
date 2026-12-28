@@ -52,6 +52,9 @@
 #include "pint-uid-mgmt.h"
 #include "pint-security.h"
 #include "security-util.h"
+#if defined(ENABLE_SECURITY_KEY) || defined(ENABLE_SECURITY_CERT)
+#include "pint-security-policy.h"
+#endif
 #ifdef ENABLE_CAPCACHE
 #include "capcache.h"
 #endif
@@ -639,6 +642,12 @@ static int server_initialize(
     }
 
     *server_status_flag |= SERVER_CREDCACHE_INIT;
+#endif
+
+#if (defined(ENABLE_CAPCACHE) || defined(ENABLE_CREDCACHE)) && \
+    (defined(ENABLE_SECURITY_KEY) || defined(ENABLE_SECURITY_CERT))
+    /* cache hits re-check the signing kid against the key ring */
+    PINT_seccache_set_kid_revoked_check(PINT_security_kid_revoked);
 #endif
 
 #ifdef ENABLE_CERTCACHE
