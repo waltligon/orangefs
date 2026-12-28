@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
 #include <sddl.h>
 
 #include "pvfs2.h"
@@ -44,6 +45,25 @@
 #include "winfsp-interface.h"
 
 extern PORANGEFS_OPTIONS goptions;
+
+/* client debug output (the Dokan backend defined this in its own
+   interface file): routed through gossip when debug is enabled */
+#define OFS_CLIENT_DEBUG_BUF 8192
+void client_debug(char *format, ...)
+{
+    char buffer[OFS_CLIENT_DEBUG_BUF];
+    va_list argp;
+
+    if (goptions == NULL || !goptions->debug)
+        return;
+
+    va_start(argp, format);
+    vsnprintf(buffer, sizeof(buffer), format, argp);
+    va_end(argp);
+    buffer[sizeof(buffer) - 1] = '\0';
+
+    gossip_debug(GOSSIP_WIN_CLIENT_DEBUG, "%s", buffer);
+}
 
 /* fs.c: lookup that follows symbolic links and returns target attrs */
 int sys_lookup_follow_links(PVFS_fs_id fs_id, char *fs_path,

@@ -95,12 +95,12 @@ int add_cache_user(char *user_name,
     {
         client_debug("   add_cache_user: adding user %s (%u:%u) (expires %s)\n", 
         user_name, credential->userid, credential->group_array[0], 
-        entry->expires != NULL ? entry->expires->data : "never");
+        entry->expires != NULL ? (char *) entry->expires->data : "never");
     }
     else
     {
         client_debug("   add_cache_user: adding user %s (expires %s)\n", 
-        user_name, entry->expires != NULL ? entry->expires->data : "never");
+        user_name, entry->expires != NULL ? (char *) entry->expires->data : "never");
     }
     gen_mutex_unlock(&user_cache_mutex);
 

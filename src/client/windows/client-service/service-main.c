@@ -23,6 +23,7 @@
 #include <string.h>
 
 #include <openssl/err.h>
+#include <openssl/crypto.h>
 
 #include "gen-locks.h"
 #include "gossip.h"
@@ -937,6 +938,61 @@ int main_init()
     return 0;
 }
 
+#ifdef ORANGEFS_WINFSP
+/* -version: print the build and check that the runtime dependencies
+   load: OpenSSL (bundled DLLs) and WinFsp (delay loaded via FspLoad) */
+static int print_version(void)
+{
+    printf("orangefs-client-winfsp %d.%d.%d (WinFsp backend)\n",
+           PVFS2_VERSION_MAJOR, PVFS2_VERSION_MINOR, PVFS2_VERSION_SUB);
+    printf("OpenSSL: %s\n", OpenSSL_version(OPENSSL_VERSION));
+    if (NT_SUCCESS(FspLoad(0)))
+        printf("WinFsp: winfsp-x64.dll loaded\n");
+    else
+        printf("WinFsp: not installed (winfsp-x64.dll not found)\n");
+    return 0;
+}
+
+/* -check-config: parse orangefs.cfg (ORANGEFS_CONFIG_FILE or the exe
+   directory), print the mounts and exit; nothing is mounted */
+static int check_config(void)
+{
+    PORANGEFS_OPTIONS opts;
+    char msg[512];
+    int i, ret = 0;
+
+    opts = (PORANGEFS_OPTIONS) calloc(1, sizeof(ORANGEFS_OPTIONS));
+    if (opts == NULL)
+        return 1;
+    msg[0] = '\0';
+    if (get_config(opts, msg, sizeof(msg)) != 0)
+    {
+        fprintf(stderr, "config error: %s\n", msg);
+        ret = 1;
+    }
+    else if (opts->mounts.count == 0)
+    {
+        printf("mount %s (legacy single mount)\n", opts->mount_point);
+    }
+    else
+    {
+        for (i = 0; i < opts->mounts.count; i++)
+        {
+            const ofs_mount_config_t *m = &opts->mounts.mounts[i];
+            printf("mount %s %s fs=%s%s%s root=%s label=%s security=%d%s\n",
+                   m->mount_point, m->is_drive ? "drive" : "directory",
+                   m->fs_name[0] ? m->fs_name : "(default)",
+                   m->server[0] ? " server=" : "", m->server,
+                   m->root[0] ? m->root : "/", m->volume_label,
+                   m->security_mode, m->read_only ? " read-only" : "");
+        }
+    }
+    printf("config: %s\n", ret == 0 ? "ok" : "invalid");
+    free(opts);
+    return ret;
+}
+#endif
+
 int main(int argc, char **argv, char **envp)
 {
   int i = 0, err = 0;
@@ -957,6 +1013,16 @@ int main(int argc, char **argv, char **envp)
   /* command line arguments */
   for (i = 1; i < argc; i++) 
   {
+#ifdef ORANGEFS_WINFSP
+      if (!stricmp(argv[i], "-version") || !stricmp(argv[i], "--version"))
+      {
+          return print_version();
+      }
+      if (!stricmp(argv[i], "-check-config"))
+      {
+          return check_config();
+      }
+#endif
       if (!stricmp(argv[i], "-installService") ||
           !stricmp(argv[i], "-w") || !stricmp(argv[i], "/w")) 
       {
