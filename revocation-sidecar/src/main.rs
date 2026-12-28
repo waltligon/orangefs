@@ -240,8 +240,9 @@ fn main() {
     {
         let e = engine.lock().unwrap();
         log(&format!(
-            "started: config {}, {} baseline revoked kid(s), {} feed(s)",
-            e.cfg.orangefs_config.display(),
+            "started: {} {}, {} baseline revoked kid(s), {} feed(s)",
+            if e.cfg.revoked_key_ids_file.is_some() { "revoked kid list" } else { "config" },
+            e.target_path().display(),
             e.baseline.len(),
             feeds.len()
         ));

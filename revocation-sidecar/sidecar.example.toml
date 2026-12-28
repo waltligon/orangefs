@@ -1,0 +1,29 @@
+# ofs-revocation-sidecar example configuration.
+# Recommended multi-node mode: write revocations to a dedicated file outside
+# fs.conf, so fs.conf stays byte-identical on every server. In the server's
+# fs.conf, inside <Security>, point at the same file:
+#     RevokedKeyIDsFile /etc/orangefs/revoked-key-ids
+
+revoked_key_ids_file = "/etc/orangefs/revoked-key-ids"
+
+# Legacy single-server mode (rewrites the RevokedKeyIDs line in fs.conf).
+# Set exactly one of revoked_key_ids_file or orangefs_config.
+# orangefs_config = "/etc/orangefs/fs.conf"
+
+server_pid_file = "/var/run/pvfs2-server.pid"
+subject_kid_map = "/etc/orangefs/subject-kids.json"
+preserve_existing_revoked = true
+poll_interval_secs = 30
+clock_skew_secs = 60
+state_file = "/var/lib/ofs-revocation/ssf-subjects.json"
+
+ssf_listen = "127.0.0.1:8443"
+ssf_trusted_keys = ["/etc/orangefs/trustedge-edge.pub.pem"]
+ssf_issuer = "https://edge.example/t/org-a"
+ssf_audience = "orangefs-sidecar"
+
+[[feeds]]
+url = "https://edge.example/t/org-a/.well-known/revoked-subjects"
+trusted_key_files = ["/etc/orangefs/trustedge-edge.pub.pem"]
+issuer = "https://edge.example/t/org-a"
+poll_interval_secs = 15

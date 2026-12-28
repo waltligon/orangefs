@@ -296,3 +296,180 @@ fn fsconf_fail_closed_on_bad_input() {
     assert!(r.starts_with("RevokedKeyIDs cccccccccccccccccccccccccccccccc\n"));
     assert!(r.contains("RevokedKeyIDs aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
 }
+
+// ---------------------------------------------------------------------------
+// revoked_key_ids_file mode
+
+use ofs_revocation_sidecar::config::Config;
+use ofs_revocation_sidecar::kidfile;
+use ofs_revocation_sidecar::state::{Engine, Reconcile};
+
+fn write_cfg(d: &Path, body: &str) -> PathBuf {
+    std::fs::write(d.join("subjects.json"), r#"{"alice": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], "bob": ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]}"#).unwrap();
+    let p = d.join("sidecar.toml");
+    std::fs::write(
+        &p,
+        format!(
+            "server_pid_file = \"server.pid\"\nsubject_kid_map = \"subjects.json\"\nallow_any_pid_process = true\nssf_listen = \"127.0.0.1:0\"\nssf_trusted_keys = [\"k.pem\"]\n{body}"
+        ),
+    )
+    .unwrap();
+    p
+}
+
+#[test]
+fn config_requires_exactly_one_revocation_target() {
+    let d = tmpdir("cfgtarget");
+    // neither
+    let p = write_cfg(&d, "");
+    let e = Config::load(&p).unwrap_err();
+    assert!(e.contains("exactly one"), "{e}");
+    // both
+    let p = write_cfg(&d, "orangefs_config = \"fs.conf\"\nrevoked_key_ids_file = \"revoked.list\"\n");
+    let e = Config::load(&p).unwrap_err();
+    assert!(e.contains("not both"), "{e}");
+    // legacy only
+    let p = write_cfg(&d, "orangefs_config = \"fs.conf\"\n");
+    let c = Config::load(&p).unwrap();
+    assert_eq!(c.orangefs_config.as_deref(), Some(d.join("fs.conf").as_path()));
+    assert!(c.revoked_key_ids_file.is_none());
+    // dedicated file only, relative path resolved against the config dir
+    let p = write_cfg(&d, "revoked_key_ids_file = \"revoked.list\"\n");
+    let c = Config::load(&p).unwrap();
+    assert!(c.orangefs_config.is_none());
+    assert_eq!(c.revoked_key_ids_file.as_deref(), Some(d.join("revoked.list").as_path()));
+}
+
+#[test]
+fn kidfile_parse_comments_blank_lines_duplicates_and_separators() {
+    let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let c = "cccccccccccccccccccccccccccccccc";
+    let text = format!(
+        "# managed by ofs-revocation-sidecar\n\n{a}\n   \n# a comment\n{b},{c}\n{}  # inline\n  {b}\n{a},{a}\n",
+        a.to_uppercase()
+    );
+    let got = kidfile::parse(&text).unwrap();
+    let want: BTreeSet<String> = [a, b, c].iter().map(|s| s.to_string()).collect();
+    assert_eq!(got, want);
+    // whitespace separated on one line
+    let got = kidfile::parse(&format!("{c} {a}\n")).unwrap();
+    assert_eq!(got.len(), 2);
+    // invalid entry is an error, not silently dropped
+    assert!(kidfile::parse(&format!("{a}\nnot-a-kid\n")).is_err());
+    assert!(kidfile::parse("0123456789abcdef0123456789abcdeg\n").is_err());
+    // missing file reads as empty
+    let d = tmpdir("kidmissing");
+    assert!(kidfile::read_file(&d.join("nope")).unwrap().is_empty());
+}
+
+#[test]
+fn kidfile_atomic_write_format_and_idempotent_no_change() {
+    let d = tmpdir("kidwrite");
+    let p = d.join("revoked.list");
+    let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+    let b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string();
+    let kids: BTreeSet<String> = [b.clone(), a.clone()].into_iter().collect();
+    assert_eq!(kidfile::update_file(&p, &kids).unwrap(), UpdateOutcome::Written);
+    let text = std::fs::read_to_string(&p).unwrap();
+    assert_eq!(text, format!("# managed by ofs-revocation-sidecar\n{a}\n{b}\n"));
+    // same set, different original formatting: no rewrite, mtime untouched
+    std::fs::write(&p, format!("# manual\n\n{b}, {}\n", a.to_uppercase())).unwrap();
+    let before = std::fs::read(&p).unwrap();
+    let mtime = std::fs::metadata(&p).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert_eq!(kidfile::update_file(&p, &kids).unwrap(), UpdateOutcome::Unchanged);
+    assert_eq!(std::fs::read(&p).unwrap(), before);
+    assert_eq!(std::fs::metadata(&p).unwrap().modified().unwrap(), mtime);
+    // changed set rewrites canonically
+    let only_b: BTreeSet<String> = [b.clone()].into_iter().collect();
+    assert_eq!(kidfile::update_file(&p, &only_b).unwrap(), UpdateOutcome::Written);
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), format!("# managed by ofs-revocation-sidecar\n{b}\n"));
+    // empty set writes just the header
+    assert_eq!(kidfile::update_file(&p, &BTreeSet::new()).unwrap(), UpdateOutcome::Written);
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "# managed by ofs-revocation-sidecar\n");
+    // missing file + empty set is not a change
+    let q = d.join("absent.list");
+    assert_eq!(kidfile::update_file(&q, &BTreeSet::new()).unwrap(), UpdateOutcome::Unchanged);
+    assert!(!q.exists());
+    let leftovers: Vec<_> = std::fs::read_dir(&d)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains("tmp"))
+        .collect();
+    assert!(leftovers.is_empty());
+}
+
+#[test]
+fn engine_kidfile_mode_preserves_existing_and_never_touches_fsconf() {
+    let d = tmpdir("kidengine");
+    let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+    let b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string();
+    let s = "55555555555555555555555555555555".to_string();
+    let fsconf_path = d.join("fs.conf");
+    std::fs::write(&fsconf_path, CONF).unwrap();
+    let conf_before = std::fs::read(&fsconf_path).unwrap();
+    let list = d.join("revoked.list");
+    std::fs::write(&list, format!("# static manual entry\n{s}\n")).unwrap();
+
+    // a process that records SIGHUP deliveries
+    let hups = d.join("hups");
+    let mut child = Command::new("bash")
+        .arg("-c")
+        .arg(format!("trap 'echo hup >> {}' HUP; echo ready > {}; while :; do sleep 0.1; done", hups.display(), d.join("ready").display()))
+        .spawn()
+        .unwrap();
+    for _ in 0..100 {
+        if d.join("ready").exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    std::fs::write(d.join("server.pid"), format!("{}\n", child.id())).unwrap();
+
+    let p = write_cfg(&d, "revoked_key_ids_file = \"revoked.list\"\npreserve_existing_revoked = true\n");
+    let mut eng = Engine::new(Config::load(&p).unwrap()).unwrap();
+    assert!(eng.baseline.contains(&s));
+    assert_eq!(eng.reconcile().unwrap(), Reconcile::Unchanged);
+    // baseline differs from file? file holds {s}, effective {s}: unchanged
+    assert_eq!(kidfile::read_file(&list).unwrap(), [s.clone()].into_iter().collect::<BTreeSet<_>>());
+
+    eng.feed_subjects.insert("feed".into(), ["alice".to_string()].into_iter().collect());
+    assert!(matches!(eng.reconcile().unwrap(), Reconcile::Updated { kids: 2, signaled: true }));
+    assert_eq!(
+        std::fs::read_to_string(&list).unwrap(),
+        format!("# managed by ofs-revocation-sidecar\n{s}\n{a}\n")
+    );
+    // idempotent
+    assert_eq!(eng.reconcile().unwrap(), Reconcile::Unchanged);
+    // administrator adds an entry while running; preserved on next change
+    let m = "66666666666666666666666666666666".to_string();
+    let mut cur = std::fs::read_to_string(&list).unwrap();
+    cur.push_str(&format!("{m}\n"));
+    std::fs::write(&list, cur).unwrap();
+    assert!(eng.add_ssf_subjects(&["bob".to_string()]));
+    assert!(matches!(eng.reconcile().unwrap(), Reconcile::Updated { kids: 4, signaled: true }));
+    let got = kidfile::read_file(&list).unwrap();
+    let want: BTreeSet<String> = [s.clone(), a.clone(), b.clone(), m.clone()].into_iter().collect();
+    assert_eq!(got, want);
+    assert_eq!(std::fs::read(&fsconf_path).unwrap(), conf_before);
+
+    // preserve_existing_revoked = false: existing entries are not carried over
+    let list2 = d.join("revoked2.list");
+    std::fs::write(&list2, format!("{s}\n")).unwrap();
+    let p2 = write_cfg(&d, "revoked_key_ids_file = \"revoked2.list\"\npreserve_existing_revoked = false\n");
+    let mut eng2 = Engine::new(Config::load(&p2).unwrap()).unwrap();
+    assert!(eng2.baseline.is_empty());
+    eng2.feed_subjects.insert("feed".into(), ["alice".to_string()].into_iter().collect());
+    assert!(matches!(eng2.reconcile().unwrap(), Reconcile::Updated { .. }));
+    assert_eq!(std::fs::read_to_string(&list2).unwrap(), format!("# managed by ofs-revocation-sidecar\n{a}\n"));
+    assert_eq!(std::fs::read(&fsconf_path).unwrap(), conf_before);
+
+    let _ = child.kill();
+    let _ = child.wait();
+    // Count successful kill(pid, SIGHUP) calls (a non-interactive shell may
+    // inherit SIGHUP ignored, so the target process itself is not a reliable recorder).
+    assert_eq!(eng.signals_sent, 2);
+    assert_eq!(eng2.signals_sent, 1);
+    let _ = hups;
+}

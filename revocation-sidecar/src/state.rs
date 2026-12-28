@@ -1,7 +1,8 @@
-//! Revocation state and the reconcile step (config update + SIGHUP).
+//! Revocation state and the reconcile step (target update + SIGHUP).
 
 use crate::config::Config;
 use crate::fsconf::{self, UpdateOutcome};
+use crate::kidfile;
 use crate::mapping::MapLoader;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -46,9 +47,7 @@ pub enum Reconcile {
 impl Engine {
     pub fn new(cfg: Config) -> Result<Engine, String> {
         let map = MapLoader::new(&cfg.subject_kid_map)?;
-        let text = fs::read_to_string(&cfg.orangefs_config)
-            .map_err(|e| format!("cannot read {}: {e}", cfg.orangefs_config.display()))?;
-        let existing = fsconf::read_revoked(&text).map_err(|e| e.to_string())?;
+        let existing = Self::read_target(&cfg)?;
         let baseline = if cfg.preserve_existing_revoked { existing } else { BTreeSet::new() };
         let mut ssf_subjects = BTreeSet::new();
         if let Some(sf) = &cfg.state_file {
@@ -70,6 +69,26 @@ impl Engine {
             signals_sent: 0,
             writes: 0,
         })
+    }
+
+    /// The file the sidecar writes: the dedicated kid list or legacy fs.conf.
+    pub fn target_path(&self) -> &std::path::Path {
+        if let Some(f) = &self.cfg.revoked_key_ids_file {
+            f
+        } else {
+            self.cfg.orangefs_config.as_deref().expect("validated: one target")
+        }
+    }
+
+    /// Kids currently recorded in the configured target. A missing dedicated
+    /// kid list is empty; a missing fs.conf is an error.
+    fn read_target(cfg: &Config) -> Result<BTreeSet<String>, String> {
+        if let Some(f) = &cfg.revoked_key_ids_file {
+            return kidfile::read_file(f).map_err(|e| e.to_string());
+        }
+        let c = cfg.orangefs_config.as_ref().ok_or("no revocation target configured")?;
+        let text = fs::read_to_string(c).map_err(|e| format!("cannot read {}: {e}", c.display()))?;
+        fsconf::read_revoked(&text).map_err(|e| e.to_string())
     }
 
     pub fn save_state(&self) -> Result<(), String> {
@@ -111,7 +130,8 @@ impl Engine {
         kids
     }
 
-    /// Apply the effective set: rewrite fs.conf atomically only if it changed,
+    /// Apply the effective set: rewrite the target (dedicated kid list or fs.conf)
+    /// atomically only if it changed,
     /// then SIGHUP pvfs2-server.
     pub fn reconcile(&mut self) -> Result<Reconcile, String> {
         match self.map.reload_if_changed() {
@@ -121,12 +141,16 @@ impl Engine {
         }
         let mut kids = self.effective_kids();
         if self.cfg.preserve_existing_revoked {
-            // Also keep entries an administrator added to fs.conf while the sidecar runs.
-            let text = std::fs::read_to_string(&self.cfg.orangefs_config)
-                .map_err(|e| format!("cannot read {}: {e}", self.cfg.orangefs_config.display()))?;
-            kids.extend(fsconf::read_revoked(&text).map_err(|e| e.to_string())?);
+            // Also keep entries an administrator added to the target while the sidecar runs.
+            kids.extend(Self::read_target(&self.cfg)?);
         }
-        match fsconf::update_file(&self.cfg.orangefs_config, &kids).map_err(|e| e.to_string())? {
+        let outcome = if let Some(f) = &self.cfg.revoked_key_ids_file {
+            kidfile::update_file(f, &kids)
+        } else {
+            let c = self.cfg.orangefs_config.as_ref().expect("validated: one target");
+            fsconf::update_file(c, &kids)
+        };
+        match outcome.map_err(|e| e.to_string())? {
             UpdateOutcome::Unchanged => {
                 if self.pending_signal {
                     let ok = self.signal()?;
@@ -137,8 +161,9 @@ impl Engine {
             UpdateOutcome::Written => {
                 self.writes += 1;
                 log(&format!(
-                    "RevokedKeyIDs updated in {} ({} kids: {})",
-                    self.cfg.orangefs_config.display(),
+                    "{} updated in {} ({} kids: {})",
+                    if self.cfg.revoked_key_ids_file.is_some() { "revoked kid list" } else { "RevokedKeyIDs" },
+                    self.target_path().display(),
                     kids.len(),
                     kids.iter().cloned().collect::<Vec<_>>().join(",")
                 ));

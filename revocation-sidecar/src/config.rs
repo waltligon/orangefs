@@ -6,13 +6,20 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// OrangeFS server fs.conf.
-    pub orangefs_config: PathBuf,
+    /// Legacy mode: OrangeFS server fs.conf, whose RevokedKeyIDs line is rewritten.
+    /// Set exactly one of `orangefs_config` or `revoked_key_ids_file`.
+    #[serde(default)]
+    pub orangefs_config: Option<PathBuf>,
+    /// Recommended multi-node mode: dedicated revoked-kid list outside fs.conf,
+    /// named by `RevokedKeyIDsFile` in the server's fs.conf. fs.conf is never touched.
+    #[serde(default)]
+    pub revoked_key_ids_file: Option<PathBuf>,
     /// pvfs2-server PID file (written by `pvfs2-server -p`).
     pub server_pid_file: PathBuf,
     /// JSON or TOML map of federated subject -> OrangeFS kid(s).
     pub subject_kid_map: PathBuf,
-    /// Keep RevokedKeyIDs already present in fs.conf (static/manual entries). Default true.
+    /// Keep revoked kids already present in the target (fs.conf RevokedKeyIDs or
+    /// the revoked_key_ids_file), including static/manual entries. Default true.
     #[serde(default = "default_true")]
     pub preserve_existing_revoked: bool,
     /// Default poll interval for feeds (seconds).
@@ -79,7 +86,21 @@ impl Config {
                 *p = base.join(&*p);
             }
         };
-        fix(&mut c.orangefs_config);
+        if let Some(p) = c.orangefs_config.as_mut() {
+            fix(p);
+        }
+        if let Some(p) = c.revoked_key_ids_file.as_mut() {
+            fix(p);
+        }
+        match (c.orangefs_config.is_some(), c.revoked_key_ids_file.is_some()) {
+            (true, false) | (false, true) => {}
+            (false, false) => {
+                return Err("configure exactly one of revoked_key_ids_file (recommended for multi-node clusters) or orangefs_config (legacy)".into())
+            }
+            (true, true) => {
+                return Err("configure only one of revoked_key_ids_file or orangefs_config, not both".into())
+            }
+        }
         fix(&mut c.server_pid_file);
         fix(&mut c.subject_kid_map);
         if let Some(s) = c.state_file.as_mut() {
