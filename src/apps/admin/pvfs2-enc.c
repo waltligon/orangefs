@@ -260,8 +260,18 @@ static int ofs_io(PVFS_object_ref ref, enum PVFS_io_type type, uint64_t off,
     ret = PVFS_sys_io(ref, PVFS_BYTE, (PVFS_offset) off, buf, mreq, &cred,
                       &resp, type, NULL);
     PVFS_Request_free(&mreq);
-    if (ret == 0 && (uint64_t) resp.total_completed != len)
+    /* A server can report success for the request while completing fewer
+       bytes than asked (or the completion count can be left unset).  For a
+       write any short count means data is missing; for an encrypted read
+       the caller always asks for an exact chunk range, so a short count
+       means the stored object is incomplete.  Treat both as I/O errors. */
+    if (ret >= 0 && (uint64_t) resp.total_completed != len)
     {
+        fprintf(stderr, "pvfs2-enc: short %s at offset %llu: %llu of %llu "
+                "bytes completed\n", type == PVFS_IO_WRITE ? "write" : "read",
+                (unsigned long long) off,
+                (unsigned long long) resp.total_completed,
+                (unsigned long long) len);
         ret = -PVFS_EIO;
     }
     return ret;
@@ -492,7 +502,7 @@ static int do_put(const char *kekfile, const char *kek_id_arg,
     uint64_t ps, n, i, nbmax, stripe = 0;
     uint32_t cs = PINT_ENC_DEFAULT_CHUNK_SIZE;
     size_t hl = 0;
-    int fd = -1, exists = 0, ret, rc = 1, encrypt = 1, haspol;
+    int fd = -1, exists = 0, created = 0, rewritten = 0, ret, rc = 1, encrypt = 1, haspol;
 
     memset(&ctx, 0, sizeof(ctx));
     memset(kek, 0, sizeof(kek));
@@ -563,14 +573,19 @@ static int do_put(const char *kekfile, const char *kek_id_arg,
         encrypt = 0;
     }
 
-    if (!exists && create_file(fs_id, ofs_path, &ref))
+    if (!exists)
     {
-        goto out;
+        if (create_file(fs_id, ofs_path, &ref))
+        {
+            goto out;
+        }
+        created = 1;
     }
     if (exists)
     {
         /* rewrite: same object, new DEK, whole object re-encrypted; drop
            the old header first so no reader pairs it with new bytes */
+        rewritten = 1;
         if (del_xattr(ref, OFS_ENC_XATTR_NAME))
         {
             goto out;
@@ -671,6 +686,45 @@ static int do_put(const char *kekfile, const char *kek_id_arg,
            haspol == 0 ? ", from directory policy" : "");
     rc = 0;
 out:
+    if (rc != 0)
+    {
+        fprintf(stderr, "pvfs2-enc: put %s failed; nothing was committed\n",
+                dst);
+        if (created)
+        {
+            /* drop the incomplete object this put created so no partial
+               ciphertext (and no header) is left behind under its name */
+            char entry[PVFS_NAME_MAX];
+            int rret;
+
+            if (PINT_remove_base_dir(ofs_path, entry, PVFS_NAME_MAX))
+            {
+                rret = -1;
+            }
+            else
+            {
+                PVFS_util_refresh_credential(&cred);
+                rret = PVFS_sys_remove(entry, parent, &cred, NULL);
+            }
+            if (rret < 0)
+            {
+                fprintf(stderr, "pvfs2-enc: could not remove incomplete "
+                        "object %s\n", dst);
+            }
+            else
+            {
+                fprintf(stderr, "pvfs2-enc: removed incomplete object %s\n",
+                        dst);
+            }
+        }
+        else if (rewritten && encrypt)
+        {
+            /* rewrite: the old header was dropped before writing, so the
+               object stays unreadable rather than pairing it with new
+               bytes; make sure no header is present */
+            (void) del_xattr(ref, OFS_ENC_XATTR_NAME);
+        }
+    }
     if (fd >= 0) close(fd);
     if (pt) { OPENSSL_cleanse(pt, (size_t) (nbmax * cs)); free(pt); }
     free(ct);
