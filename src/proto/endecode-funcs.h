@@ -12,6 +12,8 @@
 #ifndef __SRC_PROTO_ENDECODE_FUNCS_H
 #define __SRC_PROTO_ENDECODE_FUNCS_H
 
+#include <string.h>
+
 #include "src/io/bmi/bmi-byteswap.h"
 #include <stdint.h>
 #ifdef WIN32
@@ -206,6 +208,114 @@ typedef uint8_t  u_int8_t;
 } while (0)
 
 /* In these "pbuf" is a simple macro to the space the string is in user's space */
+/*
+ * Defensive decode bounds, used by the security structure decoders
+ * (PVFS_capability, PVFS_credential, PVFS_certificate) and the request
+ * hint list, which every request carries ahead of authentication.
+ *
+ * PINT_decode_limit is the end of the buffer being decoded, or NULL when it
+ * is unknown (then only the protocol count limits are enforced).  A decoder
+ * that finds a malformed field sets PINT_decode_error; the message decoder
+ * that set the limit then fails the whole message with -PVFS_EPROTO.  None
+ * of this changes the encoded bytes.
+ */
+#ifdef WIN32
+#define PINT_DECODE_TLS __declspec(thread)
+#else
+#define PINT_DECODE_TLS __thread
+#endif
+extern PINT_DECODE_TLS const char *PINT_decode_limit;
+extern PINT_DECODE_TLS int PINT_decode_error;
+
+/* Server issuers are "S:" + alias and aliases are not length-limited by the
+ * config parser, so the decode bound for issuer strings is looser than
+ * PVFS_SYS_LIMIT_ISSUER; the end-of-buffer check is the real guard. */
+#define PINT_DECODE_LIMIT_ISSUER 1024
+/* decode bound for unrecognized (string) hint names and values */
+#define PINT_DECODE_LIMIT_HINT_STRING 4096
+
+/* same as roundup8(), which may not be defined yet where this is included */
+#define PINT_DECODE_RU8(x) (((x) + 7) & ~((uint64_t) 7))
+
+/* returns 1 if 'need' bytes are available at p, 0 otherwise */
+static inline int PINT_decode_room(const char *p, uint64_t need)
+{
+    if (PINT_decode_limit == NULL)
+        return 1;
+    if (p > PINT_decode_limit)
+        return 0;
+    return ((uint64_t)(PINT_decode_limit - p) >= need);
+}
+
+/* Save and restore the decode bound around a (possibly nested) decode.
+ * push records the current limit and error flag, then installs limit
+ * (the end of the buffer about to be decoded) with a clear error flag;
+ * pop restores the outer limit and error flag exactly and returns the
+ * error flag of the inner decode.  A nested decode therefore never clears
+ * or widens the bound of the decode it is nested in. */
+typedef struct
+{
+    const char *limit;
+    int error;
+} PINT_decode_bound_save;
+
+static inline void PINT_decode_bound_push(PINT_decode_bound_save *saved,
+                                          const char *limit)
+{
+    saved->limit = PINT_decode_limit;
+    saved->error = PINT_decode_error;
+    PINT_decode_limit = limit;
+    PINT_decode_error = 0;
+}
+
+static inline int PINT_decode_bound_pop(const PINT_decode_bound_save *saved)
+{
+    int inner = PINT_decode_error;
+    PINT_decode_limit = saved->limit;
+    PINT_decode_error = saved->error;
+    return inner;
+}
+
+/* bounded version of decode_string; same wire format.  Returns 0 on
+ * success; on failure points *pbuf at an empty string, sets
+ * PINT_decode_error and returns -1 without advancing *pptr.  A string
+ * whose length field does not match its contents (an embedded NUL before
+ * the terminator) is rejected, so a decoded string can never be shorter
+ * than the bytes a signature or comparison covered. */
+static inline int PINT_decode_string_bounded(char **pptr, char **pbuf,
+                                             uint32_t maxlen)
+{
+    static char empty[1] = "";
+    u_int32_t len;
+
+    if (!PINT_decode_room(*pptr, 8))
+        goto bad;
+    len = bmitoh32(*(u_int32_t *) *(pptr));
+    if (len > maxlen ||
+        !PINT_decode_room(*pptr, PINT_DECODE_RU8(4 + (uint64_t) len + 1)))
+        goto bad;
+    if (len == 0)
+    {
+        /* encode_string does not always zero the byte after the length */
+        *pbuf = empty;
+    }
+    else
+    {
+        if ((*pptr)[4 + len] != '\0')
+            goto bad;
+        if (memchr(*(pptr) + 4, '\0', len) != NULL)
+            goto bad;
+        *pbuf = *(pptr) + 4;
+    }
+    *(pptr) += PINT_DECODE_RU8(4 + (uint64_t) len + 1);
+    return 0;
+
+bad:
+    *pbuf = empty;
+    PINT_decode_error = 1;
+    return -1;
+}
+
 /* odd variation, space exists in some structure, must copy-in string */
 #define encode_here_string(pptr,pbuf) encode_string(pptr,pbuf)
 #define decode_here_string(pptr,pbuf) do { \

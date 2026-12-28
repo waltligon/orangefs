@@ -386,9 +386,23 @@ int PVFS_util_gen_credential(const char *user,
             {
                 char *ptr = buf;
                 PVFS_credential tmp;
+                PINT_decode_bound_save saved_bound;
+                int decode_err;
 
+                /* bound the decode to the bytes actually read */
+                PINT_decode_bound_push(&saved_bound, buf + total);
                 decode_PVFS_credential(&ptr, &tmp);
-                ret = PINT_copy_credential(&tmp, cred);
+                decode_err = PINT_decode_bound_pop(&saved_bound);
+                if (decode_err)
+                {
+                    gossip_err("Error: malformed credential from "
+                               "pvfs2-gencred\n");
+                    ret = -PVFS_EPROTO;
+                }
+                else
+                {
+                    ret = PINT_copy_credential(&tmp, cred);
+                }
 
                 /* on the stack */
                 tmp.issuer = NULL;

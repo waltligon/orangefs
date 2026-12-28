@@ -1550,11 +1550,53 @@ struct PVFS_certificate
     uint32_t buf_size;
     PVFS_cert_data buf;
 };
-endecode_fields_1a_struct (
-    PVFS_certificate,
-    skip4,,
-    uint32_t, buf_size,
-    PVFS_cert_data, buf);
+#ifdef __PINT_REQPROTO_ENCODE_FUNCS_C
+/* Equivalent to endecode_fields_1a_struct(PVFS_certificate, skip4,,
+ * uint32_t, buf_size, PVFS_cert_data, buf): identical wire bytes, plus
+ * bounds checks on decode (see PINT_decode_room in endecode-funcs.h). */
+static inline void encode_PVFS_certificate(char **pptr,
+                                           const PVFS_certificate *x)
+{
+    uint32_t i;
+    encode_skip4(pptr, 0);
+    encode_uint32_t(pptr, &x->buf_size);
+    for (i = 0; i < x->buf_size; i++)
+        encode_PVFS_cert_data(pptr, &x->buf[i]);
+}
+static inline void decode_PVFS_certificate(char **pptr, PVFS_certificate *x)
+{
+    uint32_t i;
+    x->buf = NULL;
+    if (!PINT_decode_room(*pptr, 8))
+        goto bad;
+    decode_skip4(pptr, 0);
+    decode_uint32_t(pptr, &x->buf_size);
+    if (x->buf_size > PVFS_SYS_LIMIT_CERT ||
+        !PINT_decode_room(*pptr, x->buf_size))
+        goto bad;
+    if (x->buf_size > 0)
+    {
+        x->buf = decode_malloc(x->buf_size);
+        if (x->buf == NULL)
+            goto bad;
+        for (i = 0; i < x->buf_size; i++)
+            decode_PVFS_cert_data(pptr, &x->buf[i]);
+    }
+    return;
+bad:
+    x->buf_size = 0;
+    x->buf = NULL;
+    PINT_decode_error = 1;
+}
+/* v3 decode-release (defree_*) counterpart of decode_PVFS_certificate */
+static inline void defree_PVFS_certificate(PVFS_certificate *x)
+{
+    if (x->buf != NULL)
+        decode_free(x->buf);
+    x->buf = NULL;
+    x->buf_size = 0;
+}
+#endif
 #define extra_size_PVFS_certificate PVFS_SYS_LIMIT_CERT
 
 /* Buffer and structure for certificate private key */
@@ -1588,18 +1630,103 @@ struct PVFS_capability
     uint32_t num_handles;      /* number of elements in the handle array */
     PVFS_handle *handle_array; /* handles in this capability */
 };
-/* should not need the skip4 - really only 2a2a */
-endecode_fields_3a2a_struct (
-    PVFS_capability,
-    string, issuer,
-    PVFS_fs_id, fsid,
-    skip4,,
-    uint32_t, sig_size,
-    PVFS_signature, signature,
-    PVFS_time, timeout,
-    uint32_t, op_mask,
-    uint32_t, num_handles,
-    PVFS_handle, handle_array);
+#ifdef __PINT_REQPROTO_ENCODE_FUNCS_C
+/* Equivalent to endecode_fields_3a2a_struct(PVFS_capability, string, issuer,
+ * PVFS_fs_id, fsid, skip4,, uint32_t, sig_size, PVFS_signature, signature,
+ * PVFS_time, timeout, uint32_t, op_mask, uint32_t, num_handles, PVFS_handle,
+ * handle_array): identical wire bytes, plus bounds checks on decode. */
+static inline void encode_PVFS_capability(char **pptr,
+                                          const PVFS_capability *x)
+{
+    int i;
+    encode_string(pptr, &x->issuer);
+    encode_PVFS_fs_id(pptr, &x->fsid);
+    encode_skip4(pptr, 0);
+    encode_uint32_t(pptr, &x->sig_size);
+    if (x->sig_size > 0)
+        for (i = 0; i < (int)(x->sig_size); i++)
+            encode_PVFS_signature(pptr, &x->signature[i]);
+    align8(pptr);
+    encode_PVFS_time(pptr, &x->timeout);
+    encode_uint32_t(pptr, &x->op_mask);
+    encode_uint32_t(pptr, &x->num_handles);
+    if (x->num_handles > 0)
+        for (i = 0; i < (int)(x->num_handles); i++)
+            encode_PVFS_handle(pptr, &x->handle_array[i]);
+    align8(pptr);
+}
+static inline void decode_PVFS_capability(char **pptr, PVFS_capability *x)
+{
+    int i;
+    x->signature = NULL;
+    x->handle_array = NULL;
+    if (PINT_decode_string_bounded(pptr, &x->issuer,
+                                   PINT_DECODE_LIMIT_ISSUER) != 0)
+        goto bad;
+    if (!PINT_decode_room(*pptr, 12))
+        goto bad;
+    decode_PVFS_fs_id(pptr, &x->fsid);
+    decode_skip4(pptr, 0);
+    decode_uint32_t(pptr, &x->sig_size);
+    if (x->sig_size > PVFS_SYS_LIMIT_SIGNATURE ||
+        !PINT_decode_room(*pptr, x->sig_size))
+        goto bad;
+    if (x->sig_size > 0)
+    {
+        x->signature = decode_malloc(x->sig_size * sizeof(*x->signature));
+        if (x->signature == NULL)
+            goto bad;
+        for (i = 0; i < (int)(x->sig_size); i++)
+            decode_PVFS_signature(pptr, &x->signature[i]);
+    }
+    align8(pptr);
+    if (!PINT_decode_room(*pptr, 16))
+        goto bad;
+    decode_PVFS_time(pptr, &x->timeout);
+    decode_uint32_t(pptr, &x->op_mask);
+    decode_uint32_t(pptr, &x->num_handles);
+    if (x->num_handles > PVFS_SYS_LIMIT_HANDLES_COUNT ||
+        !PINT_decode_room(*pptr,
+                          (uint64_t) x->num_handles * sizeof(PVFS_handle)))
+        goto bad;
+    if (x->num_handles > 0)
+    {
+        x->handle_array =
+            decode_malloc(x->num_handles * sizeof(*x->handle_array));
+        if (x->handle_array == NULL)
+            goto bad;
+        for (i = 0; i < (int)(x->num_handles); i++)
+            decode_PVFS_handle(pptr, &x->handle_array[i]);
+    }
+    align8(pptr);
+    return;
+bad:
+    /* leave an inert null capability behind */
+    if (x->signature != NULL)
+        decode_free(x->signature);
+    if (x->handle_array != NULL)
+        decode_free(x->handle_array);
+    x->signature = NULL;
+    x->handle_array = NULL;
+    x->sig_size = 0;
+    x->num_handles = 0;
+    x->op_mask = 0;
+    PINT_decode_error = 1;
+}
+/* v3 decode-release (defree_*) counterpart of decode_PVFS_capability; the
+ * issuer string points into the message buffer and is not freed */
+static inline void defree_PVFS_capability(PVFS_capability *x)
+{
+    if (x->signature != NULL)
+        decode_free(x->signature);
+    if (x->handle_array != NULL)
+        decode_free(x->handle_array);
+    x->signature = NULL;
+    x->handle_array = NULL;
+    x->sig_size = 0;
+    x->num_handles = 0;
+}
+#endif
 #define extra_size_PVFS_capability (PVFS_SYS_LIMIT_HANDLES_COUNT * \
                                     sizeof(PVFS_handle)          + \
                                     PVFS_SYS_LIMIT_ISSUER        + \
@@ -1679,18 +1806,114 @@ struct PVFS_credential
     PVFS_signature signature;     /* digital signature */
     PVFS_certificate certificate; /* user certificate buffer */
 };
-endecode_fields_3a2a1_struct (
-    PVFS_credential,
-    skip4,,
-    skip4,,
-    PVFS_uid, userid,
-    uint32_t, num_groups,
-    PVFS_gid, group_array,
-    string, issuer,
-    PVFS_time, timeout,
-    uint32_t, sig_size,
-    PVFS_signature, signature,
-    PVFS_certificate, certificate);
+#ifdef __PINT_REQPROTO_ENCODE_FUNCS_C
+/* Equivalent to endecode_fields_3a2a1_struct(PVFS_credential, skip4,,
+ * skip4,, PVFS_uid, userid, uint32_t, num_groups, PVFS_gid, group_array,
+ * string, issuer, PVFS_time, timeout, uint32_t, sig_size, PVFS_signature,
+ * signature, PVFS_certificate, certificate): identical wire bytes, plus
+ * bounds checks on decode. */
+static inline void encode_PVFS_credential(char **pptr,
+                                          const PVFS_credential *x)
+{
+    int i;
+    encode_skip4(pptr, 0);
+    encode_skip4(pptr, 0);
+    encode_PVFS_uid(pptr, &x->userid);
+    encode_uint32_t(pptr, &x->num_groups);
+    if (x->num_groups > 0)
+        for (i = 0; i < (int)(x->num_groups); i++)
+            encode_PVFS_gid(pptr, &x->group_array[i]);
+    align8(pptr);
+    encode_string(pptr, &x->issuer);
+    encode_PVFS_time(pptr, &x->timeout);
+    encode_uint32_t(pptr, &x->sig_size);
+    if (x->sig_size > 0)
+        for (i = 0; i < (int)(x->sig_size); i++)
+            encode_PVFS_signature(pptr, &x->signature[i]);
+    align8(pptr);
+    encode_PVFS_certificate(pptr, &x->certificate);
+    align8(pptr);
+}
+static inline void decode_PVFS_credential(char **pptr, PVFS_credential *x)
+{
+    int i;
+    x->group_array = NULL;
+    x->signature = NULL;
+    x->certificate.buf = NULL;
+    x->certificate.buf_size = 0;
+    if (!PINT_decode_room(*pptr, 16))
+        goto bad;
+    decode_skip4(pptr, 0);
+    decode_skip4(pptr, 0);
+    decode_PVFS_uid(pptr, &x->userid);
+    decode_uint32_t(pptr, &x->num_groups);
+    if (x->num_groups > PVFS_SYS_LIMIT_GROUPS ||
+        !PINT_decode_room(*pptr,
+                          (uint64_t) x->num_groups * sizeof(PVFS_gid)))
+        goto bad;
+    if (x->num_groups > 0)
+    {
+        x->group_array =
+            decode_malloc(x->num_groups * sizeof(*x->group_array));
+        if (x->group_array == NULL)
+            goto bad;
+        for (i = 0; i < (int)(x->num_groups); i++)
+            decode_PVFS_gid(pptr, &x->group_array[i]);
+    }
+    align8(pptr);
+    if (PINT_decode_string_bounded(pptr, &x->issuer,
+                                   PINT_DECODE_LIMIT_ISSUER) != 0)
+        goto bad;
+    if (!PINT_decode_room(*pptr, 12))
+        goto bad;
+    decode_PVFS_time(pptr, &x->timeout);
+    decode_uint32_t(pptr, &x->sig_size);
+    if (x->sig_size > PVFS_SYS_LIMIT_SIGNATURE ||
+        !PINT_decode_room(*pptr, x->sig_size))
+        goto bad;
+    if (x->sig_size > 0)
+    {
+        x->signature = decode_malloc(x->sig_size * sizeof(*x->signature));
+        if (x->signature == NULL)
+            goto bad;
+        for (i = 0; i < (int)(x->sig_size); i++)
+            decode_PVFS_signature(pptr, &x->signature[i]);
+    }
+    align8(pptr);
+    decode_PVFS_certificate(pptr, &x->certificate);
+    if (PINT_decode_error)
+        goto bad;
+    align8(pptr);
+    return;
+bad:
+    if (x->group_array != NULL)
+        decode_free(x->group_array);
+    if (x->signature != NULL)
+        decode_free(x->signature);
+    if (x->certificate.buf != NULL)
+        decode_free(x->certificate.buf);
+    x->group_array = NULL;
+    x->signature = NULL;
+    x->certificate.buf = NULL;
+    x->certificate.buf_size = 0;
+    x->num_groups = 0;
+    x->sig_size = 0;
+    PINT_decode_error = 1;
+}
+/* v3 decode-release (defree_*) counterpart of decode_PVFS_credential */
+static inline void defree_PVFS_credential(PVFS_credential *x)
+{
+    if (x->group_array != NULL)
+        decode_free(x->group_array);
+    if (x->signature != NULL)
+        decode_free(x->signature);
+    x->group_array = NULL;
+    x->signature = NULL;
+    x->num_groups = 0;
+    x->sig_size = 0;
+    defree_PVFS_certificate(&x->certificate);
+}
+#endif
 #define extra_size_PVFS_credential (PVFS_SYS_LIMIT_GROUPS    * \
                                     sizeof(PVFS_gid)         + \
                                     PVFS_SYS_LIMIT_ISSUER    + \

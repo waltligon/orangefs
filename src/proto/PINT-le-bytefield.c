@@ -28,6 +28,10 @@
 #include "pint-util.h"
 #include "security-util.h"
 
+/* see endecode-funcs.h: per-thread bounds for the security decoders */
+PINT_DECODE_TLS const char *PINT_decode_limit = NULL;
+PINT_DECODE_TLS int PINT_decode_error = 0;
+
 char PVFS2_BLANK_ISSUER[] = "";
 
 /* defined later */
@@ -776,11 +780,32 @@ static int lebf_decode_req(void *input_buffer, /* decoding from this buff */
     char *ptr = input_buffer;
     char **p = &ptr;
     struct PVFS_server_req *req = &target_msg->stub_dec.req;
+    PINT_decode_bound_save saved_bound;
 
     target_msg->buffer = req;
 
+    /* bound the security-structure decoders to this message */
+    PINT_decode_bound_push(&saved_bound,
+                           (const char *) input_buffer + input_size);
+
     /* decode generic part of request (enough to get op number) */
     decode_PVFS_server_req(p, req);
+
+    /* the op-specific body cannot be located after a malformed header */
+    if (PINT_decode_error)
+    {
+        gossip_err("%s: malformed request header (capability or hints).\n",
+                   __func__);
+        PVFS_hint_free(&req->hints);
+        if (req->capability.signature)
+            decode_free(req->capability.signature);
+        if (req->capability.handle_array)
+            decode_free(req->capability.handle_array);
+        req->capability.signature = NULL;
+        req->capability.handle_array = NULL;
+        ret = -PVFS_EPROTO;
+        goto out;
+    }
 
 #define CASE(tag,var) \
     case tag: decode_PVFS_servreq_##var(p, &req->u.var); break
@@ -859,7 +884,13 @@ static int lebf_decode_req(void *input_buffer, /* decoding from this buff */
 
 #undef CASE
 
-    if (ptr != (char *) input_buffer + input_size)
+    if (PINT_decode_error)
+    {
+        gossip_err("%s: op %d: malformed or oversized security field.\n",
+                    __func__, req->op);
+        ret = -PVFS_EPROTO;
+    }
+    else if (ptr != (char *) input_buffer + input_size)
     {
         gossip_lerr("op %d consumed %ld bytes, but message was %d bytes.\n",
                     req->op, (long)(ptr - (char *) input_buffer),
@@ -868,6 +899,7 @@ static int lebf_decode_req(void *input_buffer, /* decoding from this buff */
     }
 
   out:
+    PINT_decode_bound_pop(&saved_bound);
     return(ret);
 }
 
@@ -886,9 +918,14 @@ static int lebf_decode_resp(void *input_buffer, /* decoding from this buff */
     char *ptr = input_buffer;
     char **p = &ptr;
     struct PVFS_server_resp *resp = &target_msg->stub_dec.resp;
+    PINT_decode_bound_save saved_bound;
 
     gossip_ldebug(GOSSIP_ENDECODE_DEBUG, "Starting decode method\n");
     target_msg->buffer = resp;
+
+    /* bound the security-structure decoders to this message */
+    PINT_decode_bound_push(&saved_bound,
+                           (const char *) input_buffer + input_size);
 
     /* decode generic part of response (including op number) */
     gossip_ldebug(GOSSIP_ENDECODE_DEBUG,
@@ -980,14 +1017,20 @@ static int lebf_decode_resp(void *input_buffer, /* decoding from this buff */
 
 #undef CASE
 
-    if (ptr != (char *) input_buffer + input_size)
-    {
-        gossip_lerr("op %d consumed %ld bytes, but message was %d bytes.\n",
-                    resp->op, (long)(ptr - (char *) input_buffer), input_size);
+    if (PINT_decode_error) {
+        gossip_err("%s: op %d: malformed or oversized security field.\n",
+                    __func__, resp->op);
+        ret = -PVFS_EPROTO;
+    }
+    else if (ptr != (char *) input_buffer + input_size) {
+        gossip_lerr("%s: op %d consumed %ld bytes, but message was %d bytes.\n",
+                    __func__, resp->op, (long)(ptr - (char *) input_buffer),
+                    input_size);
         ret = -PVFS_EPROTO;
     }
 
-out:
+  out:
+    PINT_decode_bound_pop(&saved_bound);
     return(ret);
 }
 
