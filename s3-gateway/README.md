@@ -54,6 +54,70 @@ server, but it is not production ready (see *Known limits*).
 | Integrity | Content-MD5, `x-amz-checksum-{crc32,crc32c,sha1,sha256,crc64nvme}` (header or trailer), and `aws-chunked` per-chunk signatures (verified by s3s) are checked. A mismatch aborts the staging file. |
 | Private staging | `<bucket>/.ofs-s3-multipart/u<uid>/` is mode 0700 and owned by the identity, because OrangeFS has no sticky bit. Upload IDs are 128-bit random hex and validated, and one identity cannot touch another's uploads. |
 
+## Hardening (TLS, live trust, delegation, encryption)
+
+### Native TLS
+Add `[tls] cert_file / key_file` (PEM chain + PKCS#8/PKCS#1/SEC1 key, mode 0600) and the
+S3 + STS listener serves HTTPS with rustls (TLS 1.2/1.3, ALPN h2 + http/1.1, 10 s
+handshake timeout). Without `[tls]` it serves plain HTTP for local/internal use.
+
+### Live JWKS and signed revocation feed
+* `[sts.jwks] url, ca_file, refresh_secs` fetches issuer keys (kid-matched, EdDSA / ES256 /
+  RS256). `signed = true` + `signing_keys` accepts an OpenID Federation style signed JWKS
+  (`typ jwk-set+jwt`, `iat` anti-replay). A JWKS containing private (`d`) or symmetric
+  keys, malformed JSON or no usable key is rejected as a whole and the previous keys are kept.
+  `jwt_public_key` (static) and `[sts.jwks]` can be combined; at least one is required.
+* `[revocation] feed_url, issuer, trusted_keys, ca_file, poll_secs` polls the signed
+  `/.well-known/revoked-subjects` feed (`typ trustedge-revoked-subjects+jwt`, the same
+  verifier as ofs-revocation-sidecar: EdDSA / ES256 / RS256 only, no `alg=none`, `exp` +
+  `iat` required, issuer pinned, older `iat` rejected as replay). Only a feed that fully
+  verifies replaces the feed's revocation set; tampered, wrong-key, unsigned, expired or
+  garbage responses are logged and the existing revocations stay in force.
+  `require_initial = true` (default) refuses to start without a first valid feed.
+  The local `revoked_subjects_file` still works and is merged with the feed.
+
+### Delegated (agentic) sessions
+A web identity token may carry RFC 8693 `act` (nested chains up to 4) and scopes in
+`ofs_scope` (array) or `scope` (space-separated): `<verb>:<bucket>[/<key-or-prefix>[*]]`,
+verbs `read` (GetObject/HeadObject), `write` (PutObject + multipart), `delete`
+(DeleteObject), `list` (ListObjectsV2; the request prefix must fall inside the scope).
+* A token with `act` but no scopes is refused. Account operations (ListBuckets,
+  CreateBucket, DeleteBucket) and operations the policy layer does not know are denied
+  for restricted sessions.
+* The attenuated policy (sub, act chain, scopes) is sealed in the session token
+  (`OFSTOK2.<policy>.<HMAC(akid, policy)>`) and a flag bit in the AccessKeyId makes the
+  token mandatory, so every gateway sharing the master key enforces it statelessly.
+* Every delegated request is logged with `sub` and `act` (allowed and denied). The
+  subject **and every actor** are checked against the revocation set on every request:
+  revoking the agent cuts off the agent without touching the human's sessions.
+* Scopes only narrow access: the OrangeFS servers still enforce POSIX permissions for the
+  human's mapped uid/gid.
+
+### Encrypted objects (OFS-ENC-v1)
+`[encryption] kek_file, kek_id, previous = [{kek_id, kek_file}], buckets,
+allow_request_header` enables 64 KiB-chunk AES-256-GCM objects:
+* chunk `i` is stored at `i * 65552` as `ciphertext || 16-byte tag`;
+  `aad = "OFS-ENC-v1" || object_id(16, LE) || i (u64 LE)`, `nonce = SHA-256(aad)[0..12]`;
+  object_id on 2.10/2.11 = `fsid u32 || handle u64 || u32 0` (little endian).
+* a fresh random DEK per object (and per multipart part); only the DEK wrapped under the
+  KEK (AES-256-GCM, random IV, AAD binds kek_id, object_id and plaintext size) is stored
+  in the `user.ofs.enc.hdr` xattr (JSON). Truncation, extension, chunk swaps and a header
+  moved to another object are all detected.
+* Which objects are encrypted: (1) a **directory policy** — `user.ofs.enc.policy` =
+  `OFSENCPOL1;v=1;alg=A256GCM;cs=65536;kek=<kek_id>` on the bucket directory or any parent
+  directory of the key (nearest ancestor wins; directories the gateway creates below it
+  inherit the xattr); (2) buckets listed in `buckets`; (3) a request with
+  `x-amz-server-side-encryption: AES256` when `allow_request_header`. Siblings without a
+  policy stay plaintext. A policy naming a KEK the gateway does not hold, or an invalid
+  policy, fails closed (AccessDenied, nothing written), including on gateways without
+  `[encryption]`.
+* PutObject and UploadPart stream-seal; CompleteMultipartUpload opens each part and re-seals
+  the assembled object under a new DEK bound to its final object id. GetObject reads and
+  opens only the chunks overlapping a `Range`. HeadObject/ListObjectsV2 report plaintext
+  sizes, ETags are plaintext MD5s, and `ServerSideEncryption: AES256` is returned.
+  Plaintext objects (including files written through POSIX) are served unchanged. A gateway
+  without the KEK refuses to serve ciphertext.
+
 ## Supported operations
 
 ListBuckets, CreateBucket, DeleteBucket, HeadBucket, PutObject (including directory
@@ -102,7 +166,9 @@ s3 = boto3.client("s3", endpoint_url=GW, aws_access_key_id=c["AccessKeyId"],
 
 ## Tests
 
-* `cargo test`: STS mint/verify/tamper, cross-gateway verification, JWT
+* `cargo test`: OFS-ENC-v1 round trips/ranges/tamper/binding/rotation, directory policy
+  parsing, scope parsing and the agent sandbox, sealed delegated sessions and agent
+  revocation, fail-closed feed and JWKS handling, STS mint/verify/tamper, cross-gateway verification, JWT
   expiry/aud/iss/unmapped/root/alg=none, revocation, pool bounding, key
   validation, and listing order.
 * `test/run-live.sh <ofs-prefix> [ofs-port] [gw-port]`: starts an isolated
@@ -117,6 +183,23 @@ s3 = boto3.client("s3", endpoint_url=GW, aws_access_key_id=c["AccessKeyId"],
   validation, abort, transfer manager), ListObjectsV2 ordering and pagination, symlink
   escape attempts (directory, object, nested, bucket, multipart, delete), 32-client
   concurrency, and cross-gateway sessions, multipart, and revocation.
+* The same script then starts a **third, hardened gateway** (port+2: native TLS, live
+  JWKS, signed revocation feed, encryption with two KEKs) and `test/mock-trust.py`
+  (HTTPS on ofs-port+20, test CA, JWKS + signed feed with a control API), and runs
+  `test/e2e_hardening.py`: boto3 over HTTPS with `verify=ca.pem` (and refusal without
+  it), JWKS rotation and removal, private/garbage/empty JWKS rejected with keys kept,
+  untrusted key / unknown kid / `alg=none`, the agent sandbox (allowed GET/HEAD inputs,
+  PUT + multipart outputs/run-42; AccessDenied for PUT inputs, GET other, DELETE outputs,
+  sibling prefix, whole-bucket LIST, account ops, other buckets), the sealed policy
+  enforced by a second gateway, tampered policy tokens, nested act chains, `(sub, act)`
+  logging, feed revocation of an agent while the human keeps working, tampered /
+  wrong-key / unsigned / expired / garbage feeds rejected with revocations kept, encrypted
+  objects of 0 B to 2 MiB (raw `pvfs2-cp` bytes are ciphertext of exactly the chunked size;
+  full, mid-chunk, boundary, multi-chunk and suffix Range GETs return exact plaintext),
+  encrypted multipart, per-request SSE, plaintext POSIX files beside encrypted ones, and
+  `user.ofs.enc.policy` boundaries (policy prefix + inherited subdirectories encrypted
+  under the directory's KEK, sibling prefix and bucket root plaintext, unknown-KEK policy
+  and KEK-less gateways fail closed). `SKIP_BASE=1` runs only the hardening suite.
 
 ## Known limits (Phase 1)
 
@@ -132,11 +215,20 @@ s3 = boto3.client("s3", endpoint_url=GW, aws_access_key_id=c["AccessKeyId"],
 * Not implemented yet: CopyObject, DeleteObjects, ListObjects v1, ListParts,
   ListMultipartUploads, conditional writes (If-Match/If-None-Match), versioning,
   bucket policies/ACLs, POST policy uploads, cert-mode (per-user X.509) OrangeFS
-  credentials, JWKS URL fetching and multiple issuers, master-key rotation (key id), and TLS
-  (terminate TLS at a proxy or load balancer).
+  credentials, multiple issuers, and master-key rotation (key id).
 * `user.ofs.s3.*` xattrs follow OrangeFS 2.10 xattr permissions. No secrets are
   stored in them.
-* Revocation is a polled local file, a stand-in for an SSF/CAEP push receiver.
+* Revocation is polled (file and/or signed feed, default 30 s); there is no SSF/CAEP push
+  receiver in the gateway yet (ofs-revocation-sidecar has one). There is no "feed too old"
+  fail-closed mode yet: if the feed stops updating, the last verified set stays in force.
+* Encrypted objects: deterministic nonces are safe only because every object/part gets a
+  fresh DEK and S3 objects are never rewritten in place; a POSIX client that rewrites an
+  encrypted file in place must re-key it (this is the libpvfs2-side rule of the shared
+  format). Encryption/decryption runs on the async workers (AES-NI; no separate pool).
+  Directory policies are honoured by the gateway and inherited by directories it creates;
+  plain POSIX writes into a policy directory are not encrypted by the gateway. KEKs are
+  files (no KMS/HSM integration yet); rotation is by adding `previous` KEKs.
+* The JWKS/feed fetchers do not follow redirects and use a 10 s timeout; no proxy support.
 * The gateway holds the host client key and can sign credentials for any mapped uid
   (non-root only). Treat it like `pvfs2-client-core`: a trusted host component.
 * libpvfs2 is entered from up to `blocking_threads` threads at once (POSIX-locking

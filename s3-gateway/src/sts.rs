@@ -1,34 +1,42 @@
 //! Gateway-hosted STS (AssumeRoleWithWebIdentity) and SigV4 session auth.
 //!
 //! Flow: a client presents a JWT from a trusted federated issuer (for
-//! example a TrustEdge cloud_wif token).  The gateway verifies signature,
-//! iss, aud, exp and sub, checks the local revoked-subjects list, maps the
-//! subject to a non-root OrangeFS uid/gid, and mints short-lived SigV4
-//! session credentials.
+//! example a TrustEdge cloud_wif token).  The gateway verifies signature
+//! (static key and/or live JWKS), iss, aud, exp and sub, checks revocation
+//! (local file and/or signed feed) for the subject AND every actor in an
+//! RFC 8693 `act` chain, maps the subject to a non-root OrangeFS uid/gid,
+//! and mints short-lived SigV4 session credentials.
 //!
 //! The credentials are STATELESS: the AccessKeyId carries the session
-//! claims (uid, gid, expiry, subject hash, nonce) plus an HMAC under the
-//! gateway master key; the secret key and session token are HMACs of the
-//! AccessKeyId.  Any gateway holding the same master key can verify any
-//! session, so gateways can run active-active with no shared session store.
+//! claims (uid, gid, expiry, subject hash, flags, nonce) plus an HMAC under
+//! the gateway master key; the secret key is an HMAC of the AccessKeyId.
+//! Delegated (agentic) sessions carry their attenuated policy (sub, act
+//! chain, scopes) inside the session token, sealed with an HMAC bound to the
+//! AccessKeyId, so any gateway holding the same master key enforces it with
+//! no shared session store.
 use crate::config::{Config, IdentityMap};
+use crate::policy::{self, Need, SessionPolicy};
+use crate::trust::{JwtVerifier, Revocations, VerifyErr};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use base64::Engine;
 use hmac::{Hmac, Mac};
-use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
 use rand::RngCore;
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tracing::{info, warn};
 
 type HmacSha256 = Hmac<Sha256>;
 
 const AKID_PREFIX: &str = "OFS1";
 const PAYLOAD_LEN: usize = 32;
 const MAC_LEN: usize = 16;
+/// payload[24] flag: the session is restricted and needs an OFSTOK2 token.
+const FLAG_RESTRICTED: u8 = 0x01;
+const TOKEN_V1: &str = "OFSTOK1.";
+const TOKEN_V2: &str = "OFSTOK2.";
+const MAX_POLICY_BYTES: usize = 8 * 1024;
 
 /// The OrangeFS identity an authenticated S3 request runs as.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +45,7 @@ pub struct Identity {
     pub gid: u32,
     pub expires: u64,
     pub subject_hash: [u8; 8],
+    pub restricted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,29 +72,15 @@ pub enum StsError {
     InvalidParameter(String),
 }
 
-#[derive(Debug, Deserialize)]
-struct Claims {
-    sub: String,
-    #[allow(dead_code)]
-    exp: u64,
-}
-
-struct RevState {
-    path: Option<PathBuf>,
-    mtime: Option<SystemTime>,
-    subjects: HashSet<String>,
-    hashes: HashSet<[u8; 8]>,
-}
-
 pub struct Sts {
     master: Vec<u8>,
-    key: DecodingKey,
-    validation: Validation,
+    verifier: Arc<JwtVerifier>,
+    revocations: Arc<Revocations>,
     identities: HashMap<String, IdentityMap>,
     default_secs: u64,
     max_secs: u64,
-    revoked: Mutex<RevState>,
     issuer: String,
+    audience: String,
 }
 
 pub fn now() -> u64 {
@@ -116,48 +111,39 @@ impl Sts {
         if master.len() < 32 {
             anyhow::bail!("STS master key must be at least 32 bytes");
         }
-        let pem = std::fs::read(&cfg.sts.jwt_public_key)?;
         let mut algs = Vec::new();
         for a in &cfg.sts.jwt_algorithms {
-            algs.push(match a.as_str() {
-                "EdDSA" => Algorithm::EdDSA,
-                "RS256" => Algorithm::RS256,
-                other => anyhow::bail!("unsupported jwt algorithm {other}"),
-            });
+            algs.push(crate::trust::parse_alg(a)?);
         }
-        let key = if algs.contains(&Algorithm::EdDSA) {
-            DecodingKey::from_ed_pem(&pem)?
-        } else {
-            DecodingKey::from_rsa_pem(&pem)?
+        if algs.is_empty() {
+            anyhow::bail!("sts.jwt_algorithms must not be empty");
+        }
+        let static_key = match &cfg.sts.jwt_public_key {
+            Some(p) => Some(crate::jws::TrustedKey::load(p).map_err(|e| anyhow::anyhow!("{e}"))?),
+            None => None,
         };
-        Self::new(master, key, algs, cfg)
+        let verifier = Arc::new(JwtVerifier::new(&cfg.sts.jwt_issuer, &cfg.sts.jwt_audience, algs, static_key, cfg.sts.jwks.clone())?);
+        let revocations = Arc::new(Revocations::new(cfg.sts.revoked_subjects_file.clone(), cfg.revocation.clone())?);
+        Self::new(master, verifier, revocations, cfg)
     }
 
-    pub fn new(master: Vec<u8>, key: DecodingKey, algs: Vec<Algorithm>, cfg: &Config) -> anyhow::Result<Sts> {
-        let mut v = Validation::new(algs[0]);
-        v.algorithms = algs;
-        v.set_issuer(&[cfg.sts.jwt_issuer.as_str()]);
-        v.set_audience(&[cfg.sts.jwt_audience.as_str()]);
-        v.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
-        v.leeway = 30;
-        v.validate_exp = true;
-        v.validate_nbf = true;
+    pub fn new(master: Vec<u8>, verifier: Arc<JwtVerifier>, revocations: Arc<Revocations>, cfg: &Config) -> anyhow::Result<Sts> {
         let identities = cfg.identity.iter().map(|m| (m.subject.clone(), m.clone())).collect();
         Ok(Sts {
             master,
-            key,
-            validation: v,
+            verifier,
+            revocations,
             identities,
             default_secs: cfg.sts.default_session_secs,
             max_secs: cfg.sts.max_session_secs,
-            revoked: Mutex::new(RevState {
-                path: cfg.sts.revoked_subjects_file.clone(),
-                mtime: None,
-                subjects: HashSet::new(),
-                hashes: HashSet::new(),
-            }),
             issuer: cfg.sts.jwt_issuer.clone(),
+            audience: cfg.sts.jwt_audience.clone(),
         })
+    }
+
+    /// Starts JWKS / revocation-feed loading and background refresh.
+    pub fn start_background(&self) -> anyhow::Result<()> {
+        crate::trust::start(self.verifier.clone(), self.revocations.clone())
     }
 
     fn mac(&self, label: &[u8], data: &[u8]) -> Vec<u8> {
@@ -167,65 +153,50 @@ impl Sts {
         m.finalize().into_bytes().to_vec()
     }
 
-    /// Re-reads the revoked-subjects file if it changed.
-    fn refresh_revoked(&self) {
-        let mut st = self.revoked.lock().unwrap();
-        let Some(path) = st.path.clone() else { return };
-        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-        if mtime.is_some() && mtime == st.mtime {
-            return;
-        }
-        match std::fs::read_to_string(&path) {
-            Ok(text) => {
-                let subs: HashSet<String> = text
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                    .map(str::to_owned)
-                    .collect();
-                st.hashes = subs.iter().map(|s| subject_hash(s)).collect();
-                st.subjects = subs;
-                st.mtime = mtime;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                st.subjects.clear();
-                st.hashes.clear();
-                st.mtime = None;
-            }
-            Err(e) => tracing::warn!("cannot read revoked-subjects file, keeping previous list: {e}"),
-        }
-    }
-
     pub fn is_subject_revoked(&self, sub: &str) -> bool {
-        self.refresh_revoked();
-        self.revoked.lock().unwrap().subjects.contains(sub)
+        self.revocations.is_subject_revoked(sub)
     }
 
     fn is_hash_revoked(&self, h: &[u8; 8]) -> bool {
-        self.refresh_revoked();
-        self.revoked.lock().unwrap().hashes.contains(h)
+        self.revocations.is_hash_revoked(h)
     }
 
     /// Mints stateless session credentials for an already-authorized identity.
+    #[cfg(test)]
     pub fn mint(&self, sub: &str, uid: u32, gid: u32, secs: u64) -> SessionCredentials {
+        self.mint_with_policy(sub, uid, gid, secs, None).expect("unrestricted mint")
+    }
+
+    /// Mints a session; a restricted policy is sealed into an OFSTOK2 token.
+    pub fn mint_with_policy(&self, sub: &str, uid: u32, gid: u32, secs: u64, pol: Option<&SessionPolicy>) -> Result<SessionCredentials, StsError> {
         assert!(uid != 0 && gid != 0, "refusing to mint a root session");
+        let pol_bytes = match pol {
+            Some(p) if p.is_restricted() || !p.act.is_empty() => {
+                let j = serde_json::to_vec(p).map_err(|e| StsError::InvalidParameter(e.to_string()))?;
+                if j.len() > MAX_POLICY_BYTES {
+                    return Err(StsError::InvalidParameter("session policy too large".into()));
+                }
+                Some(j)
+            }
+            _ => None,
+        };
         let exp = now() + secs;
         let mut payload = [0u8; PAYLOAD_LEN];
         payload[0..4].copy_from_slice(&uid.to_le_bytes());
         payload[4..8].copy_from_slice(&gid.to_le_bytes());
         payload[8..16].copy_from_slice(&exp.to_le_bytes());
         payload[16..24].copy_from_slice(&subject_hash(sub));
-        rand::rngs::OsRng.fill_bytes(&mut payload[24..32]);
+        rand::rngs::OsRng.fill_bytes(&mut payload[25..32]);
+        payload[24] = if pol_bytes.is_some() { FLAG_RESTRICTED } else { 0 };
         let mac = self.mac(b"akid", &payload);
         let mut raw = payload.to_vec();
         raw.extend_from_slice(&mac[..MAC_LEN]);
         let akid = format!("{AKID_PREFIX}{}", B64.encode(raw));
-        SessionCredentials {
-            secret_access_key: self.secret_for(&akid),
-            session_token: self.token_for(&akid),
-            access_key_id: akid,
-            expiration: exp,
-        }
+        let session_token = match &pol_bytes {
+            None => self.token_for(&akid),
+            Some(j) => self.token_v2_for(&akid, j),
+        };
+        Ok(SessionCredentials { secret_access_key: self.secret_for(&akid), session_token, access_key_id: akid, expiration: exp })
     }
 
     pub fn secret_for(&self, akid: &str) -> String {
@@ -233,7 +204,19 @@ impl Sts {
     }
 
     pub fn token_for(&self, akid: &str) -> String {
-        format!("OFSTOK1.{}", B64.encode(self.mac(b"token", akid.as_bytes())))
+        format!("{TOKEN_V1}{}", B64.encode(self.mac(b"token", akid.as_bytes())))
+    }
+
+    fn token_v2_mac(&self, akid: &str, pol: &[u8]) -> Vec<u8> {
+        let mut d = Vec::with_capacity(akid.len() + 1 + pol.len());
+        d.extend_from_slice(akid.as_bytes());
+        d.push(0);
+        d.extend_from_slice(pol);
+        self.mac(b"token2", &d)
+    }
+
+    fn token_v2_for(&self, akid: &str, pol: &[u8]) -> String {
+        format!("{TOKEN_V2}{}.{}", B64.encode(pol), B64.encode(self.token_v2_mac(akid, pol)))
     }
 
     /// Verifies an AccessKeyId and returns the identity it carries.
@@ -252,7 +235,8 @@ impl Sts {
         let expires = u64::from_le_bytes(payload[8..16].try_into().unwrap());
         let mut subject_hash = [0u8; 8];
         subject_hash.copy_from_slice(&payload[16..24]);
-        if uid == 0 || gid == 0 {
+        let restricted = payload[24] & FLAG_RESTRICTED != 0;
+        if uid == 0 || gid == 0 || payload[24] & !FLAG_RESTRICTED != 0 {
             return Err(SessionError::Malformed);
         }
         if now() >= expires {
@@ -261,11 +245,39 @@ impl Sts {
         if self.is_hash_revoked(&subject_hash) {
             return Err(SessionError::Revoked);
         }
-        Ok(Identity { uid, gid, expires, subject_hash })
+        Ok(Identity { uid, gid, expires, subject_hash, restricted })
     }
 
+    #[cfg(test)]
     pub fn verify_session_token(&self, akid: &str, token: &str) -> bool {
-        ct_eq(self.token_for(akid).as_bytes(), token.as_bytes())
+        match self.verify_akid(akid) {
+            Ok(id) => self.session_policy(&id, akid, token).is_ok(),
+            Err(_) => false,
+        }
+    }
+
+    /// Checks the session token for a verified akid.  Returns the sealed
+    /// policy for delegated sessions (None = unrestricted), after checking
+    /// every actor in its act chain against the revocation list.
+    pub fn session_policy(&self, id: &Identity, akid: &str, token: &str) -> Result<Option<SessionPolicy>, SessionError> {
+        if !id.restricted {
+            return if ct_eq(self.token_for(akid).as_bytes(), token.as_bytes()) { Ok(None) } else { Err(SessionError::BadMac) };
+        }
+        let rest = token.strip_prefix(TOKEN_V2).ok_or(SessionError::Malformed)?;
+        let (pb, mb) = rest.split_once('.').ok_or(SessionError::Malformed)?;
+        let pol = B64.decode(pb).map_err(|_| SessionError::Malformed)?;
+        let mac = B64.decode(mb).map_err(|_| SessionError::Malformed)?;
+        if pol.len() > MAX_POLICY_BYTES || !ct_eq(&self.token_v2_mac(akid, &pol), &mac) {
+            return Err(SessionError::BadMac);
+        }
+        let p: SessionPolicy = serde_json::from_slice(&pol).map_err(|_| SessionError::Malformed)?;
+        if subject_hash(&p.sub) != id.subject_hash {
+            return Err(SessionError::Malformed);
+        }
+        if p.act.iter().any(|a| self.is_hash_revoked(&subject_hash(a))) {
+            return Err(SessionError::Revoked);
+        }
+        Ok(Some(p))
     }
 
     /// AssumeRoleWithWebIdentity: JWT -> session credentials.
@@ -273,16 +285,25 @@ impl Sts {
         let jwt = params
             .get("WebIdentityToken")
             .ok_or_else(|| StsError::InvalidParameter("WebIdentityToken is required".into()))?;
-        let data = decode::<Claims>(jwt, &self.key, &self.validation).map_err(|e| match e.kind() {
-            jsonwebtoken::errors::ErrorKind::ExpiredSignature => StsError::ExpiredToken,
-            _ => StsError::InvalidIdentityToken(format!("token verification failed: {e}")),
+        let claims = self.verifier.verify(jwt).map_err(|e| match e {
+            VerifyErr::Expired => StsError::ExpiredToken,
+            VerifyErr::Invalid(m) => StsError::InvalidIdentityToken(m),
         })?;
-        let sub = data.claims.sub;
+        let sub = claims.get("sub").and_then(|s| s.as_str()).unwrap_or("").to_owned();
         if sub.is_empty() {
             return Err(StsError::InvalidIdentityToken("empty sub".into()));
         }
+        let act = policy::act_chain(&claims).map_err(StsError::InvalidIdentityToken)?;
+        let scopes = policy::scopes(&claims).map_err(StsError::InvalidIdentityToken)?;
+        if !act.is_empty() && scopes.is_none() {
+            return Err(StsError::AccessDenied("delegated (act) tokens must carry ofs_scope/scope".into()));
+        }
         if self.is_subject_revoked(&sub) {
             return Err(StsError::AccessDenied("subject is revoked".into()));
+        }
+        if let Some(a) = act.iter().find(|a| self.is_subject_revoked(a)) {
+            warn!(sub = %sub, act = %a, "sts: delegated actor is revoked");
+            return Err(StsError::AccessDenied("actor is revoked".into()));
         }
         let map = self
             .identities
@@ -301,11 +322,23 @@ impl Sts {
             return Err(StsError::InvalidParameter("DurationSeconds must be >= 900".into()));
         }
         let secs = secs.min(self.max_secs);
-        Ok((self.mint(&sub, map.uid, map.gid, secs), sub))
+        let pol = SessionPolicy { sub: sub.clone(), act, scopes };
+        let c = self.mint_with_policy(&sub, map.uid, map.gid, secs, Some(&pol))?;
+        info!(
+            sub = %sub,
+            act = %pol.actor(),
+            scopes = pol.scopes.as_ref().map(|s| s.len() as i64).unwrap_or(-1),
+            "sts: session issued"
+        );
+        Ok((c, sub))
     }
 
     pub fn issuer(&self) -> &str {
         &self.issuer
+    }
+
+    pub fn audience(&self) -> &str {
+        &self.audience
     }
 }
 
@@ -335,7 +368,7 @@ pub fn sts_response(sts: &Sts, params: &HashMap<String, String>) -> (u16, String
         Ok((c, sub)) => {
             let role = params.get("RoleArn").cloned().unwrap_or_default();
             let session = params.get("RoleSessionName").cloned().unwrap_or_else(|| "ofs-s3".into());
-            let aud = sts.validation.aud.as_ref().and_then(|a| a.iter().next().cloned()).unwrap_or_default();
+            let aud = sts.audience().to_owned();
             let body = format!(
                 concat!(
                     "<AssumeRoleWithWebIdentityResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\">",
@@ -402,6 +435,21 @@ impl s3s::auth::S3Auth for GatewayAuth {
 
 pub struct GatewayAccess(pub std::sync::Arc<Sts>);
 
+/// What an S3 request needs from a restricted session policy.
+pub fn request_need(op: &str, path: &s3s::path::S3Path, query: Option<&str>) -> Need {
+    let (bucket, key) = match path {
+        s3s::path::S3Path::Root => (None, None),
+        s3s::path::S3Path::Bucket { bucket } => (Some(&**bucket), None),
+        s3s::path::S3Path::Object { bucket, key } => (Some(&**bucket), Some(&**key)),
+    };
+    let prefix = query.and_then(|q| {
+        url::form_urlencoded::parse(q.as_bytes())
+            .find(|(k, _)| k == "prefix")
+            .map(|(_, v)| v.into_owned())
+    });
+    policy::need_for(op, bucket, key, prefix.as_deref())
+}
+
 #[async_trait::async_trait]
 impl s3s::access::S3Access for GatewayAccess {
     async fn check(&self, cx: &mut s3s::access::S3AccessContext<'_>) -> s3s::S3Result<()> {
@@ -411,12 +459,15 @@ impl s3s::access::S3Access for GatewayAccess {
         };
         let akid = creds.access_key.clone();
         // Re-verify (expiry / revocation may have changed mid-request).
-        if let Err(e) = self.0.verify_akid(&akid) {
-            return Err(match e {
-                SessionError::Expired => s3s::s3_error!(ExpiredToken),
-                _ => s3s::s3_error!(AccessDenied, "invalid session"),
-            });
-        }
+        let id = match self.0.verify_akid(&akid) {
+            Ok(id) => id,
+            Err(e) => {
+                return Err(match e {
+                    SessionError::Expired => s3s::s3_error!(ExpiredToken),
+                    _ => s3s::s3_error!(AccessDenied, "invalid session"),
+                })
+            }
+        };
         // The session token must accompany the key (header or presigned query).
         let token = cx
             .headers()
@@ -430,9 +481,28 @@ impl s3s::access::S3Access for GatewayAccess {
                         .map(|(_, v)| v.into_owned())
                 })
             });
-        match token {
-            Some(t) if self.0.verify_session_token(&akid, &t) => Ok(()),
-            _ => Err(s3s::s3_error!(InvalidToken, "missing or invalid session token")),
+        let Some(token) = token else {
+            return Err(s3s::s3_error!(InvalidToken, "missing or invalid session token"));
+        };
+        let pol = match self.0.session_policy(&id, &akid, &token) {
+            Ok(p) => p,
+            Err(SessionError::Revoked) => return Err(s3s::s3_error!(AccessDenied, "delegated actor revoked")),
+            Err(_) => return Err(s3s::s3_error!(InvalidToken, "missing or invalid session token")),
+        };
+        let Some(pol) = pol else { return Ok(()) };
+        let op = cx.s3_op().name();
+        let need = request_need(op, cx.s3_path(), cx.uri().query());
+        let (bucket, key) = match cx.s3_path() {
+            s3s::path::S3Path::Root => ("", ""),
+            s3s::path::S3Path::Bucket { bucket } => (&**bucket, ""),
+            s3s::path::S3Path::Object { bucket, key } => (&**bucket, &**key),
+        };
+        if pol.allows(&need) {
+            info!(sub = %pol.sub, act = %pol.actor(), op, bucket, key, "delegated request allowed");
+            Ok(())
+        } else {
+            warn!(sub = %pol.sub, act = %pol.actor(), op, bucket, key, "delegated request denied by session policy");
+            Err(s3s::s3_error!(AccessDenied, "outside the delegated session scope"))
         }
     }
 }
@@ -441,7 +511,8 @@ impl s3s::access::S3Access for GatewayAccess {
 mod tests {
     use super::*;
     use crate::config::*;
-    use jsonwebtoken::{encode, EncodingKey, Header};
+    use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+    use std::path::PathBuf;
 
     // Deterministic throwaway Ed25519 key for these unit tests only.
     const SEED: [u8; 32] = [42u8; 32];
@@ -467,7 +538,8 @@ mod tests {
                 master_key_file: "/dev/null".into(),
                 jwt_issuer: "https://issuer.example.org".into(),
                 jwt_audience: "ofs-s3".into(),
-                jwt_public_key: "/dev/null".into(),
+                jwt_public_key: Some("/dev/null".into()),
+                jwks: None,
                 jwt_algorithms: vec!["EdDSA".into()],
                 revoked_subjects_file: rev,
                 default_session_secs: 3600,
@@ -476,14 +548,22 @@ mod tests {
             identity: vec![
                 IdentityMap { subject: "agent-a".into(), uid: 2001, gid: 2001 },
                 IdentityMap { subject: "agent-root".into(), uid: 0, gid: 0 },
+                IdentityMap { subject: "human@org".into(), uid: 2005, gid: 2005 },
             ],
+            tls: None,
+            revocation: None,
+            encryption: None,
         }
     }
 
     fn sts_with(rev: Option<PathBuf>) -> (Sts, EncodingKey) {
         let enc = EncodingKey::from_ed_der(&pkcs8_der());
-        let dec = DecodingKey::from_ed_der(&ed_pub_from_priv());
-        let s = Sts::new(vec![7u8; 32], dec, vec![Algorithm::EdDSA], &cfg(rev)).unwrap();
+        let jwk = serde_json::json!({"kty": "OKP", "crv": "Ed25519", "x": B64.encode(ed_pub_from_priv())});
+        let key = crate::jws::TrustedKey::from_bytes("test", &serde_json::to_vec(&jwk).unwrap()).unwrap();
+        let c = cfg(rev.clone());
+        let v = Arc::new(JwtVerifier::new(&c.sts.jwt_issuer, &c.sts.jwt_audience, vec![Algorithm::EdDSA], Some(key), None).unwrap());
+        let r = Arc::new(Revocations::new(rev, None).unwrap());
+        let s = Sts::new(vec![7u8; 32], v, r, &c).unwrap();
         (s, enc)
     }
 
@@ -578,5 +658,49 @@ mod tests {
     fn config_refuses_root_mapping() {
         let c = cfg(None);
         assert!(c.validate().is_err());
+    }
+
+    fn jwt_claims(enc: &EncodingKey, extra: serde_json::Value) -> String {
+        let mut claims = serde_json::json!({"sub": "human@org", "exp": now() + 300, "iat": now(), "aud": "ofs-s3", "iss": "https://issuer.example.org"});
+        for (k, v) in extra.as_object().unwrap() {
+            claims[k] = v.clone();
+        }
+        encode(&Header::new(Algorithm::EdDSA), &claims, enc).unwrap()
+    }
+
+    #[test]
+    fn delegated_session_policy_is_sealed_and_revocable() {
+        let dir = std::env::temp_dir().join(format!("ofs-s3-sts-act-{}", request_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rev = dir.join("revoked");
+        let (s, enc) = sts_with(Some(rev.clone()));
+        let tok = jwt_claims(&enc, serde_json::json!({"act": {"sub": "agent:runner-7"}, "ofs_scope": ["read:b/inputs/*", "write:b/outputs/run-42/*"]}));
+        let (c, _) = s.assume_role_with_web_identity(&params(&tok)).unwrap();
+        assert!(c.session_token.starts_with(TOKEN_V2));
+        let id = s.verify_akid(&c.access_key_id).unwrap();
+        assert!(id.restricted && id.uid == 2005);
+        let p = s.session_policy(&id, &c.access_key_id, &c.session_token).unwrap().unwrap();
+        assert_eq!(p.act, vec!["agent:runner-7"]);
+        assert!(p.allows(&Need::Object { verb: policy::Verb::Read, bucket: "b".into(), key: "inputs/a".into() }));
+        assert!(!p.allows(&Need::Object { verb: policy::Verb::Write, bucket: "b".into(), key: "inputs/a".into() }));
+        // tampered policy (widened scope) fails the token MAC
+        let mut wide = p.clone();
+        wide.scopes = None;
+        let forged = format!("{TOKEN_V2}{}.{}", B64.encode(serde_json::to_vec(&wide).unwrap()), c.session_token.rsplit('.').next().unwrap());
+        assert_eq!(s.session_policy(&id, &c.access_key_id, &forged), Err(SessionError::BadMac));
+        // restricted akid with the unrestricted (v1) token form is refused
+        assert!(s.session_policy(&id, &c.access_key_id, &s.token_for(&c.access_key_id)).is_err());
+        // revoking the agent kills the agent session but not the human
+        let (human, _) = s.assume_role_with_web_identity(&params(&jwt_claims(&enc, serde_json::json!({})))).unwrap();
+        std::fs::write(&rev, "agent:runner-7\n").unwrap();
+        assert_eq!(s.session_policy(&id, &c.access_key_id, &c.session_token), Err(SessionError::Revoked));
+        assert!(matches!(s.assume_role_with_web_identity(&params(&tok)), Err(StsError::AccessDenied(_))));
+        assert!(s.verify_session_token(&human.access_key_id, &human.session_token));
+        // act without any scope is refused; malformed scopes rejected
+        let noscope = jwt_claims(&enc, serde_json::json!({"act": {"sub": "agent:x"}}));
+        assert!(matches!(s.assume_role_with_web_identity(&params(&noscope)), Err(StsError::AccessDenied(_))));
+        let bad = jwt_claims(&enc, serde_json::json!({"ofs_scope": ["read:*/x"]}));
+        assert!(matches!(s.assume_role_with_web_identity(&params(&bad)), Err(StsError::InvalidIdentityToken(_))));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

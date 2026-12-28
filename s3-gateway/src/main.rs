@@ -1,10 +1,14 @@
 //! ofs-s3-gw: OrangeFS S3/HTTP gateway (Phase 1 prototype).
 mod backend;
 mod config;
+mod enc;
 mod ffi;
+mod jws;
+mod policy;
 mod pool;
 mod s3impl;
 mod sts;
+mod trust;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Limited};
@@ -16,6 +20,7 @@ use s3s::service::S3ServiceBuilder;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
 use tracing::{error, info};
 
 fn usage() -> ! {
@@ -80,11 +85,55 @@ async fn handle_sts(sts: Arc<sts::Sts>, req: Request<Incoming>) -> Response<s3s:
         .unwrap()
 }
 
+// ring keeps the build free of cmake/NASM; rustls marks it deprecated only
+// because it lacks post-quantum key exchange.
+#[allow(deprecated)]
+fn tls_acceptor(t: &config::TlsConfig) -> anyhow::Result<TlsAcceptor> {
+    use std::os::unix::fs::PermissionsExt;
+    if std::fs::metadata(&t.key_file)?.permissions().mode() & 0o077 != 0 {
+        anyhow::bail!("TLS key file {} must not be group/world accessible (chmod 600)", t.key_file.display());
+    }
+    let certs: Vec<_> = rustls_pemfile::certs(&mut std::fs::read(&t.cert_file)?.as_slice()).collect::<Result<_, _>>()?;
+    if certs.is_empty() {
+        anyhow::bail!("no certificates in {}", t.cert_file.display());
+    }
+    let key = rustls_pemfile::private_key(&mut std::fs::read(&t.key_file)?.as_slice())?
+        .ok_or_else(|| anyhow::anyhow!("no private key in {}", t.key_file.display()))?;
+    let mut sc = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)?;
+    sc.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(TlsAcceptor::from(Arc::new(sc)))
+}
+
+fn enc_policy(cfg: &config::Config) -> anyhow::Result<Option<s3impl::EncPolicy>> {
+    let Some(e) = &cfg.encryption else { return Ok(None) };
+    let active = enc::KeyRing::load_kek_file(&e.kek_file)?;
+    let mut older = Vec::new();
+    for p in &e.previous {
+        older.push((p.kek_id.clone(), enc::KeyRing::load_kek_file(&p.kek_file)?));
+    }
+    let ring = enc::KeyRing::new(&e.kek_id, active, older).map_err(|x| anyhow::anyhow!("{x}"))?;
+    info!(kek_id = %e.kek_id, buckets = ?e.buckets, per_request = e.allow_request_header, "encrypted objects enabled (OFS-ENC-v1)");
+    Ok(Some(s3impl::EncPolicy {
+        ring: Arc::new(ring),
+        buckets: e.buckets.iter().cloned().collect(),
+        allow_request_header: e.allow_request_header,
+    }))
+}
+
 async fn run(cfg: config::Config) -> anyhow::Result<()> {
     let sts = Arc::new(sts::Sts::from_config(&cfg)?);
+    {
+        let s = sts.clone();
+        tokio::task::spawn_blocking(move || s.start_background()).await??;
+    }
+    let tls = cfg.tls.as_ref().map(tls_acceptor).transpose()?;
+    let enc = enc_policy(&cfg)?;
     let backend = Arc::new(backend::PosixBackend::new(&cfg.orangefs).await?);
     let chunk = backend.chunk_size();
-    let gw = s3impl::Gateway { backend, sts: sts.clone(), chunk };
+    let gw = s3impl::Gateway { backend, sts: sts.clone(), chunk, enc };
 
     let s3 = {
         let mut b = S3ServiceBuilder::new(gw);
@@ -96,7 +145,8 @@ async fn run(cfg: config::Config) -> anyhow::Result<()> {
     };
 
     let listener = TcpListener::bind(&cfg.listen).await?;
-    info!("ofs-s3-gw listening on http://{} (region {})", listener.local_addr()?, cfg.region);
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    info!("ofs-s3-gw listening on {scheme}://{} (region {})", listener.local_addr()?, cfg.region);
     let conn = ConnBuilder::new(TokioExecutor::new());
     let graceful = hyper_util::server::graceful::GracefulShutdown::new();
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -122,11 +172,30 @@ async fn run(cfg: config::Config) -> anyhow::Result<()> {
                 }
             }
         });
-        let c = conn.serve_connection(TokioIo::new(sock), svc).into_owned();
-        let c = graceful.watch(c);
-        tokio::spawn(async move {
-            let _ = c.await;
-        });
+        match &tls {
+            None => {
+                let c = conn.serve_connection(TokioIo::new(sock), svc).into_owned();
+                let c = graceful.watch(c);
+                tokio::spawn(async move {
+                    let _ = c.await;
+                });
+            }
+            Some(acc) => {
+                let (acc, conn, watcher) = (acc.clone(), conn.clone(), graceful.watcher());
+                tokio::spawn(async move {
+                    let stream = match tokio::time::timeout(std::time::Duration::from_secs(10), acc.accept(sock)).await {
+                        Ok(Ok(s)) => s,
+                        Ok(Err(e)) => {
+                            tracing::debug!("TLS handshake failed: {e}");
+                            return;
+                        }
+                        Err(_) => return,
+                    };
+                    let c = conn.serve_connection(TokioIo::new(stream), svc).into_owned();
+                    let _ = watcher.watch(c).await;
+                });
+            }
+        }
     }
     info!("shutting down");
     tokio::select! {

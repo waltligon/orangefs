@@ -17,12 +17,15 @@ export LD_LIBRARY_PATH=$INST/lib PVFS2TAB_FILE=$W/pvfs2tab
 cleanup() {
   [ -f $W/gw.pid ] && kill $(cat $W/gw.pid) 2>/dev/null
   [ -f $W/gw2.pid ] && kill $(cat $W/gw2.pid) 2>/dev/null
+  [ -f $W/gw3.pid ] && kill $(cat $W/gw3.pid) 2>/dev/null
+  [ -f $W/mock.pid ] && kill $(cat $W/mock.pid) 2>/dev/null
   sleep 1
   [ -f $W/server.pid ] && kill $(cat $W/server.pid) 2>/dev/null
   sleep 2
   pkill -f "$W/fs.conf" 2>/dev/null
   pkill -f "$W/gateway.toml" 2>/dev/null
   pkill -f "$W/gateway2.toml" 2>/dev/null
+  pkill -f "$W/gateway3.toml" 2>/dev/null
   sleep 1
   echo "leftover processes:"; pgrep -af "$W/" || echo "  none"
 }
@@ -114,9 +117,91 @@ sed "s/127.0.0.1:$GWPORT/127.0.0.1:$GWPORT2/" $W/gateway.toml > $W/gateway2.toml
 RUST_LOG=${RUST_LOG:-info} $GW --config $W/gateway2.toml > $W/gw2.log 2>&1 &
 echo $! > $W/gw2.pid
 for i in $(seq 1 50); do grep -q listening $W/gw2.log && break; sleep 0.2; done
-# --- suite ---
-OFS_BIN=$INST/bin OFS_MNT=$MNT WORK=$W GW_URL=http://127.0.0.1:$GWPORT GW2_URL=http://127.0.0.1:$GWPORT2 $PY $HERE/test/e2e_s3.py
-rc=$?
-echo "gateway internal errors/panics: $(cat $W/gw.log $W/gw2.log | grep -cE 'InternalError|panicked')"
+# --- hardened gateway 3: native TLS, live JWKS, signed revocation feed,
+#     delegated session policies, encrypted objects (all test-only material) ---
+GWPORT3=$((GWPORT + 2)); MOCKPORT=$((PORT + 20))
+cat > $W/openssl-ext.cnf <<EOF
+[srv]
+subjectAltName = IP:127.0.0.1, DNS:localhost
+basicConstraints = CA:FALSE
+keyUsage = digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+EOF
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj "/CN=ofs-s3 test CA" \
+  -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
+  -keyout $W/ca.key -out $W/ca.pem 2>/dev/null
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=localhost" -keyout $W/tls.key -out $W/tls.csr 2>/dev/null
+openssl x509 -req -in $W/tls.csr -CA $W/ca.pem -CAkey $W/ca.key -CAcreateserial -days 1 \
+  -extfile $W/openssl-ext.cnf -extensions srv -out $W/tls.pem 2>/dev/null
+chmod 600 $W/tls.key $W/ca.key
+for k in jwks-k1 jwks-k2 feed-signer evil; do openssl genpkey -algorithm ed25519 -out $W/$k.pem 2>/dev/null; done
+openssl pkey -in $W/feed-signer.pem -pubout -out $W/feed-signer.pub.pem
+openssl rand -hex 32 > $W/kek-a.hex; openssl rand -hex 32 > $W/kek-b.hex; chmod 600 $W/kek-a.hex $W/kek-b.hex
+$PY $HERE/test/mock-trust.py $MOCKPORT $W $W/tls.pem $W/tls.key > $W/mock.log 2>&1 &
+echo $! > $W/mock.pid
+for i in $(seq 1 50); do grep -q "mock trust up" $W/mock.log && break; sleep 0.2; done
+cat > $W/gateway3.toml <<EOF
+listen = "127.0.0.1:$GWPORT3"
+region = "us-east-1"
+
+[tls]
+cert_file = "$W/tls.pem"
+key_file = "$W/tls.key"
+
+[orangefs]
+root = "/s3"
+client_key = "$INST/etc/pvfs2-clientkey.pem"
+blocking_threads = 8
+io_chunk_bytes = 1048576
+
+[sts]
+master_key_file = "$W/master.key"
+jwt_issuer = "https://issuer.test.example.org"
+jwt_audience = "ofs-s3-gateway"
+jwt_algorithms = ["EdDSA"]
+default_session_secs = 3600
+max_session_secs = 3600
+
+[sts.jwks]
+url = "https://127.0.0.1:$MOCKPORT/jwks"
+ca_file = "$W/ca.pem"
+refresh_secs = 1
+
+[revocation]
+feed_url = "https://127.0.0.1:$MOCKPORT/.well-known/revoked-subjects"
+issuer = "https://trust.test.example.org"
+trusted_keys = ["$W/feed-signer.pub.pem"]
+ca_file = "$W/ca.pem"
+poll_secs = 1
+
+[encryption]
+kek_file = "$W/kek-a.hex"
+kek_id = "kek-a"
+previous = [{ kek_id = "kek-b", kek_file = "$W/kek-b.hex" }]
+buckets = ["enc-bucket"]
+allow_request_header = true
+
+# a human at an organization, mapped to the local test uid so the POSIX
+# CLI tools can inspect (and set directory policies on) the same files
+[[identity]]
+subject = "human@org-one.example"
+uid = $(id -u)
+gid = $(id -g)
+EOF
+RUST_LOG=${RUST_LOG:-info} $GW --config $W/gateway3.toml > $W/gw3.log 2>&1 &
+echo $! > $W/gw3.pid
+for i in $(seq 1 50); do grep -q listening $W/gw3.log && break; sleep 0.2; done
+grep listening $W/gw3.log || { echo "gateway 3 failed"; cat $W/gw3.log; exit 6; }
+# --- suites ---
+rc=0
+if [ -z "${SKIP_BASE:-}" ]; then
+  OFS_BIN=$INST/bin OFS_MNT=$MNT WORK=$W GW_URL=http://127.0.0.1:$GWPORT GW2_URL=http://127.0.0.1:$GWPORT2 $PY $HERE/test/e2e_s3.py
+  rc=$?
+fi
+OFS_BIN=$INST/bin OFS_MNT=$MNT WORK=$W GW_URL=http://127.0.0.1:$GWPORT GW3_URL=https://127.0.0.1:$GWPORT3 \
+  MOCK_URL=https://127.0.0.1:$MOCKPORT $PY $HERE/test/e2e_hardening.py
+rc2=$?
+[ $rc -eq 0 ] && rc=$rc2
+echo "gateway internal errors/panics: $(cat $W/gw.log $W/gw2.log $W/gw3.log | grep -cE 'InternalError|panicked')"
 echo "server log errors:  $(grep -ciE 'error|failed verification' $W/server.log)"
 exit $rc

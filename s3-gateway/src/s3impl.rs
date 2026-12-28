@@ -1,5 +1,6 @@
 //! s3s front end: maps S3 operations onto a StorageBackend.
 use crate::backend::{BError, ListItem, ListQuery, ObjectInfo, ObjectMeta, StorageBackend, WriteHandle};
+use crate::enc::{self, KeyRing, Sealer};
 use crate::sts::{Identity, SessionError, Sts};
 use base64::engine::general_purpose::{STANDARD as B64STD, URL_SAFE_NO_PAD as B64};
 use base64::Engine;
@@ -10,7 +11,7 @@ use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use s3s::checksum::ChecksumHasher;
 use s3s::dto::*;
 use s3s::{s3_error, S3Error, S3ErrorCode, S3Request, S3Response, S3Result, S3};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -18,6 +19,18 @@ pub struct Gateway {
     pub backend: Arc<dyn StorageBackend>,
     pub sts: Arc<Sts>,
     pub chunk: usize,
+    pub enc: Option<EncPolicy>,
+}
+
+/// Which new objects are encrypted, and the KEKs.
+pub struct EncPolicy {
+    pub ring: Arc<KeyRing>,
+    pub buckets: HashSet<String>,
+    pub allow_request_header: bool,
+}
+
+fn sse_aes256() -> ServerSideEncryption {
+    ServerSideEncryption::from_static(ServerSideEncryption::AES256)
 }
 
 fn berr(e: BError) -> S3Error {
@@ -185,6 +198,78 @@ impl Gateway {
         Ok(off)
     }
 
+    /// Same as stream_into, but seals 64 KiB plaintext chunks on the way.
+    async fn stream_into_sealed(&self, id: &Identity, wh: &WriteHandle, body: StreamingBlob, integ: &mut Integrity, sealer: &mut Sealer) -> S3Result<u64> {
+        let chunk = self.chunk;
+        let mut out: Vec<u8> = Vec::with_capacity(chunk + enc::CT_CHUNK);
+        let mut off = 0u64;
+        let mut body = body;
+        while let Some(next) = body.next().await {
+            let b: Bytes = next.map_err(|e| S3Error::with_message(S3ErrorCode::IncompleteBody, e.to_string()))?;
+            integ.update(&b);
+            sealer.push(&b, &mut out);
+            if out.len() >= chunk {
+                let n = out.len() as u64;
+                out = self.backend.write(id, wh, off, out).await.map_err(berr)?;
+                out.clear();
+                off += n;
+            }
+        }
+        sealer.finish(&mut out);
+        if !out.is_empty() {
+            let n = out.len() as u64;
+            self.backend.write(id, wh, off, out).await.map_err(berr)?;
+            off += n;
+        }
+        Ok(off)
+    }
+
+    /// KEK id a new object at bucket/key must be encrypted under (None =
+    /// plaintext).  A directory policy (user.ofs.enc.policy, nearest
+    /// ancestor) wins; then per-bucket config; then the per-request
+    /// x-amz-server-side-encryption header.  Fails closed when a policy
+    /// names a KEK this gateway does not hold.
+    async fn want_encryption(&self, id: &Identity, bucket: &str, key: &str, sse: Option<&ServerSideEncryption>) -> S3Result<Option<String>> {
+        let requested = match sse {
+            None => false,
+            Some(v) if v.as_str() == ServerSideEncryption::AES256 => true,
+            Some(v) => return Err(s3_error!(InvalidArgument, "unsupported server-side encryption {:?} (use AES256)", v.as_str())),
+        };
+        if let Some(kek) = self.backend.dir_enc_policy(id, bucket, key).await.map_err(berr)? {
+            return match &self.enc {
+                Some(p) if p.ring.has_kek(&kek) => Ok(Some(kek)),
+                _ => Err(s3_error!(AccessDenied, "directory encryption policy names KEK {:?}, which this gateway does not hold", kek)),
+            };
+        }
+        match &self.enc {
+            None if requested => Err(s3_error!(InvalidArgument, "server-side encryption is not configured on this gateway")),
+            None => Ok(None),
+            Some(p) => {
+                if requested && !p.allow_request_header && !p.buckets.contains(bucket) {
+                    return Err(s3_error!(InvalidArgument, "per-request encryption is disabled on this gateway"));
+                }
+                Ok((p.buckets.contains(bucket) || requested).then(|| p.ring.active_id().to_owned()))
+            }
+        }
+    }
+
+    fn ring(&self) -> S3Result<&Arc<KeyRing>> {
+        self.enc
+            .as_ref()
+            .map(|p| &p.ring)
+            .ok_or_else(|| s3_error!(AccessDenied, "object is encrypted and this gateway has no key-encryption key"))
+    }
+
+    /// Plaintext size + data key of an encrypted object.
+    fn open_object(&self, info: &ObjectInfo) -> S3Result<Option<(u64, enc::ObjectKey)>> {
+        let Some(hdr) = &info.enc else { return Ok(None) };
+        let (h, k) = self
+            .ring()?
+            .unwrap(hdr, &enc::oid(self.backend.fs_id(), info.handle), info.size)
+            .map_err(|e| s3_error!(InternalError, "encrypted object cannot be opened: {}", e))?;
+        Ok(Some((h.size, k)))
+    }
+
     fn meta_from(content_type: Option<String>, md: Option<Metadata>) -> ObjectMeta {
         ObjectMeta {
             content_type,
@@ -248,9 +333,14 @@ impl S3 for Gateway {
             ..Default::default()
         };
         let mut integ = Integrity::new(expected, input.checksum_algorithm.as_ref(), &headers)?;
+        let encrypt = self.want_encryption(&id, &input.bucket, &input.key, input.server_side_encryption.as_ref()).await?;
         let wh = self.backend.begin_write(&id, &input.bucket, &input.key).await.map_err(berr)?;
+        let mut sealer = encrypt.as_ref().map(|_| Sealer::new(enc::ObjectKey::generate(enc::oid(self.backend.fs_id(), wh.handle()))));
         let r = async {
-            self.stream_into(&id, &wh, body, &mut integ).await?;
+            match sealer.as_mut() {
+                Some(s) => self.stream_into_sealed(&id, &wh, body, &mut integ, s).await?,
+                None => self.stream_into(&id, &wh, body, &mut integ).await?,
+            };
             integ.finish(trailers, input.content_md5.as_deref())
         }
         .await;
@@ -262,12 +352,17 @@ impl S3 for Gateway {
             }
         };
         let meta = Self::meta_from(input.content_type.map(|c| c.to_string()), input.metadata);
+        let enc_hdr = match (&sealer, &self.enc, &encrypt) {
+            (Some(s), Some(p), Some(kek)) => Some(p.ring.wrap_with(kek, &s.key, s.plain_len()).map_err(|e| s3_error!(InternalError, "{}", e))?),
+            _ => None,
+        };
         self.backend
-            .commit_object(&id, wh, &input.bucket, &input.key, &md5, &meta)
+            .commit_object(&id, wh, &input.bucket, &input.key, &md5, &meta, enc_hdr)
             .await
             .map_err(berr)?;
         Ok(S3Response::new(PutObjectOutput {
             e_tag: Some(ETag::Strong(md5)),
+            server_side_encryption: encrypt.is_some().then(sse_aes256),
             checksum_crc32: ck.checksum_crc32,
             checksum_crc32c: ck.checksum_crc32c,
             checksum_sha1: ck.checksum_sha1,
@@ -281,7 +376,8 @@ impl S3 for Gateway {
         let id = self.identity(&req)?;
         let input = req.input;
         let info = self.backend.stat_object(&id, &input.bucket, &input.key).await.map_err(berr)?;
-        let size = info.size;
+        let opened = self.open_object(&info)?;
+        let size = opened.as_ref().map(|o| o.0).unwrap_or(info.size);
         let (start, end, content_range) = match &input.range {
             None => (0, size, None),
             Some(r) => {
@@ -294,6 +390,49 @@ impl S3 for Gateway {
         // the channel bound gives back-pressure from slow HTTP clients.
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(2);
         let (backend, chunk, info2, id2) = (self.backend.clone(), self.chunk, info.clone(), id.clone());
+        let encrypted = opened.is_some();
+        if let Some((psize, key)) = opened {
+            // Only the 64 KiB chunks overlapping [start, end) are read and opened.
+            tokio::spawn(async move {
+                let (mut pos, ct_end, mut idx) = enc::ct_range(start, end, psize);
+                let step = ((chunk / enc::CT_CHUNK).max(1) * enc::CT_CHUNK) as u64;
+                let mut skip = (start - idx * enc::CHUNK as u64) as usize;
+                let mut left = (end - start) as usize;
+                while pos < ct_end && left > 0 {
+                    let n = step.min(ct_end - pos) as usize;
+                    let b = match backend.read(&id2, &info2, pos, n).await {
+                        Ok(b) if b.len() == n => b,
+                        Ok(_) => {
+                            let _ = tx.send(Err(std::io::Error::other("encrypted object shrank while reading"))).await;
+                            return;
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(std::io::Error::other(format!("{e:?}")))).await;
+                            return;
+                        }
+                    };
+                    let mut plain = Vec::with_capacity(n);
+                    for ct in b.chunks(enc::CT_CHUNK) {
+                        match key.open_chunk(idx, ct) {
+                            Ok(p) => plain.extend(p),
+                            Err(e) => {
+                                let _ = tx.send(Err(std::io::Error::other(e.0))).await;
+                                return;
+                            }
+                        }
+                        idx += 1;
+                    }
+                    let from = skip.min(plain.len());
+                    let to = (from + left).min(plain.len());
+                    skip = 0;
+                    left -= to - from;
+                    pos += n as u64;
+                    if tx.send(Ok(Bytes::from(plain).slice(from..to))).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        } else {
         tokio::spawn(async move {
             let mut pos = start;
             while pos < end {
@@ -316,11 +455,13 @@ impl S3 for Gateway {
                 }
             }
         });
+        }
         let body = StreamingBlob::wrap(tokio_stream::wrappers::ReceiverStream::new(rx));
         Ok(S3Response::new(GetObjectOutput {
             body: Some(body),
             content_length: Some((end - start) as i64),
             content_range,
+            server_side_encryption: encrypted.then(sse_aes256),
             accept_ranges: Some("bytes".into()),
             last_modified: Some(ts(info.mtime)),
             e_tag: Some(etag_of(&info)),
@@ -334,8 +475,10 @@ impl S3 for Gateway {
         let id = self.identity(&req)?;
         let input = req.input;
         let info = self.backend.stat_object(&id, &input.bucket, &input.key).await.map_err(berr)?;
+        let opened = self.open_object(&info)?;
         Ok(S3Response::new(HeadObjectOutput {
-            content_length: Some(info.size as i64),
+            content_length: Some(opened.as_ref().map(|o| o.0).unwrap_or(info.size) as i64),
+            server_side_encryption: opened.is_some().then(sse_aes256),
             accept_ranges: Some("bytes".into()),
             last_modified: Some(ts(info.mtime)),
             e_tag: Some(etag_of(&info)),
@@ -371,6 +514,7 @@ impl S3 for Gateway {
             delimiter: input.delimiter.clone().filter(|d| !d.is_empty()),
             start_after,
             max_keys,
+            enc_sizes: self.enc.is_some(),
         };
         let page = self.backend.list(&id, &input.bucket, &q).await.map_err(berr)?;
         let url = input.encoding_type.as_ref().is_some_and(|e| e.as_str() == "url");
@@ -422,8 +566,11 @@ impl S3 for Gateway {
             }
         }
         let meta = Self::meta_from(input.content_type.map(|c| c.to_string()), input.metadata);
-        let up = self.backend.create_upload(&id, &input.bucket, &input.key, &meta).await.map_err(berr)?;
+        let encrypt = self.want_encryption(&id, &input.bucket, &input.key, input.server_side_encryption.as_ref()).await?;
+        let sse = encrypt.is_some().then(sse_aes256);
+        let up = self.backend.create_upload(&id, &input.bucket, &input.key, &meta, encrypt).await.map_err(berr)?;
         Ok(S3Response::new(CreateMultipartUploadOutput {
+            server_side_encryption: sse,
             bucket: Some(input.bucket),
             key: Some(input.key),
             upload_id: Some(up),
@@ -451,8 +598,19 @@ impl S3 for Gateway {
             .begin_part(&id, &input.bucket, &input.key, &input.upload_id, input.part_number)
             .await
             .map_err(berr)?;
+        // Parts of an encrypted upload are sealed at rest under their own DEK.
+        let part_kek = wh.encrypted_upload().map(str::to_owned);
+        let mut sealer = if part_kek.is_some() {
+            self.ring()?;
+            Some(Sealer::new(enc::ObjectKey::generate(enc::oid(self.backend.fs_id(), wh.handle()))))
+        } else {
+            None
+        };
         let r = async {
-            self.stream_into(&id, &wh, body, &mut integ).await?;
+            match sealer.as_mut() {
+                Some(s) => self.stream_into_sealed(&id, &wh, body, &mut integ, s).await?,
+                None => self.stream_into(&id, &wh, body, &mut integ).await?,
+            };
             integ.finish(trailers, input.content_md5.as_deref())
         }
         .await;
@@ -463,7 +621,11 @@ impl S3 for Gateway {
                 return Err(e);
             }
         };
-        self.backend.commit_part(&id, wh, &md5).await.map_err(berr)?;
+        let enc_hdr = match (&sealer, &self.enc, &part_kek) {
+            (Some(s), Some(p), Some(kek)) => Some(p.ring.wrap_with(kek, &s.key, s.plain_len()).map_err(|e| s3_error!(InternalError, "{}", e))?),
+            _ => None,
+        };
+        self.backend.commit_part(&id, wh, &md5, enc_hdr).await.map_err(berr)?;
         Ok(S3Response::new(UploadPartOutput {
             e_tag: Some(ETag::Strong(md5)),
             checksum_crc32: ck.checksum_crc32,
@@ -494,7 +656,7 @@ impl S3 for Gateway {
             .collect::<S3Result<_>>()?;
         let etag = self
             .backend
-            .complete_upload(&id, &input.bucket, &input.key, &input.upload_id, &parts)
+            .complete_upload(&id, &input.bucket, &input.key, &input.upload_id, &parts, self.enc.as_ref().map(|p| p.ring.clone()))
             .await
             .map_err(berr)?;
         Ok(S3Response::new(CompleteMultipartUploadOutput {
