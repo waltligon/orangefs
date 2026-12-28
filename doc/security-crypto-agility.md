@@ -57,7 +57,10 @@ Existing configurations keep working unchanged.  Giving `TrustStore` and
 the older name with *different* paths is a configuration error; the same
 path is fine.  In pki mode `KeyStore` keeps its separate meaning (the
 per-server capability keys, see below), so `TrustStore` there sets only
-the CA certificate.
+the CA certificates.  In pki mode the file may hold one or more PEM CA
+certificates (a bundle, e.g. the current and the next CA during a CA
+rotation); every certificate must be a CA certificate and the whole file
+must parse, otherwise the server does not start (and a reload is refused).
 
 `CryptoProfile` presets:
 
@@ -89,6 +92,8 @@ mode, replaces the security trust state without a restart:
 
 * the TrustStore (key mode) or per-server KeyStore (pki mode) is loaded
   into a new key ring;
+* in pki mode the CA bundle (`TrustStore` / `CAFile`) is re-read into a new
+  X.509 trust store (see "pki mode: CA certificate reload" below);
 * `RevokedKeyIDs`, `AdminIssuers`, `CryptoProfile`, `AllowedAlgorithms`
   and `LegacyCryptoCompat` take their new values.
 
@@ -123,8 +128,8 @@ logs one summary line, for example:
 
 or `Security: reload FAILED (...); keeping the previous trust store ...`.
 
-These still need a restart: `ServerKey` and `SigningAlgorithm`, the CA
-certificate in pki mode, and adding or removing the per-server KeyStore
+These still need a restart: `ServerKey` and `SigningAlgorithm`,
+`CAKeyFile`, `LDAP` settings, and adding or removing the per-server KeyStore
 in pki mode.  SIGHUP also still reopens the log file and reloads the
 settings it reloaded before (event logging, TurnOffTimeouts, root squash,
 read-only and trusted-network settings).
@@ -253,6 +258,43 @@ uid 0 from an issuer that is not an administrator never gets the
 administrator bit and is squashed to uid/gid 65534 when the credential is
 mapped, in both key and certificate mode.  Squash events are logged
 (rate limited).
+
+### pki mode: CA certificate reload
+
+On SIGHUP a pki-mode server parses the CA bundle named by `TrustStore` (or
+`CAFile`) into a new X.509 store before anything changes.  The reload is
+refused, with the previous CA store, key ring and policy kept active, when
+the file is missing or unreadable, empty, holds no PEM certificate, has a
+corrupt or truncated PEM block anywhere, or contains a certificate that is
+not a CA.  Two more checks protect the server's own keys:
+
+* without a per-server KeyStore, servers sign capabilities with the CA
+  key, so the new bundle must still contain that CA (changing it needs a
+  KeyStore or a restart);
+* with `CAKeyFile`, the new bundle must contain the CA that key belongs to.
+
+The live store is reference counted: certificate verification takes a
+reference, so a verify that started against the old store finishes against
+it, and the old store is freed with its last reference.  If the set of CA
+certificates changed (compared order-insensitively), the certificate cache
+and the credential cache are purged completely, because a cache hit skips
+certificate verification; a user certificate from a removed CA is then
+rejected on its very next request.  The CA certificate is re-cached as the
+root mapping used at file system creation.  Each reload logs, before the
+usual summary line, for example:
+
+    Security: reload: CA TrustStore /etc/orangefs/ca.pem: 1 CA certificate, changed;
+    purged 21 cached certificates/credentials
+
+An unchanged bundle ("unchanged; purged 0") purges nothing.  Capabilities
+are signed by the servers, not by users, so they are not purged on a CA
+change; a capability already issued to a user of a removed CA stays valid
+until it expires (at most `CapabilityTimeoutSecs` plus 300 s), but that
+user cannot obtain a new one.
+
+A zero-downtime CA rotation is therefore: add the new CA to the bundle and
+SIGHUP every server, re-issue user certificates from the new CA, then drop
+the old CA from the bundle and SIGHUP again.
 
 ## Revocation and the security caches
 
