@@ -12,6 +12,8 @@
 #ifndef __SRC_PROTO_ENDECODE_FUNCS_H
 #define __SRC_PROTO_ENDECODE_FUNCS_H
 
+#include <string.h>
+
 #include "src/io/bmi/bmi-byteswap.h"
 #include <stdint.h>
 #ifdef WIN32
@@ -189,9 +191,41 @@ static inline int PINT_decode_room(const char *p, uint64_t need)
     return ((uint64_t)(PINT_decode_limit - p) >= need);
 }
 
+/* Save and restore the decode bound around a (possibly nested) decode.
+ * push records the current limit and error flag, then installs limit
+ * (the end of the buffer about to be decoded) with a clear error flag;
+ * pop restores the outer limit and error flag exactly and returns the
+ * error flag of the inner decode.  A nested decode therefore never clears
+ * or widens the bound of the decode it is nested in. */
+typedef struct
+{
+    const char *limit;
+    int error;
+} PINT_decode_bound_save;
+
+static inline void PINT_decode_bound_push(PINT_decode_bound_save *saved,
+                                          const char *limit)
+{
+    saved->limit = PINT_decode_limit;
+    saved->error = PINT_decode_error;
+    PINT_decode_limit = limit;
+    PINT_decode_error = 0;
+}
+
+static inline int PINT_decode_bound_pop(const PINT_decode_bound_save *saved)
+{
+    int inner = PINT_decode_error;
+    PINT_decode_limit = saved->limit;
+    PINT_decode_error = saved->error;
+    return inner;
+}
+
 /* bounded version of decode_string; same wire format.  Returns 0 on
  * success; on failure points *pbuf at an empty string, sets
- * PINT_decode_error and returns -1 without advancing *pptr. */
+ * PINT_decode_error and returns -1 without advancing *pptr.  A string
+ * whose length field does not match its contents (an embedded NUL before
+ * the terminator) is rejected, so a decoded string can never be shorter
+ * than the bytes a signature or comparison covered. */
 static inline int PINT_decode_string_bounded(char **pptr, char **pbuf,
                                              uint32_t maxlen)
 {
@@ -212,6 +246,8 @@ static inline int PINT_decode_string_bounded(char **pptr, char **pbuf,
     else
     {
         if ((*pptr)[4 + len] != '\0')
+            goto bad;
+        if (memchr(*(pptr) + 4, '\0', len) != NULL)
             goto bad;
         *pbuf = *(pptr) + 4;
     }

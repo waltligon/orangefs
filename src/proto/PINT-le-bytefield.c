@@ -717,12 +717,13 @@ static int lebf_decode_req(
     char *ptr = input_buffer;
     char **p = &ptr;
     struct PVFS_server_req *req = &target_msg->stub_dec.req;
+    PINT_decode_bound_save saved_bound;
 
     target_msg->buffer = req;
 
     /* bound the security-structure decoders to this message */
-    PINT_decode_limit = (const char *) input_buffer + input_size;
-    PINT_decode_error = 0;
+    PINT_decode_bound_push(&saved_bound,
+                           (const char *) input_buffer + input_size);
 
     /* decode generic part of request (enough to get op number) */
     decode_PVFS_server_req(p, req);
@@ -827,7 +828,7 @@ static int lebf_decode_req(
     }
 
   out:
-    PINT_decode_limit = NULL;
+    PINT_decode_bound_pop(&saved_bound);
     return(ret);
 }
 
@@ -847,12 +848,13 @@ static int lebf_decode_resp(
     char *ptr = input_buffer;
     char **p = &ptr;
     struct PVFS_server_resp *resp = &target_msg->stub_dec.resp;
+    PINT_decode_bound_save saved_bound;
 
     target_msg->buffer = resp;
 
     /* bound the security-structure decoders to this message */
-    PINT_decode_limit = (const char *) input_buffer + input_size;
-    PINT_decode_error = 0;
+    PINT_decode_bound_push(&saved_bound,
+                           (const char *) input_buffer + input_size);
 
     /* decode generic part of response (including op number) */
     decode_PVFS_server_resp(p, resp);
@@ -943,7 +945,7 @@ static int lebf_decode_resp(
     }
 
   out:
-    PINT_decode_limit = NULL;
+    PINT_decode_bound_pop(&saved_bound);
     return(ret);
 }
 

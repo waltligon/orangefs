@@ -369,13 +369,14 @@ int PVFS_util_gen_credential(const char *user, const char *group,
             {
                 char *ptr = buf;
                 PVFS_credential tmp;
+                PINT_decode_bound_save saved_bound;
+                int decode_err;
 
                 /* bound the decode to the bytes actually read */
-                PINT_decode_limit = buf + total;
-                PINT_decode_error = 0;
+                PINT_decode_bound_push(&saved_bound, buf + total);
                 decode_PVFS_credential(&ptr, &tmp);
-                PINT_decode_limit = NULL;
-                if (PINT_decode_error)
+                decode_err = PINT_decode_bound_pop(&saved_bound);
+                if (decode_err)
                 {
                     gossip_err("Error: malformed credential from "
                                "pvfs2-gencred\n");
