@@ -41,13 +41,19 @@ trusted_keys = ["/etc/ofs-s3-gw/feed-signer.pub.pem"]
 poll_secs = 30
 
 # Optional encrypted objects (OFS-ENC-v1).  Directories may also opt in with
-#   user.ofs.enc.policy = "OFSENCPOL1;v=1;alg=A256GCM;cs=65536;kek=<kek_id>"
+#   user.ofs.enc.policy = "OFSENCPOL1;v=1;alg=A256GCM;kek=<kek_id>"         (cs from stripe)
+#   user.ofs.enc.policy = "OFSENCPOL1;v=1;alg=A256GCM;cs=262128;kek=<kek_id>" (explicit cs)
+# Chunks default to cs = strip_size - 16 (user.pvfs2.dist_params, default 65536),
+# so each on-disk chunk is exactly one stripe.
 [encryption]
 kek_file = "/etc/ofs-s3-gw/kek-2026.hex"         # 32 random bytes, hex, mode 0600
 kek_id = "kek-2026"
 # previous = [{ kek_id = "kek-2025", kek_file = "/etc/ofs-s3-gw/kek-2025.hex" }]
 buckets = []                                     # buckets always encrypted
 allow_request_header = true                      # x-amz-server-side-encryption: AES256
+# chunk_size = 65520                             # fixed cs for bucket/request encryption (default: from stripe)
+# max_chunk_size = 1048576                       # on-disk chunk cap, 4096..16777216 (default 1 MiB);
+#                                                # raise for sequential HPC/AI, lower for random I/O
 
 # federated subject -> OrangeFS identity (uid/gid 0 are refused)
 [[identity]]

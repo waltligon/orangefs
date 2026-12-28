@@ -275,13 +275,27 @@ static PVFS_sys_attr mkattr(uint32_t uid, uint32_t gid, uint32_t mode)
     return a;
 }
 
+/* strip_size 0: the parent directory's distribution (or the fs default);
+ * otherwise simple_stripe with that strip size, so a file staged in a
+ * scratch directory gets the layout of the directory it is renamed into. */
 int ofs_create(const void *cred, int32_t fs, uint64_t parent, const char *name,
-               uint32_t uid, uint32_t gid, uint32_t mode, uint64_t *out)
+               uint32_t uid, uint32_t gid, uint32_t mode, uint64_t strip_size, uint64_t *out)
 {
     PVFS_sysresp_create resp;
+    PVFS_sys_dist *dist = NULL;
     memset(&resp, 0, sizeof(resp));
+    if (strip_size > 0) {
+        PVFS_size ss = (PVFS_size) strip_size;
+        dist = PVFS_sys_dist_lookup("simple_stripe");
+        if (!dist) return EINVAL;
+        if (PVFS_sys_dist_setparam(dist, "strip_size", &ss) < 0) {
+            PVFS_sys_dist_free(dist);
+            return EINVAL;
+        }
+    }
     int ret = PVFS_sys_create((char *) name, mkref(fs, parent), mkattr(uid, gid, mode),
-                              (const PVFS_credential *) cred, NULL, &resp, NULL, NULL);
+                              (const PVFS_credential *) cred, dist, &resp, NULL, NULL);
+    if (dist) PVFS_sys_dist_free(dist);
     if (ret < 0) return to_errno(ret);
     *out = resp.ref.handle;
     return 0;

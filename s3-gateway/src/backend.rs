@@ -83,16 +83,16 @@ pub struct WriteHandle {
     pub(crate) dir: u64,
     pub(crate) name: String,
     pub(crate) handle: u64,
-    /// KEK id when this is a part of an encrypted multipart upload
-    pub(crate) enc: Option<String>,
+    /// KEK id + chunk size when this is a part of an encrypted multipart upload
+    pub(crate) enc: Option<enc::EncChoice>,
 }
 
 impl WriteHandle {
     pub fn handle(&self) -> u64 {
         self.handle
     }
-    pub fn encrypted_upload(&self) -> Option<&str> {
-        self.enc.as_deref()
+    pub fn encrypted_upload(&self) -> Option<&enc::EncChoice> {
+        self.enc.as_ref()
     }
 }
 
@@ -145,10 +145,10 @@ pub trait StorageBackend: Send + Sync + 'static {
     async fn make_dir_marker(&self, id: &Identity, bucket: &str, key: &str) -> BResult<()>;
     async fn delete_object(&self, id: &Identity, bucket: &str, key: &str) -> BResult<()>;
     async fn list(&self, id: &Identity, bucket: &str, q: &ListQuery) -> BResult<ListPage>;
-    async fn create_upload(&self, id: &Identity, bucket: &str, key: &str, meta: &ObjectMeta, encrypt: Option<String>) -> BResult<String>;
-    /// KEK id from the nearest user.ofs.enc.policy on bucket/key's parent
-    /// directories (None = no directory policy).  Invalid policies fail closed.
-    async fn dir_enc_policy(&self, id: &Identity, bucket: &str, key: &str) -> BResult<Option<String>>;
+    async fn create_upload(&self, id: &Identity, bucket: &str, key: &str, meta: &ObjectMeta, encrypt: Option<enc::EncChoice>) -> BResult<String>;
+    /// Nearest user.ofs.enc.policy and strip_size on bucket/key's parent
+    /// directories.  Invalid policies fail closed.
+    async fn enc_target(&self, id: &Identity, bucket: &str, key: &str) -> BResult<enc::EncTarget>;
     async fn begin_part(&self, id: &Identity, bucket: &str, key: &str, upload_id: &str, part: i32) -> BResult<WriteHandle>;
     async fn commit_part(&self, id: &Identity, h: WriteHandle, etag: &str, enc_hdr: Option<Vec<u8>>) -> BResult<()>;
     async fn complete_upload(&self, id: &Identity, bucket: &str, key: &str, upload_id: &str, parts: &[(i32, String)], ring: Option<Arc<KeyRing>>) -> BResult<String>;
@@ -234,6 +234,9 @@ struct UploadRecord {
     /// KEK id of an encrypted upload
     #[serde(default, skip_serializing_if = "Option::is_none")]
     enc: Option<String>,
+    /// plaintext chunk size of an encrypted upload (absent = legacy 65536)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cs: Option<usize>,
 }
 
 impl Inner {
@@ -304,7 +307,7 @@ impl Inner {
     }
 
     /// Directory encryption policy of one directory (fail closed if invalid).
-    fn dir_policy(&self, c: &Cred, h: u64) -> BResult<Option<String>> {
+    fn dir_policy(&self, c: &Cred, h: u64) -> BResult<Option<enc::DirPolicy>> {
         match ffi::getxattr(c, self.fs, h, X_ENC_POLICY).map_err(map_errno)? {
             None => Ok(None),
             Some(v) => enc::parse_dir_policy(&v)
@@ -313,35 +316,72 @@ impl Inner {
         }
     }
 
-    /// Copies the parent's policy onto a directory the gateway just created,
-    /// so POSIX clients see the same policy boundary.
+    /// strip_size of a directory's distribution (a layout hint: unreadable
+    /// or malformed values are ignored, never fatal).
+    fn dir_stripe(&self, c: &Cred, h: u64) -> Option<u64> {
+        ffi::getxattr(c, self.fs, h, enc::XATTR_DIST_PARAMS).ok().flatten().and_then(|v| enc::parse_strip_size(&v))
+    }
+
+    /// Copies the parent's policy (and stripe hint, when OrangeFS did not
+    /// already) onto a directory the gateway just created, so POSIX clients
+    /// see the same policy boundary and new files keep the same layout.
     fn inherit_policy(&self, c: &Cred, parent: u64, child: u64) -> BResult<()> {
         if let Some(v) = ffi::getxattr(c, self.fs, parent, X_ENC_POLICY).map_err(map_errno)? {
             if ffi::getxattr(c, self.fs, child, X_ENC_POLICY).map_err(map_errno)?.is_none() {
                 ffi::setxattr(c, self.fs, child, X_ENC_POLICY, &v).map_err(map_errno)?;
             }
         }
+        if let Ok(Some(v)) = ffi::getxattr(c, self.fs, parent, enc::XATTR_DIST_PARAMS) {
+            if matches!(ffi::getxattr(c, self.fs, child, enc::XATTR_DIST_PARAMS), Ok(None)) {
+                if let Err(e) = ffi::setxattr(c, self.fs, child, enc::XATTR_DIST_PARAMS, &v) {
+                    tracing::debug!(errno = ?e, "could not copy dist_params to new directory");
+                }
+            }
+        }
         Ok(())
     }
 
-    /// Nearest-ancestor policy for an object key (bucket dir included).
-    fn policy_for(&self, c: &Cred, bucket: &str, key: &str) -> BResult<Option<String>> {
-        let b = self.bucket(c, bucket)?;
+    /// Nearest-ancestor strip_size hint for an object key: staged files are
+    /// created with it so the renamed object has its directory's layout.
+    fn stripe_for(&self, c: &Cred, b: u64, key: &str) -> BResult<Option<u64>> {
         let (segs, _) = key_segments(key)?;
-        let mut found = self.dir_policy(c, b)?;
+        let mut found = self.dir_stripe(c, b);
         let mut cur = b;
         for s in &segs[..segs.len().saturating_sub(1)] {
             match self.child(c, cur, s)? {
                 Some((h, st)) if st.kind == T_DIR => {
                     cur = h;
-                    if let Some(p) = self.dir_policy(c, h)? {
-                        found = Some(p);
+                    if let Some(v) = self.dir_stripe(c, h) {
+                        found = Some(v);
                     }
                 }
                 _ => break,
             }
         }
         Ok(found)
+    }
+
+    /// Nearest-ancestor policy and stripe for an object key (bucket dir included).
+    fn policy_for(&self, c: &Cred, bucket: &str, key: &str) -> BResult<enc::EncTarget> {
+        let b = self.bucket(c, bucket)?;
+        let (segs, _) = key_segments(key)?;
+        let mut t = enc::EncTarget { policy: self.dir_policy(c, b)?, stripe: self.dir_stripe(c, b) };
+        let mut cur = b;
+        for s in &segs[..segs.len().saturating_sub(1)] {
+            match self.child(c, cur, s)? {
+                Some((h, st)) if st.kind == T_DIR => {
+                    cur = h;
+                    if let Some(p) = self.dir_policy(c, h)? {
+                        t.policy = Some(p);
+                    }
+                    if let Some(s) = self.dir_stripe(c, h) {
+                        t.stripe = Some(s);
+                    }
+                }
+                _ => break,
+            }
+        }
+        Ok(t)
     }
 
     fn ensure_dir(&self, c: &Cred, parent: u64, name: &str, mode: u32) -> BResult<u64> {
@@ -732,12 +772,13 @@ impl StorageBackend for PosixBackend {
 
     async fn begin_write(&self, id: &Identity, bucket: &str, key: &str) -> BResult<WriteHandle> {
         key_segments(key)?;
-        let bucket = bucket.to_owned();
+        let (bucket, key) = (bucket.to_owned(), key.to_owned());
         self.run(id, move |i, c| {
             let b = i.bucket(c, &bucket)?;
+            let stripe = i.stripe_for(c, b, &key)?;
             let st = i.staging(c, b)?;
             let name = format!("put-{}", rand_hex(12));
-            let h = ffi::create(c, i.fs, st, &name, 0o644).map_err(map_errno)?;
+            let h = ffi::create_striped(c, i.fs, st, &name, 0o644, stripe).map_err(map_errno)?;
             Ok(WriteHandle { dir: st, name, handle: h, enc: None })
         })
         .await
@@ -840,17 +881,22 @@ impl StorageBackend for PosixBackend {
         .await
     }
 
-    async fn dir_enc_policy(&self, id: &Identity, bucket: &str, key: &str) -> BResult<Option<String>> {
+    async fn enc_target(&self, id: &Identity, bucket: &str, key: &str) -> BResult<enc::EncTarget> {
         let (bucket, key) = (bucket.to_owned(), key.to_owned());
         self.run(id, move |i, c| i.policy_for(c, &bucket, &key)).await
     }
 
-    async fn create_upload(&self, id: &Identity, bucket: &str, key: &str, meta: &ObjectMeta, encrypt: Option<String>) -> BResult<String> {
+    async fn create_upload(&self, id: &Identity, bucket: &str, key: &str, meta: &ObjectMeta, encrypt: Option<enc::EncChoice>) -> BResult<String> {
         let (_, trailing) = key_segments(key)?;
         if trailing {
             return Err(BError::InvalidKey("multipart key cannot end with '/'".into()));
         }
-        let (bucket, rec) = (bucket.to_owned(), UploadRecord { key: key.to_owned(), meta: meta.clone(), enc: encrypt });
+        let (bucket, rec) = (bucket.to_owned(), UploadRecord {
+            key: key.to_owned(),
+            meta: meta.clone(),
+            enc: encrypt.as_ref().map(|e| e.kek.clone()),
+            cs: encrypt.as_ref().map(|e| e.cs),
+        });
         self.run(id, move |i, c| {
             let b = i.bucket(c, &bucket)?;
             let st = i.staging(c, b)?;
@@ -875,7 +921,7 @@ impl StorageBackend for PosixBackend {
                 ffi::remove(c, i.fs, up, &name).map_err(map_errno)?;
             }
             let h = ffi::create(c, i.fs, up, &name, 0o600).map_err(map_errno)?;
-            Ok(WriteHandle { dir: up, name, handle: h, enc: rec.enc })
+            Ok(WriteHandle { dir: up, name, handle: h, enc: rec.enc.map(|kek| enc::EncChoice { kek, cs: rec.cs.unwrap_or(enc::LEGACY_CHUNK) }) })
         })
         .await
     }
@@ -922,7 +968,8 @@ impl StorageBackend for PosixBackend {
                 if i.child(c, up, "assembled")?.is_some() {
                     ffi::remove(c, i.fs, up, "assembled").map_err(map_errno)?;
                 }
-                let dst = ffi::create(c, i.fs, up, "assembled", 0o644).map_err(map_errno)?;
+                let stripe = i.stripe_for(c, i.bucket(c, &b2)?, &k2)?;
+                let dst = ffi::create_striped(c, i.fs, up, "assembled", 0o644, stripe).map_err(map_errno)?;
                 let rec: UploadRecord = serde_json::from_slice(&ffi::getxattr(c, i.fs, up, X_MPU).map_err(map_errno)?.unwrap_or_default())
                     .map_err(|_| BError::NoSuchUpload)?;
                 Ok((up, srcs, dst, rec))
@@ -937,12 +984,15 @@ impl StorageBackend for PosixBackend {
             return Err(BError::Internal("encrypted upload but no KEK configured".into()));
         }
         let fsid = self.fs_id();
-        let mut sealer = if rec.enc.is_some() { Some(Sealer::new(enc::ObjectKey::generate(enc::oid(fsid, dst)))) } else { None };
+        let cs = rec.cs.unwrap_or(enc::LEGACY_CHUNK);
+        if rec.enc.is_some() && !enc::valid_cs(cs) {
+            return Err(BError::Internal(format!("upload record has invalid chunk size {cs}")));
+        }
+        let mut sealer = if rec.enc.is_some() { Some(Sealer::new(enc::ObjectKey::generate(enc::oid(fsid, dst), cs))) } else { None };
         let mut md5s = Vec::with_capacity(srcs.len() * 16);
         let mut out_off = 0u64;
-        let mut pending: Vec<u8> = Vec::with_capacity(self.chunk + enc::CT_CHUNK);
+        let mut pending: Vec<u8> = Vec::with_capacity(self.chunk + cs + enc::TAG);
         let chunk = self.chunk as u64;
-        let ct_step = (chunk / enc::CT_CHUNK as u64).max(1) * enc::CT_CHUNK as u64;
         for (h, size, etag, hdr) in &srcs {
             md5s.extend_from_slice(&hex::decode(etag).map_err(|_| BError::InvalidPart("bad stored etag".into()))?);
             let part_key = match hdr {
@@ -955,7 +1005,11 @@ impl StorageBackend for PosixBackend {
             if part_key.is_some() != rec.enc.is_some() {
                 return Err(BError::InvalidPart("part encryption does not match the upload".into()));
             }
-            let step = if part_key.is_some() { ct_step } else { chunk };
+            // whole on-disk chunks of the part's own (self-describing) size
+            let step = match &part_key {
+                Some(k) => (chunk / k.ct_chunk() as u64).max(1) * k.ct_chunk() as u64,
+                None => chunk,
+            };
             let mut done = 0u64;
             while done < *size {
                 let n = step.min(size - done);
@@ -973,9 +1027,9 @@ impl StorageBackend for PosixBackend {
                 let plain = match &part_key {
                     None => buf,
                     Some(k) => {
-                        let first = d0 / enc::CT_CHUNK as u64;
+                        let first = d0 / k.ct_chunk() as u64;
                         let mut p = Vec::with_capacity(buf.len());
-                        for (j, ct) in buf.chunks(enc::CT_CHUNK).enumerate() {
+                        for (j, ct) in buf.chunks(k.ct_chunk()).enumerate() {
                             p.extend(k.open_chunk(first + j as u64, ct).map_err(|e| BError::Internal(format!("part decrypt: {e}")))?);
                         }
                         p

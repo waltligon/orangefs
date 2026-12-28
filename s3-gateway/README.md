@@ -95,8 +95,23 @@ verbs `read` (GetObject/HeadObject), `write` (PutObject + multipart), `delete`
 
 ### Encrypted objects (OFS-ENC-v1)
 `[encryption] kek_file, kek_id, previous = [{kek_id, kek_file}], buckets,
-allow_request_header` enables 64 KiB-chunk AES-256-GCM objects:
-* chunk `i` is stored at `i * 65552` as `ciphertext || 16-byte tag`;
+allow_request_header, chunk_size, max_chunk_size` enables chunked AES-256-GCM objects:
+* plaintext chunk size `cs`; chunk `i` is stored at `i * (cs + 16)` as
+  `ciphertext || 16-byte tag`. `cs` is recorded in each object's `user.ofs.enc.hdr`, so
+  readers are self-describing and any valid `cs` (4096..16 MiB, including the earlier
+  65536) decrypts and Range-reads.
+* **Stripe-aligned chunks.** New objects default to `cs = strip_size - 16`, so each
+  on-disk chunk is exactly one OrangeFS stripe and never straddles two I/O servers: 65520
+  for the 64 KiB default stripe, 262128 for 256 KiB, 1048560 for 1 MiB. The stripe comes
+  from the nearest `user.pvfs2.dist_params` (`strip_size:<N>`) on the key's parent
+  directories (default 65536). Stripes larger than `max_chunk_size` (on-disk cap, default
+  1 MiB, allowed 4 KiB..16 MiB) are split into equal sub-chunks that divide the stripe
+  (a 4 MiB stripe gives four 1 MiB chunks). Raise the cap (4 or 16 MiB) for sequential
+  HPC/AI streaming; lower it (64 KiB) for random I/O with small Range reads. An explicit
+  `cs=` in a directory policy, or `[encryption] chunk_size` for bucket/request
+  encryption, overrides the derived value. Staged uploads and assembled multipart objects
+  are created with the destination directory's strip size, so the renamed object has its
+  directory's layout, and directories the gateway creates copy the parent's stripe hint.
   `aad = "OFS-ENC-v1" || object_id(16, LE) || i (u64 LE)`, `nonce = SHA-256(aad)[0..12]`;
   object_id on 2.10/2.11 = `fsid u32 || handle u64 || u32 0` (little endian).
 * a fresh random DEK per object (and per multipart part); only the DEK wrapped under the
@@ -104,7 +119,8 @@ allow_request_header` enables 64 KiB-chunk AES-256-GCM objects:
   in the `user.ofs.enc.hdr` xattr (JSON). Truncation, extension, chunk swaps and a header
   moved to another object are all detected.
 * Which objects are encrypted: (1) a **directory policy** — `user.ofs.enc.policy` =
-  `OFSENCPOL1;v=1;alg=A256GCM;cs=65536;kek=<kek_id>` on the bucket directory or any parent
+  `OFSENCPOL1;v=1;alg=A256GCM[;cs=<n>|auto|0];kek=<kek_id>` (`cs` omitted, `auto` or `0`
+  means derive it from the stripe) on the bucket directory or any parent
   directory of the key (nearest ancestor wins; directories the gateway creates below it
   inherit the xattr); (2) buckets listed in `buckets`; (3) a request with
   `x-amz-server-side-encryption: AES256` when `allow_request_header`. Siblings without a
@@ -166,7 +182,9 @@ s3 = boto3.client("s3", endpoint_url=GW, aws_access_key_id=c["AccessKeyId"],
 
 ## Tests
 
-* `cargo test`: OFS-ENC-v1 round trips/ranges/tamper/binding/rotation, directory policy
+* `cargo test`: OFS-ENC-v1 round trips/ranges/tamper/binding/rotation at cs 4080, 65520,
+  65536, 262128 and 1048560, the stripe-to-chunk rule (caps of 4 KiB..16 MiB, sub-chunking,
+  non-power-of-two stripes), `dist_params` parsing, chunk-size resolution, directory policy
   parsing, scope parsing and the agent sandbox, sealed delegated sessions and agent
   revocation, fail-closed feed and JWKS handling, STS mint/verify/tamper, cross-gateway verification, JWT
   expiry/aud/iss/unmapped/root/alg=none, revocation, pool bounding, key
@@ -199,7 +217,12 @@ s3 = boto3.client("s3", endpoint_url=GW, aws_access_key_id=c["AccessKeyId"],
   encrypted multipart, per-request SSE, plaintext POSIX files beside encrypted ones, and
   `user.ofs.enc.policy` boundaries (policy prefix + inherited subdirectories encrypted
   under the directory's KEK, sibling prefix and bucket root plaintext, unknown-KEK policy
-  and KEK-less gateways fail closed). `SKIP_BASE=1` runs only the hardening suite.
+  and KEK-less gateways fail closed), and stripe-aligned chunks (default cs=65520 with
+  64 KiB on-disk chunks; a `strip_size:262144` directory and a `cs=262128` policy give
+  256 KiB on-disk chunks for PUT and multipart, with the file's real stripe checked by
+  `pvfs2-viewdist`; `cs=auto` on a 1 MiB stripe; a 4 MiB stripe capped to 1 MiB
+  chunks; per-request SSE following the stripe; legacy cs=65536 objects still readable).
+  `SKIP_BASE=1` runs only the hardening suite.
 
 ## Known limits (Phase 1)
 

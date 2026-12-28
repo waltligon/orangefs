@@ -1,9 +1,13 @@
 //! Optional client-side style encrypted objects (format OFS-ENC-v1).
 //!
 //! Layout of an encrypted object's data in OrangeFS:
-//!   plaintext is split into 64 KiB chunks; chunk i is stored at offset
-//!   i * (65536 + 16) as AES-256-GCM `ciphertext || 16-byte tag` (the last
-//!   chunk may be short).  The per-chunk nonce and AAD are deterministic:
+//!   plaintext is split into chunks of `cs` bytes; chunk i is stored at offset
+//!   i * (cs + 16) as AES-256-GCM `ciphertext || 16-byte tag` (the last chunk
+//!   may be short).  The default cs is 65520, so each on-disk chunk is exactly
+//!   65536 bytes and never straddles a 64 KiB OrangeFS stripe; with stripe
+//!   auto-detection cs = on_disk - 16 where on_disk is the stripe size, or an
+//!   exact divisor of it no larger than the configured cap (default 1 MiB).
+//!   cs is recorded in every object's header, so readers are self-describing.  The per-chunk nonce and AAD are deterministic:
 //!     aad   = "OFS-ENC-v1" || object_id (16 bytes, LE) || chunk_index (u64 LE)
 //!     nonce = SHA-256(aad)[0..12]
 //!   object_id on 2.10/2.11 = fsid (u32 LE) || handle (u64 LE) || u32 0, so the
@@ -31,13 +35,28 @@ pub const XATTR: &str = "user.ofs.enc.hdr";
 /// Directory encryption policy; objects created below a directory carrying
 /// it (nearest ancestor wins) are encrypted under its KEK.  New
 /// subdirectories inherit it.  Format:
-///   OFSENCPOL1;v=1;alg=A256GCM;cs=65536;kek=<kek_id>
+///   OFSENCPOL1;v=1;alg=A256GCM[;cs=<n>|auto|0];kek=<kek_id>
+/// (cs omitted / auto / 0 = derive from the directory's stripe size).
 pub const XATTR_POLICY: &str = "user.ofs.enc.policy";
 pub const LABEL: &[u8] = b"OFS-ENC-v1";
 pub const WRAP_LABEL: &[u8] = b"OFS-ENC-v1-wrap";
-pub const CHUNK: usize = 64 * 1024;
 pub const TAG: usize = 16;
-pub const CT_CHUNK: usize = CHUNK + TAG;
+/// Default plaintext chunk: 64 KiB on disk including the tag.
+pub const DEFAULT_CHUNK: usize = 65536 - TAG;
+/// Valid plaintext chunk sizes (readers accept any of these).
+/// 4080 = smallest stripe-derived chunk (4 KiB on disk); explicit cs values
+/// in policies are documented as 4096..=16 MiB but 4080 is accepted too.
+pub const MIN_CS: usize = 4096 - TAG;
+pub const MAX_CS: usize = 16 * 1024 * 1024;
+/// On-disk chunk bounds for stripe-derived chunk sizes.
+pub const MIN_ON_DISK_CHUNK: u64 = 4096;
+pub const DEFAULT_MAX_ON_DISK_CHUNK: u64 = 1024 * 1024;
+pub const MAX_ON_DISK_CEILING: u64 = 16 * 1024 * 1024;
+/// OrangeFS default simple_stripe strip size.
+pub const DEFAULT_STRIPE: u64 = 65536;
+const FALLBACK_ON_DISK: u64 = 65536;
+/// Divisor search bound for large non-power-of-two stripes.
+const MAX_DIVISOR_SEARCH: u64 = 4096;
 pub const ALG: &str = "AES-256-GCM";
 
 pub type Oid = [u8; 16];
@@ -78,11 +97,54 @@ pub fn chunk_nonce(oid: &Oid, idx: u64) -> [u8; 12] {
     n
 }
 
-/// Stored (ciphertext) length of a plaintext of `size` bytes.
-pub fn ct_len(size: u64) -> u64 {
-    let full = size / CHUNK as u64;
-    let rem = size % CHUNK as u64;
-    full * CT_CHUNK as u64 + if rem > 0 { rem + TAG as u64 } else { 0 }
+pub fn valid_cs(cs: usize) -> bool {
+    (MIN_CS..=MAX_CS).contains(&cs)
+}
+
+/// Plaintext chunk size whose on-disk chunk (cs + 16) sits strictly inside
+/// one stripe: the stripe itself when it is <= `max_on_disk`, otherwise the
+/// smallest exact sub-division of the stripe that fits under the cap (so a
+/// chunk never crosses an I/O server boundary and read amplification and
+/// buffers stay bounded).  `max_on_disk` is clamped to [4 KiB, 16 MiB].
+pub fn stripe_to_plaintext_chunk(stripe_size: u64, max_on_disk: u64) -> usize {
+    let max = max_on_disk.clamp(MIN_ON_DISK_CHUNK, MAX_ON_DISK_CEILING);
+    let on_disk = if stripe_size < MIN_ON_DISK_CHUNK {
+        FALLBACK_ON_DISK
+    } else if stripe_size <= max {
+        stripe_size
+    } else if stripe_size.is_multiple_of(max) {
+        max
+    } else {
+        let start = stripe_size.div_ceil(max);
+        (start..start.saturating_add(MAX_DIVISOR_SEARCH))
+            .find(|k| stripe_size.is_multiple_of(*k) && stripe_size / k >= MIN_ON_DISK_CHUNK)
+            .map(|k| stripe_size / k)
+            .unwrap_or(FALLBACK_ON_DISK)
+    };
+    let cs = (on_disk as usize).saturating_sub(TAG);
+    if valid_cs(cs) {
+        cs
+    } else {
+        DEFAULT_CHUNK
+    }
+}
+
+/// strip_size from a `user.pvfs2.dist_params` value ("strip_size:262144",
+/// possibly with other comma/semicolon/space separated parameters).
+pub fn parse_strip_size(v: &[u8]) -> Option<u64> {
+    let s = String::from_utf8_lossy(v);
+    s.split(|c: char| c == ',' || c == ';' || c == '\0' || c.is_whitespace())
+        .filter_map(|tok| tok.strip_prefix("strip_size:").or_else(|| tok.strip_prefix("strip_size=")))
+        .find_map(|n| n.trim().parse::<u64>().ok())
+        .filter(|n| *n > 0)
+}
+
+/// Stored (ciphertext) length of a plaintext of `size` bytes in `cs` chunks.
+pub fn ct_len(size: u64, cs: usize) -> u64 {
+    let cs = cs as u64;
+    let full = size / cs;
+    let rem = size % cs;
+    full * (cs + TAG as u64) + if rem > 0 { rem + TAG as u64 } else { 0 }
 }
 
 /// Per-object data key, bound to the object id.
@@ -90,6 +152,8 @@ pub struct ObjectKey {
     cipher: Aes256Gcm,
     dek: [u8; 32],
     pub oid: Oid,
+    /// plaintext chunk size
+    pub cs: usize,
 }
 
 impl Drop for ObjectKey {
@@ -99,18 +163,24 @@ impl Drop for ObjectKey {
 }
 
 impl ObjectKey {
-    pub fn generate(oid: Oid) -> ObjectKey {
+    pub fn generate(oid: Oid, cs: usize) -> ObjectKey {
+        assert!(valid_cs(cs), "invalid chunk size {cs}");
         let mut dek = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut dek);
-        Self::from_dek(dek, oid)
+        Self::from_dek(dek, oid, cs)
     }
 
-    fn from_dek(dek: [u8; 32], oid: Oid) -> ObjectKey {
-        ObjectKey { cipher: Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&dek)), dek, oid }
+    fn from_dek(dek: [u8; 32], oid: Oid, cs: usize) -> ObjectKey {
+        ObjectKey { cipher: Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&dek)), dek, oid, cs }
+    }
+
+    /// On-disk chunk size (cs + tag).
+    pub fn ct_chunk(&self) -> usize {
+        self.cs + TAG
     }
 
     pub fn seal_chunk(&self, idx: u64, plain: &[u8]) -> Vec<u8> {
-        debug_assert!(plain.len() <= CHUNK && !plain.is_empty());
+        debug_assert!(plain.len() <= self.cs && !plain.is_empty());
         let aad = chunk_aad(&self.oid, idx);
         self.cipher
             .encrypt(Nonce::from_slice(&chunk_nonce(&self.oid, idx)), Payload { msg: plain, aad: &aad })
@@ -118,7 +188,7 @@ impl ObjectKey {
     }
 
     pub fn open_chunk(&self, idx: u64, ct: &[u8]) -> Result<Vec<u8>, EncError> {
-        if ct.len() <= TAG || ct.len() > CT_CHUNK {
+        if ct.len() <= TAG || ct.len() > self.ct_chunk() {
             return e(format!("chunk {idx}: bad ciphertext length {}", ct.len()));
         }
         let aad = chunk_aad(&self.oid, idx);
@@ -134,6 +204,7 @@ impl ObjectKey {
 pub struct Header {
     pub v: u32,
     pub alg: String,
+    /// plaintext chunk size (cs); on-disk chunk = chunk + 16
     pub chunk: u32,
     pub kek_id: String,
     /// hex object id the chunks and wrap are bound to
@@ -219,7 +290,7 @@ impl KeyRing {
         let h = Header {
             v: 1,
             alg: ALG.into(),
-            chunk: CHUNK as u32,
+            chunk: key.cs as u32,
             kek_id: kek_id.to_owned(),
             oid: hex::encode(key.oid),
             size,
@@ -236,7 +307,7 @@ impl KeyRing {
         if h.oid != hex::encode(expect_oid) {
             return e("encryption header belongs to a different object");
         }
-        if ct_len(h.size) != stored {
+        if ct_len(h.size, h.chunk as usize) != stored {
             return e(format!("stored size {stored} does not match encrypted size for {} plaintext bytes (truncated or extended)", h.size));
         }
         let Some(kek) = self.keks.get(&h.kek_id) else {
@@ -252,19 +323,52 @@ impl KeyRing {
             .decrypt(Nonce::from_slice(&iv), Payload { msg: &wrapped, aad: &aad })
             .map_err(|_| EncError("DEK unwrap failed (wrong KEK or tampered header)".into()))?;
         let dek: [u8; 32] = dek.try_into().map_err(|_| EncError("bad DEK length".into()))?;
-        Ok((h, ObjectKey::from_dek(dek, *expect_oid)))
+        let cs = h.chunk as usize;
+        Ok((h, ObjectKey::from_dek(dek, *expect_oid, cs)))
     }
+}
+
+/// Chunk size of objects written before cs was configurable.
+pub const LEGACY_CHUNK: usize = 65536;
+/// Stripe-size xattr OrangeFS keeps on directories.
+pub const XATTR_DIST_PARAMS: &str = "user.pvfs2.dist_params";
+
+/// How a new object is encrypted: KEK id and plaintext chunk size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncChoice {
+    pub kek: String,
+    pub cs: usize,
+}
+
+/// What the directories above a new object say about encryption.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EncTarget {
+    /// nearest-ancestor user.ofs.enc.policy
+    pub policy: Option<DirPolicy>,
+    /// nearest-ancestor strip_size from user.pvfs2.dist_params
+    pub stripe: Option<u64>,
+}
+
+/// Parsed user.ofs.enc.policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirPolicy {
+    pub kek: String,
+    /// explicit plaintext chunk size; None = derive from the stripe size
+    pub cs: Option<usize>,
 }
 
 /// Builds a directory policy value for `kek_id`.
 #[cfg(test)]
-pub fn dir_policy(kek_id: &str) -> String {
-    format!("OFSENCPOL1;v=1;alg=A256GCM;cs={CHUNK};kek={kek_id}")
+pub fn dir_policy(kek_id: &str, cs: Option<usize>) -> String {
+    match cs {
+        Some(c) => format!("OFSENCPOL1;v=1;alg=A256GCM;cs={c};kek={kek_id}"),
+        None => format!("OFSENCPOL1;v=1;alg=A256GCM;kek={kek_id}"),
+    }
 }
 
-/// Parses user.ofs.enc.policy; returns the KEK id.  Unknown versions,
-/// algorithms or chunk sizes are rejected (callers fail closed).
-pub fn parse_dir_policy(v: &[u8]) -> Result<String, EncError> {
+/// Parses user.ofs.enc.policy.  Unknown versions, algorithms, fields or
+/// out-of-range chunk sizes are rejected (callers fail closed).
+pub fn parse_dir_policy(v: &[u8]) -> Result<DirPolicy, EncError> {
     let s = std::str::from_utf8(v).map_err(|_| EncError("encryption policy is not UTF-8".into()))?;
     let s = s.trim_end_matches(['\0', '\n', ' ']);
     let mut it = s.split(';');
@@ -285,18 +389,27 @@ pub fn parse_dir_policy(v: &[u8]) -> Result<String, EncError> {
             return e(format!("duplicate encryption policy field {k:?}"));
         }
     }
-    if ver != Some("1") || alg != Some("A256GCM") || cs != Some("65536") {
+    if ver != Some("1") || alg != Some("A256GCM") {
         return e(format!("unsupported encryption policy parameters in {s:?}"));
     }
+    let cs = match cs {
+        None | Some("auto") | Some("0") => None,
+        Some(n) => match n.parse::<usize>() {
+            Ok(c) if valid_cs(c) => Some(c),
+            _ => return e(format!("encryption policy cs={n} outside {MIN_CS}..={MAX_CS}")),
+        },
+    };
     match kek {
-        Some(k) if !k.is_empty() && k.len() <= 128 && k.bytes().all(|b| b.is_ascii_graphic() && b != b';') => Ok(k.to_owned()),
+        Some(k) if !k.is_empty() && k.len() <= 128 && k.bytes().all(|b| b.is_ascii_graphic() && b != b';') => {
+            Ok(DirPolicy { kek: k.to_owned(), cs })
+        }
         _ => e("encryption policy needs kek=<kek_id>"),
     }
 }
 
 pub fn parse_header(hdr: &[u8]) -> Result<Header, EncError> {
     let h: Header = serde_json::from_slice(hdr).map_err(|err| EncError(format!("bad encryption header: {err}")))?;
-    if h.v != 1 || h.alg != ALG || h.chunk as usize != CHUNK {
+    if h.v != 1 || h.alg != ALG || !valid_cs(h.chunk as usize) {
         return e("unsupported encryption header version/algorithm/chunk size");
     }
     Ok(h)
@@ -312,17 +425,18 @@ pub struct Sealer {
 
 impl Sealer {
     pub fn new(key: ObjectKey) -> Sealer {
-        Sealer { key, buf: Vec::with_capacity(CHUNK), idx: 0, plain_len: 0 }
+        let cs = key.cs;
+        Sealer { key, buf: Vec::with_capacity(cs), idx: 0, plain_len: 0 }
     }
 
     /// Appends plaintext; returns the ciphertext of every chunk completed.
     pub fn push(&mut self, mut data: &[u8], out: &mut Vec<u8>) {
         self.plain_len += data.len() as u64;
         while !data.is_empty() {
-            let take = (CHUNK - self.buf.len()).min(data.len());
+            let take = (self.key.cs - self.buf.len()).min(data.len());
             self.buf.extend_from_slice(&data[..take]);
             data = &data[take..];
-            if self.buf.len() == CHUNK {
+            if self.buf.len() == self.key.cs {
                 out.extend_from_slice(&self.key.seal_chunk(self.idx, &self.buf));
                 self.idx += 1;
                 self.buf.clear();
@@ -347,11 +461,12 @@ impl Sealer {
 
 /// Ciphertext byte range [ct_start, ct_end) and first chunk index covering
 /// plaintext [start, end) of an object of `size` plaintext bytes.
-pub fn ct_range(start: u64, end: u64, size: u64) -> (u64, u64, u64) {
-    let c0 = start / CHUNK as u64;
-    let c1 = end.saturating_sub(1) / CHUNK as u64; // inclusive
-    let ct_start = c0 * CT_CHUNK as u64;
-    let ct_end = ((c1 + 1) * CT_CHUNK as u64).min(ct_len(size));
+pub fn ct_range(start: u64, end: u64, size: u64, cs: usize) -> (u64, u64, u64) {
+    let (c, ct) = (cs as u64, (cs + TAG) as u64);
+    let c0 = start / c;
+    let c1 = end.saturating_sub(1) / c; // inclusive
+    let ct_start = c0 * ct;
+    let ct_end = ((c1 + 1) * ct).min(ct_len(size, cs));
     (ct_start, ct_end, c0)
 }
 
@@ -375,75 +490,147 @@ mod tests {
     }
 
     fn open_range(k: &ObjectKey, ct: &[u8], start: u64, end: u64, size: u64) -> Vec<u8> {
-        let (cs, ce, c0) = ct_range(start, end, size);
+        let (cs, ce, c0) = ct_range(start, end, size, k.cs);
         let mut plain = Vec::new();
-        for (i, c) in ct[cs as usize..ce as usize].chunks(CT_CHUNK).enumerate() {
+        for (i, c) in ct[cs as usize..ce as usize].chunks(k.ct_chunk()).enumerate() {
             plain.extend(k.open_chunk(c0 + i as u64, c).unwrap());
         }
-        let skip = (start - c0 * CHUNK as u64) as usize;
+        let skip = (start - c0 * k.cs as u64) as usize;
         plain[skip..skip + (end - start) as usize].to_vec()
     }
 
-    #[test]
-    fn roundtrip_sizes_and_ranges() {
+    fn roundtrip(cs: usize) {
         let r = ring();
-        for size in [0usize, 1, CHUNK - 1, CHUNK, CHUNK + 1, 3 * CHUNK + 12345] {
+        for size in [0usize, 1, cs - 1, cs, cs + 1, 3 * cs + 12345] {
             let data: Vec<u8> = (0..size).map(|i| (i * 31 % 251) as u8).collect();
             let o = oid(7, 0x1122_3344_5566);
-            let (ct, k) = seal_all(ObjectKey::generate(o), &data);
-            assert_eq!(ct.len() as u64, ct_len(size as u64));
+            let (ct, k) = seal_all(ObjectKey::generate(o, cs), &data);
+            assert_eq!(ct.len() as u64, ct_len(size as u64, cs));
+            if size >= 3 * cs {
+                // every full on-disk chunk is exactly cs + 16 bytes
+                assert_eq!(ct_len(3 * cs as u64, cs), 3 * (cs + TAG) as u64);
+            }
             if size > 0 {
                 assert_ne!(&ct[..size.min(32)], &data[..size.min(32)]);
             }
             let hdr = r.wrap(&k, size as u64);
             assert!(!String::from_utf8_lossy(&hdr).contains(&hex::encode(k.dek)));
             let (h, k2) = r.unwrap(&hdr, &o, ct.len() as u64).unwrap();
-            assert_eq!(h.size, size as u64);
+            assert_eq!((h.size, h.chunk as usize, k2.cs), (size as u64, cs, cs));
             if size > 0 {
                 assert_eq!(open_range(&k2, &ct, 0, size as u64, size as u64), data);
                 let (a, b) = (size as u64 / 3, (size as u64 * 2 / 3).max(size as u64 / 3 + 1));
                 assert_eq!(open_range(&k2, &ct, a, b, size as u64), data[a as usize..b as usize]);
+                let tail = (size as u64).saturating_sub(7);
+                assert_eq!(open_range(&k2, &ct, tail, size as u64, size as u64), data[tail as usize..]);
             }
         }
+    }
+
+    #[test]
+    fn roundtrip_default_chunk_is_exact_64k_on_disk() {
+        assert_eq!(DEFAULT_CHUNK, 65520);
+        assert_eq!(DEFAULT_CHUNK + TAG, 65536);
+        roundtrip(DEFAULT_CHUNK);
+    }
+
+    #[test]
+    fn roundtrip_other_chunk_sizes_including_legacy_65536() {
+        for cs in [MIN_CS, 65536, 262_128, 1_048_560] {
+            roundtrip(cs);
+        }
+    }
+
+    #[test]
+    fn stripe_to_chunk_rule() {
+        let m = DEFAULT_MAX_ON_DISK_CHUNK;
+        assert_eq!(stripe_to_plaintext_chunk(65536, m), 65520);
+        assert_eq!(stripe_to_plaintext_chunk(262_144, m), 262_128);
+        assert_eq!(stripe_to_plaintext_chunk(1_048_576, m), 1_048_560);
+        assert_eq!(stripe_to_plaintext_chunk(4 << 20, m), 1_048_560);
+        assert_eq!(stripe_to_plaintext_chunk(16 << 20, m), 1_048_560);
+        assert_eq!(stripe_to_plaintext_chunk(64 << 20, m), 1_048_560);
+        assert_eq!(stripe_to_plaintext_chunk(3 << 20, m), 1_048_560);
+        assert_eq!(stripe_to_plaintext_chunk(1_572_864, m), 786_416, "1.5 MiB -> 2 x 768 KiB");
+        assert_eq!(stripe_to_plaintext_chunk(5_000_000, m), 1_000_000 - 16, "5 x 1,000,000");
+        assert_eq!(stripe_to_plaintext_chunk(1000, m), 65520, "tiny stripe falls back");
+        // large prime stripe: no divisor >= 4 KiB in range -> fallback
+        assert_eq!(stripe_to_plaintext_chunk(1_048_583, m), 65520);
+        // configurable cap
+        assert_eq!(stripe_to_plaintext_chunk(4 << 20, 4 << 20), (4 << 20) - 16);
+        assert_eq!(stripe_to_plaintext_chunk(64 << 20, 16 << 20), (16 << 20) - 16);
+        assert_eq!(stripe_to_plaintext_chunk(64 << 20, 1 << 30), (16 << 20) - 16, "cap clamped to 16 MiB ceiling");
+        assert_eq!(stripe_to_plaintext_chunk(1 << 20, 65536), 65520, "random-I/O cap of 64 KiB");
+        assert_eq!(stripe_to_plaintext_chunk(1 << 20, 1), 4080, "cap clamped to 4 KiB floor");
+        for stripe in [65536u64, 262_144, 1 << 20, 3 << 20, 1_572_864, 64 << 20, 5_000_000] {
+            let on_disk = (stripe_to_plaintext_chunk(stripe, m) + TAG) as u64;
+            assert!(stripe.is_multiple_of(on_disk), "on-disk chunk divides the stripe {stripe}");
+            assert!(on_disk <= m);
+        }
+    }
+
+    #[test]
+    fn strip_size_parsing() {
+        assert_eq!(parse_strip_size(b"strip_size:262144"), Some(262_144));
+        assert_eq!(parse_strip_size(b"strip_size:1048576\0"), Some(1 << 20));
+        assert_eq!(parse_strip_size(b"foo:1,strip_size:65536"), Some(65536));
+        assert_eq!(parse_strip_size(b"strip_size:abc"), None);
+        assert_eq!(parse_strip_size(b"strip_size:0"), None);
+        assert_eq!(parse_strip_size(b""), None);
     }
 
     #[test]
     fn tamper_and_binding_detected() {
         let r = ring();
         let o = oid(1, 42);
-        let data = vec![5u8; 2 * CHUNK + 10];
-        let (mut ct, k) = seal_all(ObjectKey::generate(o), &data);
+        let cs = DEFAULT_CHUNK;
+        let ctc = cs + TAG;
+        let data = vec![5u8; 2 * cs + 10];
+        let (mut ct, k) = seal_all(ObjectKey::generate(o, cs), &data);
         let hdr = r.wrap(&k, data.len() as u64);
         let (_, k2) = r.unwrap(&hdr, &o, ct.len() as u64).unwrap();
-        // flipped ciphertext bit
-        ct[CT_CHUNK + 3] ^= 1;
-        assert!(k2.open_chunk(1, &ct[CT_CHUNK..2 * CT_CHUNK]).is_err());
-        // chunk swapped to another index
-        assert!(k2.open_chunk(1, &ct[..CT_CHUNK]).is_err());
-        // header moved to another object, truncated file, edited size, unknown KEK
+        ct[ctc + 3] ^= 1;
+        assert!(k2.open_chunk(1, &ct[ctc..2 * ctc]).is_err());
+        assert!(k2.open_chunk(1, &ct[..ctc]).is_err());
         assert!(r.unwrap(&hdr, &oid(1, 43), ct.len() as u64).is_err());
-        assert!(r.unwrap(&hdr, &o, ct.len() as u64 - CT_CHUNK as u64).is_err());
+        assert!(r.unwrap(&hdr, &o, ct.len() as u64 - ctc as u64).is_err());
         let mut h: Header = serde_json::from_slice(&hdr).unwrap();
         h.size -= 10;
         let edited = serde_json::to_vec(&h).unwrap();
-        assert!(r.unwrap(&edited, &o, ct_len(h.size)).is_err());
+        assert!(r.unwrap(&edited, &o, ct_len(h.size, cs)).is_err());
+        // a header claiming another chunk size does not decrypt
+        let mut h2: Header = serde_json::from_slice(&hdr).unwrap();
+        h2.chunk = 65536;
+        let resized = serde_json::to_vec(&h2).unwrap();
+        if let Ok((_, k3)) = r.unwrap(&resized, &o, ct_len(data.len() as u64, 65536)) {
+            assert!(k3.open_chunk(0, &ct[..(65536 + TAG).min(ct.len())]).is_err());
+        }
+        let mut h3: Header = serde_json::from_slice(&hdr).unwrap();
+        h3.chunk = 100;
+        assert!(r.unwrap(&serde_json::to_vec(&h3).unwrap(), &o, ct.len() as u64).is_err(), "invalid cs rejected");
         let other = KeyRing::new("kek-other", [8u8; 32], vec![]).unwrap();
         assert!(other.unwrap(&hdr, &o, ct.len() as u64).is_err());
-        // rotation: an object wrapped under a previous KEK still opens
         let old = KeyRing::new("kek-old", [9u8; 32], vec![]).unwrap();
         let hdr_old = old.wrap(&k, data.len() as u64);
-        assert!(r.unwrap(&hdr_old, &o, ct_len(data.len() as u64)).is_ok());
+        assert!(r.unwrap(&hdr_old, &o, ct_len(data.len() as u64, cs)).is_ok());
     }
 
     #[test]
     fn directory_policy_parsing() {
-        assert_eq!(parse_dir_policy(dir_policy("kek-a").as_bytes()).unwrap(), "kek-a");
-        assert_eq!(parse_dir_policy(b"OFSENCPOL1;v=1;alg=A256GCM;cs=65536;kek=kek-b\0").unwrap(), "kek-b");
+        let p = parse_dir_policy(dir_policy("kek-a", Some(65536)).as_bytes()).unwrap();
+        assert_eq!((p.kek.as_str(), p.cs), ("kek-a", Some(65536)));
+        assert_eq!(parse_dir_policy(dir_policy("kek-a", None).as_bytes()).unwrap().cs, None);
+        assert_eq!(parse_dir_policy(b"OFSENCPOL1;v=1;alg=A256GCM;cs=auto;kek=k").unwrap().cs, None);
+        assert_eq!(parse_dir_policy(b"OFSENCPOL1;v=1;alg=A256GCM;cs=0;kek=k").unwrap().cs, None);
+        assert_eq!(parse_dir_policy(b"OFSENCPOL1;v=1;alg=A256GCM;cs=262128;kek=kek-b\0").unwrap(), DirPolicy { kek: "kek-b".into(), cs: Some(262_128) });
+        assert_eq!(parse_dir_policy(b"OFSENCPOL1;v=1;alg=A256GCM;cs=1048560;kek=k").unwrap().cs, Some(1_048_560));
         for bad in [
             &b"OFSENCPOL2;v=1;alg=A256GCM;cs=65536;kek=k"[..],
             b"OFSENCPOL1;v=2;alg=A256GCM;cs=65536;kek=k",
             b"OFSENCPOL1;v=1;alg=XTS;cs=65536;kek=k",
-            b"OFSENCPOL1;v=1;alg=A256GCM;cs=4096;kek=k",
+            b"OFSENCPOL1;v=1;alg=A256GCM;cs=4079;kek=k",
+            b"OFSENCPOL1;v=1;alg=A256GCM;cs=16777217;kek=k",
+            b"OFSENCPOL1;v=1;alg=A256GCM;cs=lots;kek=k",
             b"OFSENCPOL1;v=1;alg=A256GCM;cs=65536",
             b"OFSENCPOL1;v=1;alg=A256GCM;cs=65536;kek=",
             b"OFSENCPOL1;v=1;alg=A256GCM;cs=65536;kek=a;kek=b",
@@ -452,7 +639,7 @@ mod tests {
             assert!(parse_dir_policy(bad).is_err(), "{}", String::from_utf8_lossy(bad));
         }
         let r = ring();
-        let k = ObjectKey::generate(oid(1, 2));
+        let k = ObjectKey::generate(oid(1, 2), DEFAULT_CHUNK);
         assert!(r.wrap_with("kek-old", &k, 0).is_ok());
         assert!(r.wrap_with("kek-missing", &k, 0).is_err());
     }

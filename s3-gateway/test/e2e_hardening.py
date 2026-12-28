@@ -36,7 +36,7 @@ AUD = "ofs-s3-gateway"
 HUMAN = "human@org-one.example"
 AGENT = "agent:runner-42"
 OLD_BOT = "agent:old-bot"
-CHUNK, TAG = 65536, 16
+CHUNK, TAG = 65520, 16  # default cs: exact 64 KiB (one OrangeFS stripe) on disk
 WAIT = 2.6  # > 2 poll intervals of the 1 s JWKS/feed refresh
 
 results = []
@@ -129,8 +129,26 @@ def xget(key, path):
     return r.stdout + r.stderr
 
 
-def ct_len(n):
-    return (n // CHUNK) * (CHUNK + TAG) + ((n % CHUNK) + TAG if n % CHUNK else 0)
+def ct_len(n, cs=CHUNK):
+    return (n // cs) * (cs + TAG) + ((n % cs) + TAG if n % cs else 0)
+
+
+def hdr_cs(path):
+    m = re.search(r'"chunk":(\d+)', xget("user.ofs.enc.hdr", path))
+    return int(m.group(1)) if m else None
+
+
+def set_stripe(path, strip):
+    ofs("pvfs2-xattr", "-s", "-k", "user.pvfs2.dist_name", "-v", "simple_stripe", MNT + path)
+    ofs("pvfs2-xattr", "-s", "-k", "user.pvfs2.dist_params", "-v", f"strip_size:{strip}", MNT + path)
+
+
+def range_ok(c, bucket, key, data, cs):
+    n = len(data)
+    rs = [(0, n - 1), (5, 5), (cs - 1, cs), (cs, 2 * cs - 1), (cs // 2, 3 * cs + 17), (n // 3, n // 3 + 100_000), (n - 10, n - 1)]
+    ok = all(c.get_object(Bucket=bucket, Key=key, Range=f"bytes={s}-{e}")["Body"].read() == data[s:e + 1] for s, e in rs if e < n)
+    sfx = c.get_object(Bucket=bucket, Key=key, Range="bytes=-100")
+    return ok and sfx["Body"].read() == data[-100:] and sfx["ContentRange"] == f"bytes {n - 100}-{n - 1}/{n}"
 
 
 def leaks(plain, ciphertext, window=32):
@@ -276,7 +294,7 @@ def main():
     h = s3(assume(make_jwt(kid="k2")))
 
     # ------------------------------------------------------------ H5 encryption
-    print("== H5. OFS-ENC-v1 encrypted objects (64 KiB AES-256-GCM chunks)")
+    print("== H5. OFS-ENC-v1 encrypted objects (default cs=65520: 64 KiB on-disk chunks)")
     h.create_bucket(Bucket="enc-bucket")
     sizes = [0, 1, CHUNK - 1, CHUNK, CHUNK + 1, 3 * CHUNK + 4321, (2 << 20) + 777]
     blobs = {f"data/obj-{n}.bin": os.urandom(n) for n in sizes}
@@ -303,6 +321,8 @@ def main():
     ls = {o["Key"]: o["Size"] for o in h.list_objects_v2(Bucket="enc-bucket", Prefix="data/")["Contents"]}
     check("H5h ListObjectsV2 reports plaintext sizes", all(ls[k] == len(v) for k, v in blobs.items()))
     hdr = xget("user.ofs.enc.hdr", f"/s3/enc-bucket/{big_k}")
+    check("H5o default cs=65520: each full on-disk chunk is exactly one 64 KiB stripe",
+          hdr_cs(f"/s3/enc-bucket/{big_k}") == 65520 and ct_len(3 * CHUNK) == 3 * 65536 and len(rb) == ct_len(len(big), 65520))
     check("H5i user.ofs.enc.hdr holds a wrapped DEK under kek-a (no plaintext key)", '"kek_id":"kek-a"' in hdr and '"dek":"' in hdr, hdr[:200])
     mp = os.urandom((5 << 20) + 12345)
     up = h.create_multipart_upload(Bucket="enc-bucket", Key="mp/big.bin")["UploadId"]
@@ -344,7 +364,7 @@ def main():
     r = h.put_object(Bucket="h-dirpol", Key="secure/a.bin", Body=sec)
     rs = raw("/s3/h-dirpol/secure/a.bin")
     check("H6a object under the policy directory auto-encrypted (ciphertext at rest)",
-          r.get("ServerSideEncryption") == "AES256" and len(rs) == ct_len(len(sec)) and not leaks(sec, rs))
+          r.get("ServerSideEncryption") == "AES256" and len(rs) == ct_len(len(sec), 65536) and not leaks(sec, rs))
     hx = xget("user.ofs.enc.hdr", "/s3/h-dirpol/secure/a.bin")
     check("H6b encrypted under the directory's KEK (kek-b), not the default", '"kek_id":"kek-b"' in hx, hx[:200])
     check("H6c GET + mid-chunk Range return exact plaintext",
@@ -354,7 +374,7 @@ def main():
     h.put_object(Bucket="h-dirpol", Key="secure/deep/new/b.bin", Body=deep)
     rd = raw("/s3/h-dirpol/secure/deep/new/b.bin")
     inh = xget("user.ofs.enc.policy", "/s3/h-dirpol/secure/deep/new")
-    check("H6d nested new subdirectories inherit the policy and encrypt", len(rd) == ct_len(len(deep)) and not leaks(deep, rd) and "kek=kek-b" in inh, inh[:200])
+    check("H6d nested new subdirectories inherit the policy and encrypt", len(rd) == ct_len(len(deep), 65536) and not leaks(deep, rd) and "kek=kek-b" in inh, inh[:200])
     pub = os.urandom(300_000)
     r = h.put_object(Bucket="h-dirpol", Key="public/c.bin", Body=pub)
     check("H6e sibling prefix without a policy stays plaintext", r.get("ServerSideEncryption") is None and raw("/s3/h-dirpol/public/c.bin") == pub)
@@ -367,7 +387,7 @@ def main():
     h.complete_multipart_upload(Bucket="h-dirpol", Key="secure/mp.bin", UploadId=up,
                                 MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": p1["ETag"]}, {"PartNumber": 2, "ETag": p2["ETag"]}]})
     rm = raw("/s3/h-dirpol/secure/mp.bin")
-    check("H6g CompleteMultipartUpload under the policy encrypts", len(rm) == ct_len(len(mpd)) and not leaks(mpd, rm)
+    check("H6g CompleteMultipartUpload under the policy encrypts", len(rm) == ct_len(len(mpd), 65536) and not leaks(mpd, rm)
           and h.get_object(Bucket="h-dirpol", Key="secure/mp.bin")["Body"].read() == mpd)
     check("H6h policy naming an unknown KEK fails closed (no plaintext write)",
           code(lambda: h.put_object(Bucket="h-dirpol", Key="badpol/x.bin", Body=b"secret-ish")) == "AccessDenied"
@@ -376,6 +396,68 @@ def main():
     check("H6i gateway without KEKs refuses to write plaintext under a policy directory",
           code(lambda: g1.put_object(Bucket="h-dirpol", Key="secure/via-gw1.bin", Body=b"x")) == "AccessDenied")
     check("H6j gateway without KEKs still writes the plaintext sibling", code(lambda: g1.put_object(Bucket="h-dirpol", Key="public/via-gw1.bin", Body=b"x")) is None)
+
+    # ------------------------------------------------------------ H7 stripe-aligned chunks
+    print("== H7. chunk size aligned to OrangeFS stripes (cs = strip_size - 16)")
+    check("H7a legacy cs=65536 objects (policy cs=65536) decrypt + Range-read cleanly",
+          hdr_cs("/s3/h-dirpol/secure/a.bin") == 65536 and range_ok(h, "h-dirpol", "secure/a.bin", sec, 65536))
+    h.create_bucket(Bucket="h-stripe")
+    for d in ("s256", "p256", "pauto", "s4m", "s4mplain"):
+        h.put_object(Bucket="h-stripe", Key=d + "/", Body=b"")
+    set_stripe("/s3/h-stripe/s256", 262144)
+    ofs("pvfs2-xattr", "-s", "-k", "user.ofs.enc.policy", "-v", "OFSENCPOL1;v=1;alg=A256GCM;kek=kek-a", MNT + "/s3/h-stripe/s256")
+    ofs("pvfs2-xattr", "-s", "-k", "user.ofs.enc.policy", "-v", "OFSENCPOL1;v=1;alg=A256GCM;cs=262128;kek=kek-a", MNT + "/s3/h-stripe/p256")
+    set_stripe("/s3/h-stripe/pauto", 1048576)
+    ofs("pvfs2-xattr", "-s", "-k", "user.ofs.enc.policy", "-v", "OFSENCPOL1;v=1;alg=A256GCM;cs=auto;kek=kek-a", MNT + "/s3/h-stripe/pauto")
+    set_stripe("/s3/h-stripe/s4m", 4194304)
+    ofs("pvfs2-xattr", "-s", "-k", "user.ofs.enc.policy", "-v", "OFSENCPOL1;v=1;alg=A256GCM;cs=0;kek=kek-a", MNT + "/s3/h-stripe/s4m")
+    d256 = os.urandom(3 * 262128 + 54321)
+    h.put_object(Bucket="h-stripe", Key="s256/a.bin", Body=d256)
+    r256 = raw("/s3/h-stripe/s256/a.bin")
+    vd = ofs("pvfs2-viewdist", "-f", MNT + "/s3/h-stripe/s256/a.bin", check_rc=False)
+    check("H7b dist_params strip_size:262144 -> cs=262128 (exact 256 KiB on-disk chunks)",
+          hdr_cs("/s3/h-stripe/s256/a.bin") == 262128 and len(r256) == ct_len(len(d256), 262128) and not leaks(d256, r256))
+    check("H7c file under that directory really has a 256 KiB stripe (pvfs2-viewdist)", "strip_size:262144" in vd.stdout, (vd.stdout + vd.stderr)[-200:])
+    check("H7d cs=262128 object: full + mid/multi-chunk/suffix Range GETs exact",
+          h.get_object(Bucket="h-stripe", Key="s256/a.bin")["Body"].read() == d256 and range_ok(h, "h-stripe", "s256/a.bin", d256, 262128))
+    mps = os.urandom((5 << 20) + 4097)
+    up = h.create_multipart_upload(Bucket="h-stripe", Key="s256/deep/mp.bin")["UploadId"]
+    p1 = h.upload_part(Bucket="h-stripe", Key="s256/deep/mp.bin", UploadId=up, PartNumber=1, Body=mps[:5 << 20])
+    p2 = h.upload_part(Bucket="h-stripe", Key="s256/deep/mp.bin", UploadId=up, PartNumber=2, Body=mps[5 << 20:])
+    h.complete_multipart_upload(Bucket="h-stripe", Key="s256/deep/mp.bin", UploadId=up,
+                                MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": p1["ETag"]}, {"PartNumber": 2, "ETag": p2["ETag"]}]})
+    rmp2 = raw("/s3/h-stripe/s256/deep/mp.bin")
+    check("H7e multipart under the 256 KiB-stripe tree: cs=262128 at rest, exact GET + Range",
+          hdr_cs("/s3/h-stripe/s256/deep/mp.bin") == 262128 and len(rmp2) == ct_len(len(mps), 262128) and not leaks(mps, rmp2)
+          and h.get_object(Bucket="h-stripe", Key="s256/deep/mp.bin")["Body"].read() == mps
+          and range_ok(h, "h-stripe", "s256/deep/mp.bin", mps, 262128))
+    vdm = ofs("pvfs2-viewdist", "-f", MNT + "/s3/h-stripe/s256/deep/mp.bin", check_rc=False)
+    check("H7e2 assembled multipart object also has the 256 KiB stripe", "strip_size:262144" in vdm.stdout, vdm.stdout[-200:])
+    check("H7f new subdirectory inherited the 256 KiB stripe hint",
+          "262144" in xget("user.pvfs2.dist_params", "/s3/h-stripe/s256/deep"))
+    dp = os.urandom(700_001)
+    h.put_object(Bucket="h-stripe", Key="p256/a.bin", Body=dp)
+    check("H7g explicit policy cs=262128 honoured (default stripe dir) + Range",
+          hdr_cs("/s3/h-stripe/p256/a.bin") == 262128 and len(raw("/s3/h-stripe/p256/a.bin")) == ct_len(len(dp), 262128)
+          and range_ok(h, "h-stripe", "p256/a.bin", dp, 262128))
+    da = os.urandom((3 << 20) + 5)
+    h.put_object(Bucket="h-stripe", Key="pauto/a.bin", Body=da)
+    check("H7h cs=auto with a 1 MiB stripe -> cs=1048560 (exact 1 MiB on disk) + Range",
+          hdr_cs("/s3/h-stripe/pauto/a.bin") == 1048560 and len(raw("/s3/h-stripe/pauto/a.bin")) == ct_len(len(da), 1048560)
+          and range_ok(h, "h-stripe", "pauto/a.bin", da, 1048560))
+    d4 = os.urandom((5 << 20) + 3)
+    h.put_object(Bucket="h-stripe", Key="s4m/a.bin", Body=d4)
+    check("H7i 4 MiB stripe capped by max_chunk_size (1 MiB): cs=1048560, 4 chunks per stripe + Range",
+          hdr_cs("/s3/h-stripe/s4m/a.bin") == 1048560 and len(raw("/s3/h-stripe/s4m/a.bin")) == ct_len(len(d4), 1048560)
+          and range_ok(h, "h-stripe", "s4m/a.bin", d4, 1048560))
+    set_stripe("/s3/h-stripe/s4mplain", 262144)
+    dq = os.urandom(600_000)
+    r = h.put_object(Bucket="h-stripe", Key="s4mplain/sse.bin", Body=dq, ServerSideEncryption="AES256")
+    check("H7j per-request SSE (no explicit [encryption].chunk_size) follows the 256 KiB stripe",
+          r.get("ServerSideEncryption") == "AES256" and hdr_cs("/s3/h-stripe/s4mplain/sse.bin") == 262128
+          and h.get_object(Bucket="h-stripe", Key="s4mplain/sse.bin")["Body"].read() == dq)
+    h.put_object(Bucket="h-stripe", Key="s4mplain/plain.bin", Body=b"p" * 5000)
+    check("H7k without a policy or SSE header the striped sibling stays plaintext", raw("/s3/h-stripe/s4mplain/plain.bin") == b"p" * 5000)
 
     npass = sum(1 for _, ok in results if ok)
     print(f"\nRESULT {npass}/{len(results)} passed (hardening)")

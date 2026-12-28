@@ -27,6 +27,18 @@ pub struct EncPolicy {
     pub ring: Arc<KeyRing>,
     pub buckets: HashSet<String>,
     pub allow_request_header: bool,
+    /// explicit plaintext chunk size for bucket/request encryption
+    /// (None = derive from the directory stripe size)
+    pub chunk_size: Option<usize>,
+    /// on-disk chunk cap used when deriving cs from a stripe size
+    pub max_chunk_size: u64,
+}
+
+/// Plaintext chunk size for a new encrypted object: an explicit cs wins,
+/// otherwise cs = stripe - 16 (stripe from user.pvfs2.dist_params, default
+/// 65536), sub-divided to stay under the on-disk cap.
+pub fn effective_cs(explicit: Option<usize>, stripe: Option<u64>, max_on_disk: u64) -> usize {
+    explicit.unwrap_or_else(|| enc::stripe_to_plaintext_chunk(stripe.unwrap_or(enc::DEFAULT_STRIPE), max_on_disk))
 }
 
 fn sse_aes256() -> ServerSideEncryption {
@@ -198,10 +210,10 @@ impl Gateway {
         Ok(off)
     }
 
-    /// Same as stream_into, but seals 64 KiB plaintext chunks on the way.
+    /// Same as stream_into, but seals plaintext chunks on the way.
     async fn stream_into_sealed(&self, id: &Identity, wh: &WriteHandle, body: StreamingBlob, integ: &mut Integrity, sealer: &mut Sealer) -> S3Result<u64> {
         let chunk = self.chunk;
-        let mut out: Vec<u8> = Vec::with_capacity(chunk + enc::CT_CHUNK);
+        let mut out: Vec<u8> = Vec::with_capacity(chunk + sealer.key.ct_chunk());
         let mut off = 0u64;
         let mut body = body;
         while let Some(next) = body.next().await {
@@ -224,21 +236,23 @@ impl Gateway {
         Ok(off)
     }
 
-    /// KEK id a new object at bucket/key must be encrypted under (None =
-    /// plaintext).  A directory policy (user.ofs.enc.policy, nearest
-    /// ancestor) wins; then per-bucket config; then the per-request
+    /// KEK id and chunk size a new object at bucket/key must be encrypted
+    /// under (None = plaintext).  A directory policy (user.ofs.enc.policy,
+    /// nearest ancestor) wins; then per-bucket config; then the per-request
     /// x-amz-server-side-encryption header.  Fails closed when a policy
     /// names a KEK this gateway does not hold.
-    async fn want_encryption(&self, id: &Identity, bucket: &str, key: &str, sse: Option<&ServerSideEncryption>) -> S3Result<Option<String>> {
+    async fn want_encryption(&self, id: &Identity, bucket: &str, key: &str, sse: Option<&ServerSideEncryption>) -> S3Result<Option<enc::EncChoice>> {
         let requested = match sse {
             None => false,
             Some(v) if v.as_str() == ServerSideEncryption::AES256 => true,
             Some(v) => return Err(s3_error!(InvalidArgument, "unsupported server-side encryption {:?} (use AES256)", v.as_str())),
         };
-        if let Some(kek) = self.backend.dir_enc_policy(id, bucket, key).await.map_err(berr)? {
+        let target = self.backend.enc_target(id, bucket, key).await.map_err(berr)?;
+        let max = self.enc.as_ref().map(|p| p.max_chunk_size).unwrap_or(enc::DEFAULT_MAX_ON_DISK_CHUNK);
+        if let Some(pol) = target.policy {
             return match &self.enc {
-                Some(p) if p.ring.has_kek(&kek) => Ok(Some(kek)),
-                _ => Err(s3_error!(AccessDenied, "directory encryption policy names KEK {:?}, which this gateway does not hold", kek)),
+                Some(p) if p.ring.has_kek(&pol.kek) => Ok(Some(enc::EncChoice { cs: effective_cs(pol.cs, target.stripe, max), kek: pol.kek })),
+                _ => Err(s3_error!(AccessDenied, "directory encryption policy names KEK {:?}, which this gateway does not hold", pol.kek)),
             };
         }
         match &self.enc {
@@ -248,7 +262,10 @@ impl Gateway {
                 if requested && !p.allow_request_header && !p.buckets.contains(bucket) {
                     return Err(s3_error!(InvalidArgument, "per-request encryption is disabled on this gateway"));
                 }
-                Ok((p.buckets.contains(bucket) || requested).then(|| p.ring.active_id().to_owned()))
+                Ok((p.buckets.contains(bucket) || requested).then(|| enc::EncChoice {
+                    kek: p.ring.active_id().to_owned(),
+                    cs: effective_cs(p.chunk_size, target.stripe, max),
+                }))
             }
         }
     }
@@ -335,7 +352,7 @@ impl S3 for Gateway {
         let mut integ = Integrity::new(expected, input.checksum_algorithm.as_ref(), &headers)?;
         let encrypt = self.want_encryption(&id, &input.bucket, &input.key, input.server_side_encryption.as_ref()).await?;
         let wh = self.backend.begin_write(&id, &input.bucket, &input.key).await.map_err(berr)?;
-        let mut sealer = encrypt.as_ref().map(|_| Sealer::new(enc::ObjectKey::generate(enc::oid(self.backend.fs_id(), wh.handle()))));
+        let mut sealer = encrypt.as_ref().map(|c| Sealer::new(enc::ObjectKey::generate(enc::oid(self.backend.fs_id(), wh.handle()), c.cs)));
         let r = async {
             match sealer.as_mut() {
                 Some(s) => self.stream_into_sealed(&id, &wh, body, &mut integ, s).await?,
@@ -353,7 +370,7 @@ impl S3 for Gateway {
         };
         let meta = Self::meta_from(input.content_type.map(|c| c.to_string()), input.metadata);
         let enc_hdr = match (&sealer, &self.enc, &encrypt) {
-            (Some(s), Some(p), Some(kek)) => Some(p.ring.wrap_with(kek, &s.key, s.plain_len()).map_err(|e| s3_error!(InternalError, "{}", e))?),
+            (Some(s), Some(p), Some(c)) => Some(p.ring.wrap_with(&c.kek, &s.key, s.plain_len()).map_err(|e| s3_error!(InternalError, "{}", e))?),
             _ => None,
         };
         self.backend
@@ -392,11 +409,13 @@ impl S3 for Gateway {
         let (backend, chunk, info2, id2) = (self.backend.clone(), self.chunk, info.clone(), id.clone());
         let encrypted = opened.is_some();
         if let Some((psize, key)) = opened {
-            // Only the 64 KiB chunks overlapping [start, end) are read and opened.
+            // Only the chunks overlapping [start, end) are read and opened;
+            // the chunk size comes from the object's own header.
             tokio::spawn(async move {
-                let (mut pos, ct_end, mut idx) = enc::ct_range(start, end, psize);
-                let step = ((chunk / enc::CT_CHUNK).max(1) * enc::CT_CHUNK) as u64;
-                let mut skip = (start - idx * enc::CHUNK as u64) as usize;
+                let ctc = key.ct_chunk();
+                let (mut pos, ct_end, mut idx) = enc::ct_range(start, end, psize, key.cs);
+                let step = ((chunk / ctc).max(1) * ctc) as u64;
+                let mut skip = (start - idx * key.cs as u64) as usize;
                 let mut left = (end - start) as usize;
                 while pos < ct_end && left > 0 {
                     let n = step.min(ct_end - pos) as usize;
@@ -412,7 +431,7 @@ impl S3 for Gateway {
                         }
                     };
                     let mut plain = Vec::with_capacity(n);
-                    for ct in b.chunks(enc::CT_CHUNK) {
+                    for ct in b.chunks(ctc) {
                         match key.open_chunk(idx, ct) {
                             Ok(p) => plain.extend(p),
                             Err(e) => {
@@ -599,10 +618,10 @@ impl S3 for Gateway {
             .await
             .map_err(berr)?;
         // Parts of an encrypted upload are sealed at rest under their own DEK.
-        let part_kek = wh.encrypted_upload().map(str::to_owned);
-        let mut sealer = if part_kek.is_some() {
+        let part_kek = wh.encrypted_upload().cloned();
+        let mut sealer = if let Some(c) = &part_kek {
             self.ring()?;
-            Some(Sealer::new(enc::ObjectKey::generate(enc::oid(self.backend.fs_id(), wh.handle()))))
+            Some(Sealer::new(enc::ObjectKey::generate(enc::oid(self.backend.fs_id(), wh.handle()), c.cs)))
         } else {
             None
         };
@@ -622,7 +641,7 @@ impl S3 for Gateway {
             }
         };
         let enc_hdr = match (&sealer, &self.enc, &part_kek) {
-            (Some(s), Some(p), Some(kek)) => Some(p.ring.wrap_with(kek, &s.key, s.plain_len()).map_err(|e| s3_error!(InternalError, "{}", e))?),
+            (Some(s), Some(p), Some(c)) => Some(p.ring.wrap_with(&c.kek, &s.key, s.plain_len()).map_err(|e| s3_error!(InternalError, "{}", e))?),
             _ => None,
         };
         self.backend.commit_part(&id, wh, &md5, enc_hdr).await.map_err(berr)?;
@@ -676,5 +695,22 @@ impl S3 for Gateway {
             .await
             .map_err(berr)?;
         Ok(S3Response::new(AbortMultipartUploadOutput::default()))
+    }
+}
+
+#[cfg(test)]
+mod cs_tests {
+    use super::effective_cs;
+    use crate::enc::DEFAULT_MAX_ON_DISK_CHUNK as M;
+
+    #[test]
+    fn chunk_size_resolution() {
+        assert_eq!(effective_cs(None, None, M), 65520, "OrangeFS default stripe");
+        assert_eq!(effective_cs(None, Some(262_144), M), 262_128);
+        assert_eq!(effective_cs(Some(262_128), Some(65536), M), 262_128, "explicit cs wins");
+        assert_eq!(effective_cs(Some(65536), None, M), 65536, "legacy cs still allowed");
+        assert_eq!(effective_cs(None, Some(16 << 20), M), 1_048_560, "big stripe capped at 1 MiB on disk");
+        assert_eq!(effective_cs(None, Some(16 << 20), 4 << 20), (4 << 20) - 16, "raised cap");
+        assert_eq!(effective_cs(None, Some(1 << 20), 65536), 65520, "lowered cap");
     }
 }

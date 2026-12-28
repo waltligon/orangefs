@@ -39,7 +39,7 @@ extern "C" {
     fn ofs_lookup_root(cred: *const c_void, fs: i32, out: *mut u64) -> c_int;
     fn ofs_stat(cred: *const c_void, fs: i32, h: u64, want_size: c_int, out: *mut OfsStat) -> c_int;
     fn ofs_lookup1(cred: *const c_void, fs: i32, parent: u64, name: *const c_char, out_h: *mut u64, out_st: *mut OfsStat) -> c_int;
-    fn ofs_create(cred: *const c_void, fs: i32, parent: u64, name: *const c_char, uid: u32, gid: u32, mode: u32, out: *mut u64) -> c_int;
+    fn ofs_create(cred: *const c_void, fs: i32, parent: u64, name: *const c_char, uid: u32, gid: u32, mode: u32, strip_size: u64, out: *mut u64) -> c_int;
     fn ofs_mkdir(cred: *const c_void, fs: i32, parent: u64, name: *const c_char, uid: u32, gid: u32, mode: u32, out: *mut u64) -> c_int;
     fn ofs_remove(cred: *const c_void, fs: i32, parent: u64, name: *const c_char) -> c_int;
     fn ofs_rename(cred: *const c_void, fs: i32, oldp: u64, oldname: *const c_char, newp: u64, newname: *const c_char) -> c_int;
@@ -150,9 +150,15 @@ pub fn lookup1(c: &Cred, fs: i32, parent: u64, name: &str) -> R<(u64, OfsStat)> 
 }
 
 pub fn create(c: &Cred, fs: i32, parent: u64, name: &str, mode: u32) -> R<u64> {
+    create_striped(c, fs, parent, name, mode, None)
+}
+
+/// Creates a file with an explicit simple_stripe strip size (None = the
+/// parent directory's distribution).
+pub fn create_striped(c: &Cred, fs: i32, parent: u64, name: &str, mode: u32, strip_size: Option<u64>) -> R<u64> {
     let n = cstr(name)?;
     let mut h = 0u64;
-    chk(unsafe { ofs_create(c.p(), fs, parent, n.as_ptr(), c.uid, c.gid, mode, &mut h) })?;
+    chk(unsafe { ofs_create(c.p(), fs, parent, n.as_ptr(), c.uid, c.gid, mode, strip_size.unwrap_or(0), &mut h) })?;
     Ok(h)
 }
 

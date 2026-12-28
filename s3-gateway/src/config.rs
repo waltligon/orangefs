@@ -91,6 +91,20 @@ pub struct EncryptionConfig {
     /// `x-amz-server-side-encryption: AES256`.
     #[serde(default = "default_true")]
     pub allow_request_header: bool,
+    /// Plaintext chunk size for bucket/request encryption.  Omit (default)
+    /// to derive it from the directory stripe: cs = strip_size - 16
+    /// (65520 for the 64 KiB OrangeFS default).
+    #[serde(default)]
+    pub chunk_size: Option<usize>,
+    /// Largest on-disk chunk (cs + 16) used when deriving cs from a stripe;
+    /// larger stripes are split into equal sub-chunks.  Default 1 MiB,
+    /// allowed 4 KiB ..= 16 MiB.
+    #[serde(default = "default_max_chunk")]
+    pub max_chunk_size: u64,
+}
+
+fn default_max_chunk() -> u64 {
+    crate::enc::DEFAULT_MAX_ON_DISK_CHUNK
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -229,8 +243,18 @@ impl Config {
             }
         }
         if let Some(e) = &self.encryption {
-            if self.orangefs.io_chunk_bytes < crate::enc::CT_CHUNK {
-                anyhow::bail!("encryption needs io_chunk_bytes >= {}", crate::enc::CT_CHUNK);
+            use crate::enc;
+            if !(enc::MIN_ON_DISK_CHUNK..=enc::MAX_ON_DISK_CEILING).contains(&e.max_chunk_size) {
+                anyhow::bail!(
+                    "encryption.max_chunk_size must be {}..={} bytes",
+                    enc::MIN_ON_DISK_CHUNK,
+                    enc::MAX_ON_DISK_CEILING
+                );
+            }
+            if let Some(cs) = e.chunk_size {
+                if !enc::valid_cs(cs) {
+                    anyhow::bail!("encryption.chunk_size must be {}..={}", enc::MIN_CS, enc::MAX_CS);
+                }
             }
             if e.buckets.iter().any(|b| b.is_empty() || b.contains('/')) {
                 anyhow::bail!("encryption.buckets must be plain bucket names");

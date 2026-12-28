@@ -115,11 +115,13 @@ fn enc_policy(cfg: &config::Config) -> anyhow::Result<Option<s3impl::EncPolicy>>
         older.push((p.kek_id.clone(), enc::KeyRing::load_kek_file(&p.kek_file)?));
     }
     let ring = enc::KeyRing::new(&e.kek_id, active, older).map_err(|x| anyhow::anyhow!("{x}"))?;
-    info!(kek_id = %e.kek_id, buckets = ?e.buckets, per_request = e.allow_request_header, "encrypted objects enabled (OFS-ENC-v1)");
+    info!(kek_id = %e.kek_id, buckets = ?e.buckets, per_request = e.allow_request_header, chunk_size = ?e.chunk_size, max_chunk_size = e.max_chunk_size, "encrypted objects enabled (OFS-ENC-v1)");
     Ok(Some(s3impl::EncPolicy {
         ring: Arc::new(ring),
         buckets: e.buckets.iter().cloned().collect(),
         allow_request_header: e.allow_request_header,
+        chunk_size: e.chunk_size,
+        max_chunk_size: e.max_chunk_size,
     }))
 }
 
