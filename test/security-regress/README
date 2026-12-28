@@ -41,7 +41,11 @@ directory; nothing is installed.
                           server caches: ring swap, in-flight ring references,
                           purge of newly revoked / removed kids, and every
                           refused reload keeping the previous trust state
-                          (key/pki builds only).
+                          (key/pki builds only); in pki builds also the
+                          reloadable CA bundle: parse/validate, refcounted
+                          store swap, refusal of empty/corrupt/truncated/
+                          leaf/missing files, CA change detection, and the
+                          certificate and credential cache purge.
       On an unpatched tree only the message-level wire checks are compiled
       (-DLEGACY_TREE), which is how the pre-fix crash is reproduced.
 
@@ -69,6 +73,22 @@ directory; nothing is installed.
       TrustStore is refused while the server stays up with the previous
       trust; CryptoProfile strict/modern switches live; a burst of 20
       SIGHUPs; same server pid throughout.
+
+  pki-smoke.sh <install-prefix> <tcp-port> [ldap-port]
+      Live pki-mode test against an installed --enable-security=pki build.
+      Starts a throwaway, unprivileged slapd on 127.0.0.1:<ldap-port>
+      (default tcp-port+10; config and database under /tmp, never the
+      system LDAP config; set SLAPD_ROOT to an unpacked slapd package if
+      slapd is not installed) with users mapped by certificate CN, makes
+      CA A, CA B and user certificates, and checks: I/O with a CA A user
+      certificate and LDAP uid mapping; AdminIssuers by certificate subject
+      (the admin DN gets admin requests and uid 0 ownership, a non-admin DN
+      mapped to uid 0 is denied and its mkdir squashed to 65534); SIGHUP
+      swap of the TrustStore from CA A to CA B on the same server (B users
+      accepted at once, cached A users rejected at once, cache purge
+      reported); corrupt, empty, leaf-only and missing TrustStore refused
+      with the server alive; an A+B bundle; an unchanged reload purging
+      nothing; a burst of 20 SIGHUPs; no processes left afterwards.
 
 Example:
   ./prepare && ./configure --enable-security=key && make

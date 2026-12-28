@@ -86,7 +86,7 @@ if [ -f "$SEC/pint-security-policy-server.o" ] &&
    grep -q PINT_security_policy_reload "$SEC/pint-security-policy.h"; then
   echo "== trust-reload-test ($OBJ)"
   RLOBJS=""
-  for o in pint-security-policy pint-keyring pint-crypto-agile seccache capcache credcache; do
+  for o in pint-security-policy pint-keyring pint-crypto-agile seccache capcache credcache certcache pint-cert; do
     f="$SEC/$o-server.o"; [ -f "$f" ] && RLOBJS="$RLOBJS $f"
   done
   $CC -g -O1 -w $INC -D_GNU_SOURCE -D__PVFS2_SERVER__ \

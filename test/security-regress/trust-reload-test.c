@@ -8,7 +8,10 @@
  * a ring reference taken before a reload stays valid, that newly revoked
  * and no-longer-trusted kids are purged from the credential and
  * capability caches, and that every kind of bad reload leaves the
- * previous trust state active.
+ * previous trust state active.  In pki mode it also checks the
+ * reloadable CA bundle (TrustStore / CAFile): parsing and validation,
+ * the reference-counted store swap, refusal of bad bundles, CA change
+ * detection and the certificate / credential cache purge.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,6 +33,18 @@
 #include "pint-crypto-agile.h"
 #include "pint-keyring.h"
 #include "pint-security-policy.h"
+#ifdef ENABLE_SECURITY_CERT
+#include <unistd.h>
+#include <sys/stat.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
+#include "pint-cert.h"
+#include "cert-util.h"
+#ifdef ENABLE_CERTCACHE
+#include "certcache.h"
+#endif
+#endif
 
 static struct server_configuration_s test_config;
 struct server_configuration_s *PINT_get_server_config(void)
@@ -106,6 +121,225 @@ static void cred(PVFS_credential *c, int uid, const char *iss,
     c->sig_size = 88; c->signature = sig;
 }
 #endif
+
+
+#ifdef ENABLE_SECURITY_CERT
+/* ---- pki mode: reloadable CA bundle (TrustStore / CAFile) ---- */
+void PINT_security_error(const char *prefix, int err)
+{
+    (void) prefix; (void) err;
+}
+
+static long serial = 1;
+static X509 *mkcert(EVP_PKEY *key, const char *cn, X509 *issuer,
+                    EVP_PKEY *ikey, int ca)
+{
+    X509 *x = X509_new();
+    X509_NAME *n;
+    X509V3_CTX v3;
+    X509_EXTENSION *e;
+
+    X509_set_version(x, 2);
+    ASN1_INTEGER_set(X509_get_serialNumber(x), serial++);
+    X509_gmtime_adj(X509_getm_notBefore(x), -60);
+    X509_gmtime_adj(X509_getm_notAfter(x), 3600);
+    X509_set_pubkey(x, key);
+    n = X509_get_subject_name(x);
+    X509_NAME_add_entry_by_txt(n, "O", MBSTRING_ASC,
+                               (const unsigned char *) "ofs-test", -1, -1, 0);
+    X509_NAME_add_entry_by_txt(n, "CN", MBSTRING_ASC,
+                               (const unsigned char *) cn, -1, -1, 0);
+    X509_set_issuer_name(x, issuer ? X509_get_subject_name(issuer) : n);
+    X509V3_set_ctx_nodb(&v3);
+    X509V3_set_ctx(&v3, issuer ? issuer : x, x, NULL, NULL, 0);
+    e = X509V3_EXT_conf_nid(NULL, &v3, NID_basic_constraints,
+                            ca ? "critical,CA:TRUE" : "critical,CA:FALSE");
+    X509_add_ext(x, e, -1);
+    X509_EXTENSION_free(e);
+    X509_sign(x, ikey, EVP_sha256());
+    return x;
+}
+static char tmpdir[64];
+static const char *tpath(const char *name)
+{
+    static char p[4][128];
+    static int k;
+    k = (k + 1) % 4;
+    snprintf(p[k], sizeof(p[k]), "%s/%s", tmpdir, name);
+    return p[k];
+}
+static void wpem(const char *path, X509 *a, X509 *b)
+{
+    FILE *f = fopen(path, "w");
+    if (a) PEM_write_X509(f, a);
+    if (b) PEM_write_X509(f, b);
+    fclose(f);
+}
+static void wtext(const char *path, const char *text, size_t len)
+{
+    FILE *f = fopen(path, "w");
+    fwrite(text, 1, len, f);
+    fclose(f);
+}
+static int verify_with(X509_STORE *s, X509 *x)
+{
+    X509_STORE_CTX *ctx = X509_STORE_CTX_new();
+    int ok = X509_STORE_CTX_init(ctx, s, x, NULL) && X509_verify_cert(ctx) > 0;
+    X509_STORE_CTX_free(ctx);
+    return ok;
+}
+static int refused(const char *path)
+{
+    X509_STORE *s = (X509_STORE *) 1;
+    STACK_OF(X509) *c = (STACK_OF(X509) *) 1;
+    return PINT_trust_store_load_file(path, &s, &c) < 0 && s == NULL &&
+           c == NULL;
+}
+
+static void pki_checks(void)
+{
+    EVP_PKEY *kca = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256");
+    EVP_PKEY *kcb = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256");
+    EVP_PKEY *ku = EVP_PKEY_Q_keygen(NULL, NULL, "ED25519");
+    EVP_PKEY *kx = EVP_PKEY_Q_keygen(NULL, NULL, "ED25519");
+    X509 *ca_a = mkcert(kca, "ofs-ca-a", NULL, kca, 1);
+    X509 *ca_b = mkcert(kcb, "ofs-ca-b", NULL, kcb, 1);
+    X509 *ua = mkcert(ku, "user-a", ca_a, kca, 0);
+    X509 *ub = mkcert(ku, "user-b", ca_b, kcb, 0);
+    X509_STORE *s, *held;
+    STACK_OF(X509) *ca, *cb, *cab, *cba, *ca2;
+    char *pem;
+    long n;
+    int ret;
+
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/ofs-trust-reload.%d", (int) getpid());
+    mkdir(tmpdir, 0700);
+    wpem(tpath("a.pem"), ca_a, NULL);
+    wpem(tpath("b.pem"), ca_b, NULL);
+    wpem(tpath("ab.pem"), ca_a, ca_b);
+    wpem(tpath("ba.pem"), ca_b, ca_a);
+    wpem(tpath("leaf.pem"), ua, NULL);
+
+    ret = PINT_trust_store_load_file(tpath("a.pem"), &s, &ca);
+    CHECK(ret == 0 && s && ca && sk_X509_num(ca) == 1,
+          "pki: CAFile with CA A parses (1 CA certificate)");
+    PINT_trust_store_swap(s);
+    CHECK(PINT_verify_certificate(ua) == 0 && PINT_verify_certificate(ub) != 0,
+          "pki: TrustStore A: user cert from A verifies, from B does not");
+
+    held = PINT_trust_store_get();
+    ret = PINT_trust_store_load_file(tpath("b.pem"), &s, &cb);
+    CHECK(ret == 0 && sk_X509_num(cb) == 1, "pki: CAFile with CA B parses");
+    PINT_trust_store_swap(s);
+    CHECK(PINT_verify_certificate(ub) == 0 && PINT_verify_certificate(ua) != 0,
+          "pki: after swap to B: B user verifies, A user refused at once");
+    CHECK(verify_with(held, ua) && !verify_with(held, ub),
+          "pki: store referenced before the swap (in-flight verify) still "
+          "valid");
+    PINT_trust_store_put(held);
+
+    ret = PINT_trust_store_load_file(tpath("ab.pem"), &s, &cab);
+    CHECK(ret == 0 && sk_X509_num(cab) == 2 && verify_with(s, ua) &&
+          verify_with(s, ub), "pki: bundle A+B: 2 CAs, both users verify");
+    X509_STORE_free(s);
+    PINT_trust_store_load_file(tpath("ba.pem"), &s, &cba);
+    X509_STORE_free(s);
+    PINT_trust_store_load_file(tpath("a.pem"), &s, &ca2);
+    X509_STORE_free(s);
+    CHECK(PINT_cert_stack_equal(cab, cba) && PINT_cert_stack_equal(ca, ca2) &&
+          !PINT_cert_stack_equal(ca, cab) && !PINT_cert_stack_equal(ca, cb),
+          "pki: CA change detection (order-insensitive set compare)");
+    CHECK(PINT_cert_stack_find_key(cab, kca) == 0 &&
+          PINT_cert_stack_find_key(cab, kcb) == 1 &&
+          PINT_cert_stack_find_key(cab, kx) == -1,
+          "pki: CA key lookup in a bundle (CAKeyFile / no-KeyStore check)");
+
+    /* bad bundles are refused and the live store is untouched */
+    wtext(tpath("empty.pem"), "", 0);
+    wtext(tpath("text.pem"), "no certificates here\n", 21);
+    wtext(tpath("bad64.pem"), "-----BEGIN CERTIFICATE-----\nnot base64!\n"
+          "-----END CERTIFICATE-----\n", 67);
+    {
+        BIO *m = BIO_new(BIO_s_mem());
+        PEM_write_bio_X509(m, ca_a);
+        n = BIO_get_mem_data(m, &pem);
+        wtext(tpath("trunc.pem"), pem, (size_t) n / 2);
+        /* good CA followed by a corrupt block */
+        {
+            FILE *f = fopen(tpath("goodbad.pem"), "w");
+            fwrite(pem, 1, (size_t) n, f);
+            fputs("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n", f);
+            fclose(f);
+        }
+        BIO_free(m);
+    }
+    CHECK(refused(tpath("empty.pem")), "pki: empty CAFile refused");
+    CHECK(refused(tpath("text.pem")), "pki: CAFile without PEM refused");
+    CHECK(refused(tpath("bad64.pem")), "pki: corrupt PEM (bad base64) refused");
+    CHECK(refused(tpath("trunc.pem")), "pki: truncated PEM refused");
+    CHECK(refused(tpath("goodbad.pem")),
+          "pki: good CA followed by a corrupt block refused");
+    CHECK(refused(tpath("leaf.pem")), "pki: non-CA (leaf) certificate refused");
+    CHECK(refused(tpath("missing.pem")) && refused(NULL),
+          "pki: missing / unset CAFile refused");
+    CHECK(PINT_verify_certificate(ub) == 0 && PINT_verify_certificate(ua) != 0,
+          "pki: refusals left the live store (B) active");
+
+#ifdef ENABLE_CERTCACHE
+    {
+        PVFS_certificate *pc = NULL;
+        PVFS_gid g[1] = { 5001 };
+        PINT_certcache_init();
+        PINT_X509_to_cert(ua, &pc);
+        CHECK(pc && PINT_certcache_insert(pc, 5001, 1, g) == 0 &&
+              PINT_certcache_lookup(pc) != NULL,
+              "pki: certificate mapping cached (cache hits skip verify)");
+        CHECK(PINT_certcache_purge_all() == 1 &&
+              PINT_certcache_lookup(pc) == NULL,
+              "pki: CA change purges the certificate cache");
+        CHECK(PINT_certcache_insert(pc, 5001, 1, g) == 0 &&
+              PINT_certcache_lookup(pc) != NULL &&
+              PINT_certcache_purge_all() == 1 && PINT_certcache_purge_all() == 0,
+              "pki: certificate cache usable after purge (chain heads kept)");
+        PINT_cleanup_cert(pc);
+        free(pc);
+        PINT_certcache_finalize();
+    }
+#endif
+#ifdef ENABLE_CREDCACHE
+    {
+        PVFS_credential c;
+        unsigned char kid_u[16];
+        memset(kid_u, 0x5a, sizeof(kid_u));
+        cred(&c, 5101, "C:client-u", env(2, kid_u));
+        PINT_credcache_insert(&c);
+        cred(&c, 5102, "C:client-u", env(3, kid_u));
+        PINT_credcache_insert(&c);
+        ret = PINT_credcache_purge_all();
+        cred(&c, 5101, "C:client-u", envs[2]);
+        CHECK(ret >= 2 && PINT_credcache_lookup(&c) == NULL,
+              "pki: CA change purges cached credentials");
+    }
+#endif
+    PINT_trust_store_swap(NULL);
+    CHECK(PINT_trust_store_get() == NULL && PINT_verify_certificate(ub) != 0,
+          "pki: no live store: verification fails closed");
+
+    sk_X509_pop_free(ca, X509_free); sk_X509_pop_free(cb, X509_free);
+    sk_X509_pop_free(cab, X509_free); sk_X509_pop_free(cba, X509_free);
+    sk_X509_pop_free(ca2, X509_free);
+    X509_free(ca_a); X509_free(ca_b); X509_free(ua); X509_free(ub);
+    EVP_PKEY_free(kca); EVP_PKEY_free(kcb); EVP_PKEY_free(ku); EVP_PKEY_free(kx);
+    {
+        const char *names[] = { "a.pem", "b.pem", "ab.pem", "ba.pem", "leaf.pem",
+            "empty.pem", "text.pem", "bad64.pem", "trunc.pem", "goodbad.pem" };
+        size_t i;
+        for (i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+            unlink(tpath(names[i]));
+        rmdir(tmpdir);
+    }
+}
+#endif /* ENABLE_SECURITY_CERT */
 
 int main(void)
 {
@@ -291,6 +525,10 @@ int main(void)
     CHECK(ret == 0 && pol.legacy_compat == 1,
           "reload 10: CryptoProfile compat live (legacy accepted)");
     test_config.crypto_profile = NULL;
+
+#ifdef ENABLE_SECURITY_CERT
+    pki_checks();
+#endif
 
     /* the ring taken before the first reload is still intact */
     CHECK(PINT_keyring_count(before) == 2, "pre-reload ring still intact");
