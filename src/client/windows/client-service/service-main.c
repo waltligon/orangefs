@@ -10,7 +10,12 @@
  * -- Run client as a service or console app
  */
 
+#ifdef ORANGEFS_WINFSP
+/* WinFsp must be included before Windows.h (WIN32_NO_STATUS) */
+#include <winfsp/winfsp.h>
+#else
 #include "dokan.h"
+#endif
 
 #include <Windows.h>
 #include <stdlib.h>
@@ -30,6 +35,9 @@
 #include "user-cache.h"
 /* #include "ldap-support.h" */
 #include "messages.h"
+#ifdef ORANGEFS_WINFSP
+#include "winfsp-interface.h"
+#endif
 
 #define WIN32ServiceName           "orangefs-client"
 #define WIN32ServiceDisplayName    "OrangeFS Client"
@@ -70,7 +78,9 @@ PORANGEFS_OPTIONS goptions;
 
 /* externs */
 extern wchar_t* convert_mbstring(const char* mbstr);
+#ifndef ORANGEFS_WINFSP
 extern int __cdecl dokan_loop(PORANGEFS_OPTIONS options);
+#endif
 
 void init_service_log()
 {
@@ -320,6 +330,68 @@ BOOL check_mount_point(const char *mount_point)
     return !(mask & (1 << drive));
 }
 
+/* check every configured mount point before starting */
+static BOOL check_mounts(PORANGEFS_OPTIONS options)
+{
+#ifdef ORANGEFS_WINFSP
+    int i;
+    DWORD attrs;
+    const ofs_mount_config_t *m;
+
+    if (options->mounts.count == 0)
+        return check_mount_point(options->mount_point);
+
+    for (i = 0; i < options->mounts.count; i++)
+    {
+        m = &options->mounts.mounts[i];
+        if (m->is_drive)
+        {
+            if (!check_mount_point(m->mount_point))
+            {
+                report_error_event("Fatal error: mount drive already in use",
+                    TRUE);
+                return FALSE;
+            }
+        }
+        else
+        {
+            /* WinFsp creates the directory mount point itself; it must
+               not exist yet, but its parent must */
+            attrs = GetFileAttributesA(m->mount_point);
+            if (attrs != INVALID_FILE_ATTRIBUTES)
+            {
+                report_error_event("Fatal error: directory mount point "
+                    "already exists", TRUE);
+                return FALSE;
+            }
+        }
+    }
+
+    return TRUE;
+#else
+    return check_mount_point(options->mount_point);
+#endif
+}
+
+#ifdef ORANGEFS_WINFSP
+/* console mode: Ctrl+C / close tears down all mounts */
+static BOOL WINAPI console_ctrl_handler(DWORD ctrl_type)
+{
+    switch (ctrl_type)
+    {
+    case CTRL_C_EVENT:
+    case CTRL_BREAK_EVENT:
+    case CTRL_CLOSE_EVENT:
+    case CTRL_SHUTDOWN_EVENT:
+        is_running = 0;
+        winfsp_request_stop();
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+#endif
+
 DWORD service_install()
 {
     SC_HANDLE sch_service;
@@ -544,7 +616,7 @@ void WINAPI service_main(DWORD argc, char *argv[])
     } */
 
     /* see if mount point is already in use */
-    if (!check_mount_point(options->mount_point)) {
+    if (!check_mounts(options)) {
         err = 1;
         goto service_main_exit;
     }
@@ -669,6 +741,14 @@ DWORD main_thread_start(PORANGEFS_OPTIONS options)
 DWORD main_thread_stop()
 {
     DWORD err = 0;
+#ifdef ORANGEFS_WINFSP
+    service_debug("main_thread_stop enter\n");
+
+    /* unmount every WinFsp mount; winfsp_run() returns afterwards */
+    winfsp_request_stop();
+
+    service_debug("main_thread_stop exit\n");
+#else
     LPWSTR w_mount_point;
     BOOL unmounted = FALSE;
 
@@ -689,6 +769,7 @@ DWORD main_thread_stop()
     }
 
     service_debug("main_thread_stop exit\n");
+#endif
 
     return err;
 }
@@ -797,8 +878,13 @@ DWORD WINAPI main_loop(LPVOID poptions)
     /*** main loop - run dokan client ***/
     if (is_running && ret == 0)
     {
+#ifdef ORANGEFS_WINFSP
+        /* runs every configured mount until stop is requested */
+        ret = winfsp_run(options);
+#else
         /* note: dokan_loop does not return normally */
         ret = dokan_loop(options);
+#endif
         if (ret == -1) {
           _snprintf(event_msg, sizeof(event_msg), "Fatal init error - no memory");
           report_startup_error(event_msg, ret);
@@ -961,7 +1047,11 @@ int main(int argc, char **argv, char **envp)
 
       /* override with mount point from command line */
       if (strlen(mount_point) > 0)
+      {
           strcpy(options->mount_point, mount_point);
+          /* a command-line mount point replaces configured mounts */
+          options->mounts.count = 0;
+      }
 
       /* turn debug on if specified on command line */
       if (cmd_debug)
@@ -990,7 +1080,7 @@ int main(int argc, char **argv, char **envp)
           gossip_set_logstamp(GOSSIP_LOGSTAMP_THREAD);
       }
 
-      if (!check_mount_point(options->mount_point))
+      if (!check_mounts(options))
       {
           _snprintf(error_msg, sizeof(error_msg), "Fatal error: %s already "
               "in use", options->mount_point);
@@ -1007,6 +1097,10 @@ int main(int argc, char **argv, char **envp)
       }
 
       is_running = 1;
+
+#ifdef ORANGEFS_WINFSP
+      SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+#endif
 
       /* process requests */
       err = main_loop(options);

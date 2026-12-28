@@ -1,0 +1,214 @@
+# OrangeFS Windows Client: WinFsp Backend and Multi-Filesystem Mounts
+
+This document describes the Windows client service built on
+[WinFsp](https://winfsp.dev) instead of Dokan v1, and its support for
+mounting several OrangeFS file systems, or several subtrees of one file
+system, at the same time.
+
+## Status
+
+| Area | State |
+|---|---|
+| Multi-mount `orangefs.cfg` parsing and validation | Implemented, unit tested (MSVC and gcc) |
+| Mount table lifecycle | Implemented, unit tested |
+| Path, NTSTATUS, FILETIME and attribute mapping | Implemented, unit tested |
+| WinFsp `FSP_FILE_SYSTEM_INTERFACE` backend | Implemented; MSVC `/W3 /WX` compile check and WinFsp import check in CI |
+| Service and console startup and teardown for N mounts | Implemented; MSVC compile check in CI |
+| End-to-end drive mount against a live OrangeFS server | **Not yet run.** This needs a Windows host with WinFsp installed, a Windows build of `libpvfs2`, and a reachable server (see "Remaining validation") |
+
+Dokan v1 is frozen with the 2.10 client. The Dokan sources
+(`dokan-interface.c`, `dokany-interface.c`) and the legacy `client-gui`
+are not part of the WinFsp build. They stay in the tree, unchanged, for
+2.10 maintenance builds.
+
+## Architecture
+
+    WinFsp kernel driver (winfsp-x64.sys)
+            |
+    winfsp-x64.dll  -- one FSP_FILE_SYSTEM + dispatcher per mount
+            |
+    winfsp-interface.c   FSP_FILE_SYSTEM_INTERFACE callbacks
+            |                 UserContext -> orangefs_mount_t
+            |-- mount-table.c   per-mount fs_id, root handle, serial, state
+            |-- mount-config.c  "mount" lines from orangefs.cfg
+            |-- winfsp-util.c   path / NTSTATUS / FILETIME / attributes
+            |-- cred.c, cert.c, user-cache.c  requestor credential mapping
+            |
+    fs.c  fs_*_on(fs_id, ...)  ->  PVFS_sys_*  (libpvfs2)
+
+Design points:
+
+* **No global single-mount state.** Each mount has an `orangefs_mount_t`
+  with its `fs_id`, root handle, mount point, volume label, read-only
+  flag and per-mount security settings. The mount's `FSP_FILE_SYSTEM`
+  `UserContext` points to it, and every callback starts from there.
+  The process-wide mount table is built once at startup. It is
+  read-only while dispatchers run and is torn down only after every
+  dispatcher has stopped.
+* **Multi-filesystem `fs.c`.** The client registers every pvfs2tab entry
+  (not only the first) and can register more file systems by URI.
+  Each operation has an `fs_*_on(fs_id, ...)` form. The older
+  `fs_*()` names remain as wrappers on the first file system for the
+  Dokan backend.
+* **Credentials.** On `Create`/`Open`, the requestor's access token (from
+  the WinFsp operation context) is mapped to an OrangeFS credential
+  through the existing user-list, certificate or LDAP mapping and the
+  user cache. That credential is stored in the per-open file context
+  and signs every later operation on the handle. A mount with its own
+  `key-file` gets credentials re-signed with that key.
+* **Security model.** The Windows layer exposes a permissive security
+  descriptor. The OrangeFS servers enforce POSIX permissions with the
+  requestor's signed credential on every request. `SetSecurity` is
+  accepted and ignored, because Windows ACLs are not stored.
+  `READONLY` in directory listings reflects the requestor's write
+  permission.
+* **Fail-closed I/O.** A short write is reported as an error, never as
+  partial success. A read at or past end of file returns
+  `STATUS_END_OF_FILE`.
+* **Paths.** WinFsp volume-relative UTF-16 paths (`\dir\file`) are
+  converted to UTF-8 OrangeFS paths under the mount's `root`. The
+  converter rejects `.` and `..` components, stream names (`:`),
+  invalid UTF-16 and overlong names. Name case is preserved, and the
+  volume reports case-sensitive search to match POSIX semantics.
+
+## Configuration (`orangefs.cfg`)
+
+A single legacy line keeps working unchanged:
+
+    mount O:
+
+Repeat `mount` to add more mounts, up to 16:
+
+    mount <mount-point> [<uri> | <fs-name>] [option=value ...]
+
+* `<mount-point>` is a drive letter (`O:`, `o`, `O:\`) or an absolute
+  directory such as `C:\mnt\ofs-org-a`. WinFsp creates the directory,
+  so it must not exist yet, but its parent must. Use quotes for paths
+  with spaces.
+* The file system is one of:
+  * omitted: the first entry of `orangefstab` / `pvfs2tab`
+  * `fs=<name>` or a bare `<name>`: the pvfs2tab entry with that file
+    system name
+  * `fs=<proto>://<host>:<port>/<fs-name>` or a bare URI: a config
+    server not listed in the tab file (`tcp`, `ib` or `portals`)
+* Options:
+
+| Option | Meaning |
+|---|---|
+| `label=<text>` | Volume label (1-31 characters). Defaults to the file system name |
+| `root=/path` | Export only this subtree (project or namespace scoping) |
+| `security-mode=default\|key\|certificate` | Per-mount override |
+| `key-file=<path>` | Per-mount client key (key mode) |
+| `signing-alg=<alg>` | Per-mount signature algorithm (`auto`, `ed25519`, ...) |
+| `read-only=yes\|no` | Mount the volume read-only |
+
+Example:
+
+    mount O:
+    mount P: tcp://meta1.example.org:3334/orangefs label=Projects
+    mount C:\mnt\ofs-org-a fs=scratch root=/org-a security-mode=key key-file=C:\OrangeFS\org-a.pem
+    mount "C:\mnt\ofs org b" fs=scratch root=/org-b read-only=yes
+
+The configuration is rejected if:
+
+* a mount point is duplicated in any spelling (`O:` and `o:\`)
+* a directory mount is nested inside another directory mount
+* a directory mount sits on a drive letter that is itself mounted
+* a mount point is invalid (relative path, `.`/`..`, `* ? " < > | :`)
+* a URI is malformed (unknown scheme, missing or out-of-range port,
+  missing file system name)
+* an option is unknown or invalid, or a file system is given twice
+* there are more than 16 mounts
+
+A `-mount` argument on the command line replaces the configured mounts
+with that single mount.
+
+## Prerequisites
+
+* Windows 10/11 or Windows Server 2016 or later, x64
+* WinFsp 2.x runtime. Build machines also need the **Developer**
+  feature (`inc\winfsp\winfsp.h` and `lib\winfsp-x64.lib` under
+  `C:\Program Files (x86)\WinFsp`). Install it with
+  `choco install winfsp -y` or with the MSI using `INSTALLLEVEL=1000`.
+* Visual Studio 2022 (MSVC) and CMake 3.16 or later
+* OpenSSL 3 (for example `vcpkg install openssl:x64-windows`)
+
+## Building
+
+Portable core and unit tests:
+
+    cmake -S src\client\windows\client-service -B build-winfsp -G "NMake Makefiles" ^
+          -DOFS_WITH_WINFSP=ON -DWINFSP_ROOT="C:\Program Files (x86)\WinFsp"
+    cmake --build build-winfsp
+    ctest --test-dir build-winfsp --output-on-failure
+
+On Linux or macOS, the same tests run without the WinFsp checks:
+
+    cmake -S src/client/windows/client-service -B build-winfsp
+    cmake --build build-winfsp && ctest --test-dir build-winfsp
+
+The client service is built with `ORANGEFS_WINFSP` defined, from these
+sources: `service-main.c`, `winfsp-interface.c`, `mount-config.c`,
+`mount-table.c`, `winfsp-util.c`, `fs.c`, `config.c`, `cred.c`,
+`cert.c`, `user-cache.c`, `io-cache.c` and `ldap-support.c`. Leave out
+`dokan-interface.c` and `dokany-interface.c`. Link it with `libpvfs2`
+(Windows build), OpenSSL `libcrypto`, `winfsp-x64.lib` (delay-load
+`winfsp-x64.dll`, as `FspLoad` expects), `ws2_32.lib` and
+`advapi32.lib`. The existing Visual Studio solution still builds the
+Dokan backend. Moving it to this source list is a follow-up.
+
+## CI
+
+`.github/workflows/windows-msvc.yml` runs on `windows-latest`. It:
+
+1. Builds OpenSSL 3 with vcpkg and compile-checks the crypto-agile,
+   key ring, issuer policy and object encryption sources.
+2. Runs the object encryption unit tests.
+3. Installs the WinFsp SDK and checks that its headers and import
+   library are present.
+4. Builds the WinFsp core and its unit tests with CMake at `/W4 /WX`,
+   with the WinFsp SDK checks enabled, and runs them under CTest.
+5. Compile-checks `winfsp-interface.c`, `fs.c`, `config.c`,
+   `service-main.c`, `cred.c` and the core with `ORANGEFS_WINFSP` at
+   `/W3 /WX`.
+6. Checks that every WinFsp entry point the backend imports is exported
+   by `winfsp-x64.lib`.
+
+A Linux job runs the same unit tests with gcc under ASan and UBSan.
+
+## Migration from Dokan v1
+
+* Uninstall Dokan v1 and install WinFsp. They can coexist, but only one
+  OrangeFS client service should run.
+* Existing `orangefs.cfg` files with a single `mount X:` line work as
+  before. `pvfs2tab` / `orangefstab` lookup is unchanged.
+* Directory mount points: Dokan needed an existing empty NTFS directory.
+  WinFsp creates the mount directory itself, so remove the empty
+  directory before starting the service.
+* User mapping (`user-mode list|certificate|ldap|server`), `user` lines,
+  permissions (`new-file-perms`, `new-dir-perms`) and debug options keep
+  their meaning.
+* Behavior changes:
+  * file names are case-sensitive, matching POSIX
+  * Windows ACL changes are ignored instead of being rejected
+  * short writes surface as I/O errors
+  * `SetVolumeLabel` lasts only for the current session
+* The legacy `client-gui` is not shipped with the WinFsp client.
+  Configuration is done through `orangefs.cfg`.
+
+## Remaining validation
+
+The following need a real Windows host with WinFsp, a Windows
+`libpvfs2` build and a reachable OrangeFS server. CI cannot run them:
+
+* Mount one drive letter and one directory mount point. Create, write,
+  read back, rename and delete files. Make, list and remove
+  directories. Check free space and the volume label.
+* Run several concurrent mounts against two file systems, and against
+  two `root=` subtrees of one file system. Stop and start the service
+  and use console Ctrl+C, and confirm every mount is removed.
+* Check credential mapping for user-list and certificate modes, a
+  per-mount `key-file`, and access-denied results for unmapped users.
+* Run Explorer, `robocopy` and `xcopy` workloads, memory-mapped files
+  (paging I/O with `ConstrainedIo`), and large sequential I/O
+  throughput against the Dokan v1 client.

@@ -13,6 +13,10 @@
 
 #include "wincommon.h"
 
+#include "mount-config.h"
+
+#include "mount-config.h"
+
 #define STR_BUF_LEN         320
 
 #define USER_MODE_NONE        0
@@ -64,6 +68,9 @@ typedef struct
     char signing_alg[32];
     char cert_dir_prefix[MAX_PATH];
     char ca_file[MAX_PATH];
+    /* multi-filesystem mounts from repeated "mount" lines; when empty
+       the single legacy mount_point is used */
+    ofs_mount_list_t mounts;
     /* LDAP_OPTIONS ldap; */
 } ORANGEFS_OPTIONS, *PORANGEFS_OPTIONS;
 

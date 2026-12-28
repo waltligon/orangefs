@@ -70,7 +70,7 @@ static KEYWORD_CB(cert_security);
 /* keyword processing callback definitions */
 CONFIG_KEYWORD_DEF config_keyword_defs[] = 
 {
-    { "mount", 1, 1, keyword_cb_mount },
+    { "mount", 1, MAX_ARGS, keyword_cb_mount },
     { "threads", 1, 1, keyword_cb_threads },
     { "user-mode", 1, 1, keyword_cb_user_mode },
     { "user", 2, 2, keyword_cb_user },
@@ -274,7 +274,27 @@ static void free_args(char** args) {
    An error is returned if there is an invalid number of arguments. */
 static KEYWORD_CB(mount)
 {
-    strncpy(options->mount_point, args[0], MAX_PATH);
+    char err[ERROR_MSG_LEN];
+
+    /* each "mount" line adds one mount (up to OFS_MAX_MOUNTS):
+       mount <point> [<uri>|<fs-name>] [fs=..] [label=..] [root=..]
+             [security-mode=..] [key-file=..] [signing-alg=..]
+             [read-only=..] */
+    if (ofs_mount_add_args(&options->mounts, args, -1, err,
+                           sizeof(err)) != 0)
+    {
+        _snprintf(error_msg, ERROR_MSG_LEN, "Fatal: configuration file - %s",
+            err);
+        return KEYWORD_ERR_INVALID_ARGS;
+    }
+
+    /* the first mount is also the legacy single mount point */
+    if (options->mounts.count == 1)
+    {
+        strncpy(options->mount_point,
+                options->mounts.mounts[0].mount_point, MAX_PATH - 1);
+        options->mount_point[MAX_PATH - 1] = ' ';
+    }
 
     return 0;
 }
@@ -909,6 +929,14 @@ int get_config(PORANGEFS_OPTIONS options,
         }
         line_num++;
     } /* feof */
+
+    /* cross-mount checks (duplicates, nesting, drive conflicts) */
+    if (ofs_mount_list_validate(&options->mounts, error_msg,
+                                error_msg_len) != 0)
+    {
+        ret = -1;
+        goto get_config_exit;
+    }
 
     /* Not needed
     if (options->user_mode == USER_MODE_NONE && 

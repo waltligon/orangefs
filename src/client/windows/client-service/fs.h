@@ -130,6 +130,93 @@ PVFS_fs_id fs_get_id(int fs_num);
 
 char *fs_get_name(int fs_num);
 
+
+/* multi-file-system variants: operate on the given fs_id */
+
+int fs_lookup_on(PVFS_fs_id fs_id,
+    char *fs_path,
+              PVFS_credential *credential,
+              PVFS_handle *handle);
+
+int fs_create_on(PVFS_fs_id fs_id,
+    char *fs_path,
+              PVFS_credential *credential,
+              PVFS_handle *handle,
+              unsigned int perms);
+
+int fs_remove_on(PVFS_fs_id fs_id,
+    char *fs_path,
+              PVFS_credential *credential);
+
+int fs_rename_on(PVFS_fs_id fs_id,
+    char *old_path, 
+              char *new_path,
+              PVFS_credential *credential);
+
+int fs_truncate_on(PVFS_fs_id fs_id,
+    char *fs_path,
+                PVFS_size size,
+                PVFS_credential *credential);
+
+int fs_getattr_on(PVFS_fs_id fs_id,
+    char *fs_path,
+               PVFS_credential *credential,
+               PVFS_sys_attr *attr);
+
+int fs_setattr_on(PVFS_fs_id fs_id,
+    char *fs_path,
+               PVFS_sys_attr *attr,
+               PVFS_credential *credential);
+
+int fs_mkdir_on(PVFS_fs_id fs_id,
+    char *fs_path,
+             PVFS_credential *credential,
+             PVFS_handle *handle,
+             unsigned int perms);
+
+int fs_io_on(PVFS_fs_id fs_id,
+    enum PVFS_io_type io_type,
+          char *fs_path,
+          void *buffer,
+          size_t buffer_len,
+          uint64_t offset,
+          PVFS_size *op_len,
+          PVFS_credential *credential);
+
+int fs_flush_on(PVFS_fs_id fs_id,
+    char *fs_path,
+             PVFS_credential *credential);
+
+int fs_find_files_on(PVFS_fs_id fs_id,
+    char *fs_path, 
+                  PVFS_credential *credential,              
+                  PVFS_ds_position *token,
+                  int32_t incount,
+                  int32_t *outcount,
+                  char **filename_array,
+                  PVFS_sys_attr *attr_array);
+
+int fs_get_diskfreespace_on(PVFS_fs_id fs_id,
+    PVFS_credential *credential,
+                         PVFS_size *free_bytes, 
+                         PVFS_size *total_bytes);
+
+/* number of file systems known to the client (tab entries + URI) */
+int fs_count(void);
+
+/* fs_id of the n-th known file system that was added successfully;
+   returns PVFS_FS_ID_NULL if none */
+PVFS_fs_id fs_get_id_by_index(int n);
+
+/* look up an added file system by pvfs2tab file system name */
+int fs_find_by_name(const char *fs_name, PVFS_fs_id *fs_id);
+
+/* add (or reuse) a file system given a config server URI such as
+   "tcp://host:3334" and a file system name */
+int fs_add_uri(const char *server, const char *fs_name,
+               const char *mnt_dir, PVFS_fs_id *fs_id,
+               char *error_msg, size_t error_msg_len);
+
 int fs_finalize();
 
 #endif
