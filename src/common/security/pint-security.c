@@ -654,7 +654,17 @@ int PINT_verify_capability(const PVFS_capability *cap)
     unsigned char *canon = NULL;
     EVP_PKEY *bound_key = NULL;
     int nsegs, ret, pre;
-    
+
+    /* the null capability (blank issuer, no rights) carries no signature;
+     * accept it before the parameter checks.  With the capability cache
+     * enabled the server never got here for it, so --disable-capcache
+     * builds refused every request with a null capability (getconfig). */
+    if (cap != NULL && cap->issuer != NULL && PINT_capability_is_null(cap))
+    {
+        gossip_debug(GOSSIP_SECURITY_DEBUG, "Verified null capability\n");
+        return 1;
+    }
+
     if (cap == NULL || cap->issuer == NULL || cap->signature == NULL ||
         (cap->num_handles != 0 && cap->handle_array == NULL))
     {
