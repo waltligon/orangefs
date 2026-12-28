@@ -273,6 +273,38 @@ static int iterate_root_squash_wildcards(
     return 0;
 }
 
+#if defined(ENABLE_SECURITY_KEY) || defined(ENABLE_SECURITY_CERT)
+/* replace uid/gid 0 in request attributes with the requester's mapped ids */
+static void clamp_root_attr_ids(struct PINT_server_op *s_op,
+                                PVFS_uid uid, PVFS_gid gid)
+{
+    PVFS_object_attr *a = NULL;
+
+    switch (s_op->req->op)
+    {
+    case PVFS_SERV_SETATTR:
+        a = &s_op->req->u.setattr.attr;
+        break;
+    case PVFS_SERV_MKDIR:
+        a = &s_op->req->u.mkdir.attr;
+        break;
+    case PVFS_SERV_CREATE:
+        a = &s_op->req->u.create.attr;
+        break;
+    default:
+        return;
+    }
+    if (a->owner == 0 && uid != 0)
+    {
+        a->owner = uid;
+    }
+    if (a->group == 0 && gid != 0)
+    {
+        a->group = gid;
+    }
+}
+#endif
+
 /* Translate_ids will return 1 if it did some uid/gid squashing, 0 otherwise */
 static int translate_ids(PVFS_fs_id fsid,
                          PVFS_uid uid,
@@ -511,8 +543,10 @@ static PINT_sm_action prelude_validate(struct PINT_smcb *smcb,
                           &translated_gid,
                           s_op->addr) == 1)
         {
-            /* TODO: not applicable to certificates */
-            /* modify the credential. doesn't support secondary groups */
+            /* modify the credential. doesn't support secondary groups.
+             * The re-signed credential has a local "S:" issuer, whose ids
+             * PINT_map_credential uses as-is in certificate mode too, so
+             * the squash is not undone by re-mapping the certificate. */
             cred->userid = translated_uid;
             cred->group_array[0] = translated_gid;
             cred->num_groups = 1;
@@ -549,6 +583,16 @@ static PINT_sm_action prelude_validate(struct PINT_smcb *smcb,
                 s_op->req->u.create.attr.group = translated_gid;
             }
         }
+#if defined(ENABLE_SECURITY_KEY) || defined(ENABLE_SECURITY_CERT)
+        else if (!PINT_security_cred_is_admin(cred))
+        {
+            /* issuer-scoped root squash: PINT_map_credential already
+             * squashed uid/gid 0 of a non-admin issuer; also keep its
+             * requests from creating or chowning objects to uid/gid 0 */
+            clamp_root_attr_ids(s_op, uid,
+                                num_groups ? group_array[0] : uid);
+        }
+#endif
     }
 
     /* check capability cache for non-null capabilities */

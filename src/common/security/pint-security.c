@@ -43,6 +43,7 @@
 #include "pint-crypto-agile.h"
 #include "pint-keyring.h"
 #include "pint-security-policy.h"
+#include "pint-issuer-policy.h"
 #include "pint-openssl-compat.h"
 
 #ifdef ENABLE_SECURITY_CERT
@@ -981,6 +982,80 @@ verify_sig:
 #endif
 
     return ret;
+}
+
+int PINT_security_cred_is_admin(const PVFS_credential *cred)
+{
+    struct server_configuration_s *config =
+        PINT_server_config_mgr_get_config();
+    const char *list = config ? config->admin_issuers : NULL;
+#ifdef ENABLE_SECURITY_CERT
+    X509 *cert = NULL;
+    char subject[512];
+    int match;
+#endif
+
+    if (cred == NULL || cred->issuer == NULL || cred->issuer[0] == '\0' ||
+        IS_UNSIGNED_CRED(cred))
+    {
+        return 0;
+    }
+    if (strncmp(cred->issuer, "S:", 2) == 0)
+    {
+        return is_local_server_issuer(config, cred->issuer) &&
+               (list == NULL || PINT_issuer_list_match(list, cred->issuer));
+    }
+#ifdef ENABLE_SECURITY_CERT
+    /* the issuer string of a user credential is not authenticated in
+     * certificate mode; the certificate (already verified against the
+     * local CA) is */
+    if (list == NULL)
+    {
+        return 1;
+    }
+    if (PINT_cert_to_X509(&cred->certificate, &cert) != 0 || cert == NULL)
+    {
+        return 0;
+    }
+    subject[0] = '\0';
+    X509_NAME_oneline(X509_get_subject_name(cert), subject, sizeof(subject));
+    X509_free(cert);
+    match = PINT_issuer_list_match(list, subject);
+    return match;
+#else
+    if (list == NULL)
+    {
+        /* the credential verified against a key bound to this issuer in
+         * the local KeyStore */
+        return PINT_keyring_has_issuer(PINT_security_keyring(),
+                                       cred->issuer);
+    }
+    return PINT_issuer_list_match(list, cred->issuer);
+#endif
+}
+
+int PINT_security_squash_non_admin(const PVFS_credential *cred,
+                                   PVFS_uid *uid, uint32_t num_groups,
+                                   PVFS_gid *group_array)
+{
+    uint32_t i;
+    int has_root = (uid != NULL && *uid == 0);
+
+    for (i = 0; !has_root && group_array && i < num_groups; i++)
+    {
+        has_root = (group_array[i] == 0);
+    }
+    if (!has_root || PINT_security_cred_is_admin(cred))
+    {
+        return 0;
+    }
+    gossip_debug(GOSSIP_SECURITY_DEBUG, "Security: root ids from non-admin "
+                 "issuer %s squashed\n",
+                 (cred && cred->issuer) ? cred->issuer : "(none)");
+    return PINT_issuer_squash_root((uint32_t *) uid, num_groups,
+                                   (uint32_t *) group_array,
+                                   PINT_ISSUER_SQUASH_UID,
+                                   PINT_ISSUER_SQUASH_GID);
 }
 
 #if OPENSSL_VERSION_NUMBER < 0x10100000L

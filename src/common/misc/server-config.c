@@ -382,6 +382,8 @@ static const configoption_t options[] =
      * RevokedKeyIDs: comma separated hex key ids to reject.
      * CAKeyFile: certificate mode, CA private key for issuing user
      *   certificates when ServerKey is not the CA key.
+     * AdminIssuers: issuers whose uid 0 is root (PINT_CAP_ADMIN, no
+     *   squash); default: every issuer of the local trust domain.
      */
     {"SigningAlgorithm", ARG_STR, get_crypto_agility_option, NULL,
         CTX_DEFAULTS|CTX_SERVER_OPTIONS|CTX_SECURITY, NULL},
@@ -392,6 +394,8 @@ static const configoption_t options[] =
     {"RevokedKeyIDs", ARG_STR, get_crypto_agility_option, NULL,
         CTX_DEFAULTS|CTX_SERVER_OPTIONS|CTX_SECURITY, NULL},
     {"CAKeyFile", ARG_STR, get_crypto_agility_option, NULL,
+        CTX_DEFAULTS|CTX_SERVER_OPTIONS|CTX_SECURITY, NULL},
+    {"AdminIssuers", ARG_STR, get_crypto_agility_option, NULL,
         CTX_DEFAULTS|CTX_SERVER_OPTIONS|CTX_SECURITY, NULL},
 
     /* DN used for root of generated user certificate subject DN
@@ -3694,6 +3698,8 @@ DOTCONF_CB(get_crypto_agility_option)
         field = &config_s->revoked_key_ids;
     else if (strcasecmp(cmd->name, "CAKeyFile") == 0)
         field = &config_s->ca_key_path;
+    else if (strcasecmp(cmd->name, "AdminIssuers") == 0)
+        field = &config_s->admin_issuers;
     if (field == NULL)
     {
         return "Unknown crypto agility option\n";
@@ -4179,6 +4185,8 @@ void PINT_config_release(struct server_configuration_s *config_s)
         config_s->revoked_key_ids = NULL;
         free(config_s->ca_key_path);
         config_s->ca_key_path = NULL;
+        free(config_s->admin_issuers);
+        config_s->admin_issuers = NULL;
 
         if (config_s->bmi_opts)
         {

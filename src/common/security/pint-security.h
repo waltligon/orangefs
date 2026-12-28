@@ -154,6 +154,28 @@ int PINT_init_credential(PVFS_credential *cred);
 int PINT_sign_credential(PVFS_credential *cred);
 int PINT_verify_credential(const PVFS_credential *cred);
 
+/* Issuer-scoped administration (server, key and certificate modes).
+ *
+ * uid 0 is only root -- and so only receives PINT_CAP_ADMIN and bypasses
+ * permission checks -- when the credential comes from an admin issuer:
+ *   - "S:<alias>" of a server of this file system;
+ *   - with AdminIssuers set: an issuer (key mode) or certificate subject
+ *     DN (certificate mode) matching the list ("S:*", "C:*" and other
+ *     trailing-'*' prefixes allowed);
+ *   - without AdminIssuers: any issuer with a key in the local KeyStore
+ *     (key mode), or any certificate that chains to the local CA
+ *     (certificate mode), which keeps single-organization setups as
+ *     before.
+ * Any other issuer is root squashed (uid 0 and gid 0 become 65534).
+ *
+ * PINT_security_cred_is_admin returns 1 for an admin issuer, else 0.
+ * PINT_security_squash_non_admin applies the squash to mapped ids and
+ * returns 1 if it changed them. */
+int PINT_security_cred_is_admin(const PVFS_credential *cred);
+int PINT_security_squash_non_admin(const PVFS_credential *cred,
+                                   PVFS_uid *uid, uint32_t num_groups,
+                                   PVFS_gid *group_array);
+
 void PINT_security_error(const char *prefix, 
                          int err);
 

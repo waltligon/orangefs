@@ -229,6 +229,7 @@ typedef struct server_configuration_s
     char *legacy_crypto_compat;      /* LegacyCryptoCompat yes|no */
     char *revoked_key_ids;           /* RevokedKeyIDs */
     char *ca_key_path;               /* CAKeyFile (certificate mode) */
+    char *admin_issuers;             /* AdminIssuers (see pint-security.h) */
     char *user_cert_dn;              /* dn that forms the root of the 
                                       * user certificate dn
                                       */

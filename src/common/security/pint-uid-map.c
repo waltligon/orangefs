@@ -93,10 +93,10 @@ static int check_ca_cert(PVFS_credential *cred)
 #endif
 
 /* map credential to uid/group list */
-int PINT_map_credential(PVFS_credential *cred, 
-                        PVFS_uid *uid,
-                        uint32_t *num_groups,
-                        PVFS_gid *group_array)
+static int map_credential_ids(PVFS_credential *cred,
+                              PVFS_uid *uid,
+                              uint32_t *num_groups,
+                              PVFS_gid *group_array)
 {
     int ret = 0; 
 #ifdef ENABLE_CERTCACHE
@@ -201,4 +201,61 @@ int PINT_map_credential(PVFS_credential *cred,
     return ret;
 }
 
+#ifdef ENABLE_SECURITY_CERT
+/* ids carried in the credential itself (server-issued credentials) */
+static int credential_ids(PVFS_credential *cred, PVFS_uid *uid,
+                          uint32_t *num_groups, PVFS_gid *group_array)
+{
+    if (cred->num_groups == 0 || cred->num_groups > PVFS_SYS_LIMIT_GROUPS ||
+        cred->group_array == NULL)
+    {
+        return -PVFS_EINVAL;
+    }
+    *uid = cred->userid;
+    *num_groups = cred->num_groups;
+    memcpy(group_array, cred->group_array,
+           cred->num_groups * sizeof(PVFS_gid));
+    return 0;
+}
+#endif
 
+int PINT_map_credential(PVFS_credential *cred, 
+                        PVFS_uid *uid,
+                        uint32_t *num_groups,
+                        PVFS_gid *group_array)
+{
+    int ret;
+
+    if (cred == NULL || uid == NULL || num_groups == NULL)
+    {
+        return -PVFS_EINVAL;
+    }
+
+#ifdef ENABLE_SECURITY_CERT
+    /* "S:" credentials are only accepted from local servers with a server
+     * key (PINT_verify_credential); their ids are authoritative.  This is
+     * how a root squash applied in the prelude (which re-signs the
+     * credential as the server) survives in certificate mode instead of
+     * being re-mapped from the user certificate back to root. */
+    if (!IS_UNSIGNED_CRED(cred) && cred->issuer &&
+        strncmp(cred->issuer, "S:", 2) == 0)
+    {
+        ret = credential_ids(cred, uid, num_groups, group_array);
+    }
+    else
+#endif
+    {
+        ret = map_credential_ids(cred, uid, num_groups, group_array);
+    }
+
+#if defined(ENABLE_SECURITY_KEY) || defined(ENABLE_SECURITY_CERT)
+    /* issuer-scoped root squash: uid/gid 0 is root only for admin
+     * issuers (see PINT_security_cred_is_admin) */
+    if (ret == 0 && !IS_UNSIGNED_CRED(cred))
+    {
+        PINT_security_squash_non_admin(cred, uid, *num_groups, group_array);
+    }
+#endif
+
+    return ret;
+}

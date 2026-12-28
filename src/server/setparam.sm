@@ -361,7 +361,9 @@ static inline int PINT_get_object_ref_setparam(
  * server-wide state (security timeout enforcement, server mode, debug and
  * event masks, sync policy, cache dropping, perf counters) and requires an
  * administrative capability.  PINT_CAP_ADMIN is only granted by
- * PINT_get_capabilities() to uid 0.
+ * PINT_get_capabilities() to uid 0, and in key and certificate modes uid 0
+ * survives credential mapping only for admin issuers
+ * (PINT_security_cred_is_admin); other issuers are root squashed.
  *
  * returns 0 if permitted, -PVFS_EACCES otherwise
  */
