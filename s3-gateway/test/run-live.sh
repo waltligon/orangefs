@@ -1,0 +1,122 @@
+#!/bin/bash
+# Live end-to-end test: isolated OrangeFS server + ofs-s3-gw + boto3 suite.
+#
+# usage: test/run-live.sh <ofs-install-prefix> [ofs-port] [gateway-port]
+# Everything lives under /tmp/ofs-s3-<ofs-port>; all processes started here
+# are stopped on exit.  Requires a key-security OrangeFS build installed at
+# <prefix> and a python3 with boto3 + cryptography (PYTHON=...).
+set -u
+INST=$(readlink -f "$1"); PORT=${2:-3610}; GWPORT=${3:-3620}
+HERE=$(cd "$(dirname "$0")/.." && pwd)
+W=/tmp/ofs-s3-$PORT
+PY=${PYTHON:-python3}
+GW=${GW_BIN:-$HERE/target/release/ofs-s3-gw}
+MNT=/mnt/ofs-s3-$PORT
+export LD_LIBRARY_PATH=$INST/lib PVFS2TAB_FILE=$W/pvfs2tab
+
+cleanup() {
+  [ -f $W/gw.pid ] && kill $(cat $W/gw.pid) 2>/dev/null
+  [ -f $W/gw2.pid ] && kill $(cat $W/gw2.pid) 2>/dev/null
+  sleep 1
+  [ -f $W/server.pid ] && kill $(cat $W/server.pid) 2>/dev/null
+  sleep 2
+  pkill -f "$W/fs.conf" 2>/dev/null
+  pkill -f "$W/gateway.toml" 2>/dev/null
+  pkill -f "$W/gateway2.toml" 2>/dev/null
+  sleep 1
+  echo "leftover processes:"; pgrep -af "$W/" || echo "  none"
+}
+trap cleanup EXIT
+
+rm -rf $W; mkdir -p $W; chmod 700 $W
+# --- keys: server key, host client key (compiled-in path of this build) ---
+openssl genrsa -out $W/serverkey.pem 2048 2>/dev/null
+mkdir -p $INST/etc
+[ -f $INST/etc/pvfs2-clientkey.pem ] || openssl genrsa -out $INST/etc/pvfs2-clientkey.pem 2048 2>/dev/null
+chmod 600 $W/serverkey.pem $INST/etc/pvfs2-clientkey.pem
+{ echo "S:localhost"; openssl rsa -in $W/serverkey.pem -pubout 2>/dev/null
+  echo "C:$(hostname)"; openssl rsa -in $INST/etc/pvfs2-clientkey.pem -pubout 2>/dev/null; } > $W/keystore
+# --- OrangeFS server ---
+perl $INST/bin/pvfs2-genconfig --quiet --protocol tcp --tcpport $PORT \
+  --ioservers localhost --metaservers localhost --storage $W/data --metadata $W/meta \
+  --logfile $W/server.log --keystore $W/keystore --serverkey $W/serverkey.pem $W/fs.conf < /dev/null || exit 2
+echo "tcp://localhost:$PORT/orangefs $MNT pvfs2 defaults 0 0" > $W/pvfs2tab
+$INST/sbin/pvfs2-server $W/fs.conf -f -a localhost > $W/mkfs.out 2>&1
+$INST/sbin/pvfs2-server $W/fs.conf -a localhost -p $W/server.pid > $W/server.out 2>&1
+sleep 2
+$INST/bin/pvfs2-ping -m $MNT > $W/ping.out 2>&1 || { echo "server not up"; tail $W/ping.out; exit 3; }
+echo "OrangeFS server up on port $PORT"
+# S3 namespace root (world-writable so mapped identities can create buckets) + a directory OUTSIDE it
+$INST/bin/pvfs2-mkdir $MNT/s3 && $INST/bin/pvfs2-chmod 777 $MNT/s3
+$INST/bin/pvfs2-mkdir $MNT/outside && echo "top secret outside the S3 root" > $W/secret.txt && \
+  $INST/bin/pvfs2-cp $W/secret.txt $MNT/outside/secret.txt >/dev/null
+# --- STS trust material (test-only, generated per run, never committed) ---
+openssl rand -hex 32 > $W/master.key; chmod 600 $W/master.key
+openssl genpkey -algorithm ed25519 -out $W/issuer-ed25519.pem 2>/dev/null
+openssl pkey -in $W/issuer-ed25519.pem -pubout -out $W/issuer-ed25519.pub.pem
+: > $W/revoked-subjects
+cat > $W/gateway.toml <<EOF
+listen = "127.0.0.1:$GWPORT"
+region = "us-east-1"
+
+[orangefs]
+root = "/s3"
+client_key = "$INST/etc/pvfs2-clientkey.pem"
+blocking_threads = 8
+io_chunk_bytes = 4194304
+
+[sts]
+master_key_file = "$W/master.key"
+jwt_issuer = "https://issuer.test.example.org"
+jwt_audience = "ofs-s3-gateway"
+jwt_public_key = "$W/issuer-ed25519.pub.pem"
+jwt_algorithms = ["EdDSA"]
+revoked_subjects_file = "$W/revoked-subjects"
+default_session_secs = 3600
+max_session_secs = 3600
+
+[[identity]]
+subject = "agent-a@org-one.example"
+uid = 2001
+gid = 2001
+
+[[identity]]
+subject = "agent-b@org-two.example"
+uid = 2002
+gid = 2002
+
+[[identity]]
+subject = "agent-revoked@org-one.example"
+uid = 2003
+gid = 2003
+
+[[identity]]
+subject = "agent-late-revoke@org-one.example"
+uid = 2004
+gid = 2004
+
+# the local test user's own uid, so the POSIX CLI tools (which sign as the
+# invoking user) can write into this identity's bucket
+[[identity]]
+subject = "agent-posix@org-one.example"
+uid = $(id -u)
+gid = $(id -g)
+EOF
+[ "$(id -u)" = 0 ] && { echo "run as an unprivileged user"; exit 5; }
+RUST_LOG=${RUST_LOG:-info} $GW --config $W/gateway.toml > $W/gw.log 2>&1 &
+echo $! > $W/gw.pid
+for i in $(seq 1 50); do grep -q listening $W/gw.log && break; sleep 0.2; done
+grep listening $W/gw.log || { echo "gateway failed"; cat $W/gw.log; exit 4; }
+# second, independent gateway process sharing only the master key and trust
+# config (active-active redundancy: sessions minted on one verify on the other)
+GWPORT2=$((GWPORT + 1))
+sed "s/127.0.0.1:$GWPORT/127.0.0.1:$GWPORT2/" $W/gateway.toml > $W/gateway2.toml
+RUST_LOG=${RUST_LOG:-info} $GW --config $W/gateway2.toml > $W/gw2.log 2>&1 &
+echo $! > $W/gw2.pid
+for i in $(seq 1 50); do grep -q listening $W/gw2.log && break; sleep 0.2; done
+# --- suite ---
+OFS_BIN=$INST/bin OFS_MNT=$MNT WORK=$W GW_URL=http://127.0.0.1:$GWPORT GW2_URL=http://127.0.0.1:$GWPORT2 $PY $HERE/test/e2e_s3.py
+rc=$?
+echo "gateway internal errors/panics: $(cat $W/gw.log $W/gw2.log | grep -cE 'InternalError|panicked')"
+echo "server log errors:  $(grep -ciE 'error|failed verification' $W/server.log)"
+exit $rc

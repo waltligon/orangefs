@@ -1,0 +1,420 @@
+/*
+ * ofs_ffi.c - thin C shim between the Rust S3 gateway and libpvfs2.
+ *
+ * Every function here is blocking and is only called from the gateway's
+ * bounded blocking pool (never from a tokio async worker).  Handles and
+ * file system ids are passed as plain integers; errors are returned as
+ * negative errno values.
+ *
+ * Credentials: the gateway is a trusted client host (like pvfs2-client-core).
+ * It signs per-user credentials in-process with the host client key using
+ * the crypto-agile envelope (PINT_sig_*), instead of fork/exec of
+ * pvfs2-gencred per request.  uid 0 / gid 0 are refused here as a last line
+ * of defence (the Rust identity map also refuses them).
+ */
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/stat.h>
+
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+
+#include "pvfs2.h"
+#include "pvfs2-util.h"
+#include "pvfs2-request.h"
+
+#ifndef OFS_FFI_NO_SECURITY
+#include "pint-crypto-agile.h"
+#endif
+
+#define OFS_NAME_MAX 256
+
+/* Buffers libpvfs2 returns (readdir arrays etc.) come from its own
+ * allocator (PINT_malloc, which adds a header) and must be released with
+ * it, never with libc free(). */
+extern void PINT_free2(void *mem);
+
+typedef struct ofs_stat {
+    int32_t  type;      /* 1 file, 2 dir, 3 symlink, 0 other */
+    uint32_t uid;
+    uint32_t gid;
+    uint32_t perms;
+    uint64_t size;
+    uint64_t mtime;
+    uint64_t ctime;
+} ofs_stat_t;
+
+typedef struct ofs_dirent {
+    char     name[OFS_NAME_MAX + 1];
+    int32_t  type;
+    int32_t  err;
+    uint64_t handle;
+    uint64_t size;
+    uint64_t mtime;
+} ofs_dirent_t;
+
+static int to_errno(int ret)
+{
+    if (ret >= 0) return ret;
+    int e = PVFS_get_errno_mapping(-ret);
+    if (e <= 0 || e > 4095) e = EIO;
+    return -e;
+}
+
+static int map_type(PVFS_ds_type t)
+{
+    switch (t) {
+    case PVFS_TYPE_METAFILE:  return 1;
+    case PVFS_TYPE_DIRECTORY: return 2;
+    case PVFS_TYPE_SYMLINK:   return 3;
+    default:                  return 0;
+    }
+}
+
+static PVFS_object_ref mkref(int32_t fs, uint64_t h)
+{
+    PVFS_object_ref r;
+    memset(&r, 0, sizeof(r));
+    r.fs_id = fs;
+    r.handle = (PVFS_handle) h;
+    return r;
+}
+
+/* only the fields the mask/type say are valid are heap-owned */
+static void free_sys_attr_strings(PVFS_sys_attr *a)
+{
+    PVFS_util_release_sys_attr(a);
+}
+
+int ofs_init(int32_t *fs_id_out)
+{
+    int ret = PVFS_util_init_defaults();
+    if (ret < 0) return to_errno(ret);
+    ret = PVFS_util_get_default_fsid(fs_id_out);
+    return to_errno(ret);
+}
+
+void ofs_finalize(void)
+{
+    PVFS_sys_finalize();
+}
+
+/* --------------------------------------------------------------------- */
+/* credentials                                                            */
+/* --------------------------------------------------------------------- */
+
+void ofs_cred_free(void *p)
+{
+    PVFS_credential *c = (PVFS_credential *) p;
+    if (!c) return;
+    free(c->group_array);
+    free(c->issuer);
+    free(c->signature);
+    free(c->certificate.buf);
+    free(c);
+}
+
+/* Returns a heap credential for uid/gid valid for ttl seconds, signed with
+ * the client key at keypath (key-based security builds).  issuer_host is
+ * the "C:<host>" alias the servers have in their keystore (NULL: hostname).
+ * On error returns NULL and writes a message into err. */
+void *ofs_cred_new(uint32_t uid, uint32_t gid, uint32_t ttl,
+                   const char *keypath, const char *issuer_host,
+                   char *err, size_t errlen)
+{
+    PVFS_credential *c;
+    char host[256];
+
+    if (uid == 0 || gid == 0) {
+        snprintf(err, errlen, "refusing to issue a credential for uid/gid 0");
+        return NULL;
+    }
+    c = calloc(1, sizeof(*c));
+    if (!c) { snprintf(err, errlen, "out of memory"); return NULL; }
+    c->userid = uid;
+    c->num_groups = 1;
+    c->group_array = calloc(1, sizeof(PVFS_gid));
+    c->issuer = calloc(PVFS_SYS_LIMIT_ISSUER + 1, 1);
+    if (!c->group_array || !c->issuer) goto oom;
+    c->group_array[0] = gid;
+    if (issuer_host && issuer_host[0]) {
+        snprintf(c->issuer, PVFS_SYS_LIMIT_ISSUER, "C:%.120s", issuer_host);
+    } else {
+        gethostname(host, sizeof(host) - 1);
+        host[sizeof(host) - 1] = '\0';
+        snprintf(c->issuer, PVFS_SYS_LIMIT_ISSUER, "C:%.120s", host);
+    }
+    c->timeout = (PVFS_time) (time(NULL) + (ttl ? ttl : 3600));
+
+#ifndef OFS_FFI_NO_SECURITY
+    {
+        FILE *f;
+        struct stat st;
+        EVP_PKEY *key = NULL;
+        PINT_sig_seg segs[PINT_SIG_MAX_PAYLOAD_SEGS];
+        PINT_sig_cred_fields fields;
+        unsigned char *canon = NULL;
+        uint32_t sig_len = 0;
+        int alg, nsegs, ret;
+
+        if (!keypath) { snprintf(err, errlen, "no client key configured"); goto fail; }
+        f = fopen(keypath, "rb");
+        if (!f) { snprintf(err, errlen, "cannot open client key: %s", strerror(errno)); goto fail; }
+        if (fstat(fileno(f), &st) == 0 && (st.st_mode & (S_IRWXG | S_IRWXO))) {
+            fclose(f);
+            snprintf(err, errlen, "client key must not be group/other accessible");
+            goto fail;
+        }
+        key = PEM_read_PrivateKey(f, NULL, NULL, NULL);
+        fclose(f);
+        if (!key) { snprintf(err, errlen, "cannot parse client key"); goto fail; }
+        alg = PINT_sig_alg_for_key(key, 0);
+        if (alg <= 0) { EVP_PKEY_free(key); snprintf(err, errlen, "client key cannot sign: %s", PINT_sig_strerror(alg)); goto fail; }
+        c->signature = malloc(PVFS_SYS_LIMIT_SIGNATURE);
+        if (!c->signature) { EVP_PKEY_free(key); goto oom; }
+        fields.userid = c->userid;
+        fields.num_groups = c->num_groups;
+        fields.groups = (const uint32_t *) c->group_array;
+        fields.issuer = c->issuer;
+        fields.timeout = (uint64_t) c->timeout;
+        nsegs = PINT_sig_cred_payload(&fields, alg == PINT_SIG_ALG_LEGACY_RSA_SHA1, segs, &canon);
+        if (nsegs <= 0) { EVP_PKEY_free(key); snprintf(err, errlen, "cannot encode credential"); goto fail; }
+        ret = PINT_sig_sign(PINT_SIG_CTX_CREDENTIAL, alg, key, segs, nsegs,
+                            (unsigned char *) c->signature, PVFS_SYS_LIMIT_SIGNATURE, &sig_len);
+        PINT_sig_payload_free(canon);
+        EVP_PKEY_free(key);
+        if (ret != PINT_SIG_OK) { snprintf(err, errlen, "credential signing failed: %s", PINT_sig_strerror(ret)); goto fail; }
+        c->sig_size = sig_len;
+    }
+#else
+    (void) keypath;
+#endif
+    return c;
+oom:
+    snprintf(err, errlen, "out of memory");
+fail:
+    ofs_cred_free(c);
+    return NULL;
+}
+
+uint64_t ofs_cred_timeout(const void *p)
+{
+    return p ? (uint64_t) ((const PVFS_credential *) p)->timeout : 0;
+}
+
+/* --------------------------------------------------------------------- */
+/* namespace                                                              */
+/* --------------------------------------------------------------------- */
+
+int ofs_lookup_root(const void *cred, int32_t fs, uint64_t *out)
+{
+    PVFS_sysresp_lookup resp;
+    memset(&resp, 0, sizeof(resp));
+    int ret = PVFS_sys_lookup(fs, "/", (const PVFS_credential *) cred, &resp,
+                              PVFS2_LOOKUP_LINK_NO_FOLLOW, NULL);
+    if (ret < 0) return to_errno(ret);
+    *out = resp.ref.handle;
+    return 0;
+}
+
+int ofs_stat(const void *cred, int32_t fs, uint64_t h, int want_size, ofs_stat_t *out)
+{
+    PVFS_sysresp_getattr resp;
+    uint32_t mask = PVFS_ATTR_SYS_COMMON_ALL;
+    int ret;
+    if (want_size) mask |= PVFS_ATTR_SYS_SIZE;
+    memset(&resp, 0, sizeof(resp));
+    ret = PVFS_sys_getattr(mkref(fs, h), mask, (const PVFS_credential *) cred, &resp, NULL);
+    if (ret < 0) return to_errno(ret);
+    memset(out, 0, sizeof(*out));
+    out->type = map_type(resp.attr.objtype);
+    out->uid = resp.attr.owner;
+    out->gid = resp.attr.group;
+    out->perms = resp.attr.perms;
+    out->size = (resp.attr.mask & PVFS_ATTR_SYS_SIZE) ? (uint64_t) resp.attr.size : 0;
+    out->mtime = resp.attr.mtime;
+    out->ctime = resp.attr.ctime;
+    free_sys_attr_strings(&resp.attr);
+    return 0;
+}
+
+/* Resolve exactly ONE path segment below parent without following a
+ * symlink.  The caller walks segment by segment and rejects symlinks, so
+ * no symlink anywhere in a bucket/key path is ever traversed. */
+int ofs_lookup1(const void *cred, int32_t fs, uint64_t parent, const char *name,
+                uint64_t *out_handle, ofs_stat_t *out_st)
+{
+    PVFS_sysresp_lookup resp;
+    int ret;
+    if (!name || !name[0] || strchr(name, '/') || !strcmp(name, ".") || !strcmp(name, ".."))
+        return -EINVAL;
+    if (strlen(name) > OFS_NAME_MAX) return -ENAMETOOLONG;
+    memset(&resp, 0, sizeof(resp));
+    ret = PVFS_sys_ref_lookup(fs, (char *) name, mkref(fs, parent),
+                              (const PVFS_credential *) cred, &resp,
+                              PVFS2_LOOKUP_LINK_NO_FOLLOW, NULL);
+    if (ret < 0) return to_errno(ret);
+    *out_handle = resp.ref.handle;
+    return ofs_stat(cred, fs, resp.ref.handle, 0, out_st);
+}
+
+static PVFS_sys_attr mkattr(uint32_t uid, uint32_t gid, uint32_t mode)
+{
+    PVFS_sys_attr a;
+    memset(&a, 0, sizeof(a));
+    a.owner = uid;
+    a.group = gid;
+    a.perms = mode & 0777; /* OrangeFS rejects setuid/setgid/sticky bits */
+    a.atime = a.mtime = a.ctime = (PVFS_time) time(NULL);
+    a.mask = PVFS_ATTR_SYS_ALL_SETABLE;
+    return a;
+}
+
+int ofs_create(const void *cred, int32_t fs, uint64_t parent, const char *name,
+               uint32_t uid, uint32_t gid, uint32_t mode, uint64_t *out)
+{
+    PVFS_sysresp_create resp;
+    memset(&resp, 0, sizeof(resp));
+    int ret = PVFS_sys_create((char *) name, mkref(fs, parent), mkattr(uid, gid, mode),
+                              (const PVFS_credential *) cred, NULL, &resp, NULL, NULL);
+    if (ret < 0) return to_errno(ret);
+    *out = resp.ref.handle;
+    return 0;
+}
+
+int ofs_mkdir(const void *cred, int32_t fs, uint64_t parent, const char *name,
+              uint32_t uid, uint32_t gid, uint32_t mode, uint64_t *out)
+{
+    PVFS_sysresp_mkdir resp;
+    memset(&resp, 0, sizeof(resp));
+    int ret = PVFS_sys_mkdir((char *) name, mkref(fs, parent), mkattr(uid, gid, mode),
+                             (const PVFS_credential *) cred, &resp, NULL);
+    if (ret < 0) return to_errno(ret);
+    *out = resp.ref.handle;
+    return 0;
+}
+
+int ofs_remove(const void *cred, int32_t fs, uint64_t parent, const char *name)
+{
+    return to_errno(PVFS_sys_remove((char *) name, mkref(fs, parent),
+                                    (const PVFS_credential *) cred, NULL));
+}
+
+int ofs_rename(const void *cred, int32_t fs, uint64_t oldp, const char *oldname,
+               uint64_t newp, const char *newname)
+{
+    return to_errno(PVFS_sys_rename((char *) oldname, mkref(fs, oldp), (char *) newname,
+                                    mkref(fs, newp), (const PVFS_credential *) cred, NULL));
+}
+
+/* --------------------------------------------------------------------- */
+/* data                                                                   */
+/* --------------------------------------------------------------------- */
+
+int ofs_io(const void *cred, int32_t fs, uint64_t h, int is_write, uint64_t offset,
+           void *buf, uint64_t len, uint64_t *done)
+{
+    PVFS_Request mem_req;
+    PVFS_sysresp_io resp;
+    int ret;
+    *done = 0;
+    if (len == 0) return 0;
+    if (len > (uint64_t) INT32_MAX) return -EINVAL;
+    ret = PVFS_Request_contiguous((int32_t) len, PVFS_BYTE, &mem_req);
+    if (ret < 0) return to_errno(ret);
+    memset(&resp, 0, sizeof(resp));
+    ret = PVFS_sys_io(mkref(fs, h), PVFS_BYTE, (PVFS_offset) offset, buf, mem_req,
+                      (const PVFS_credential *) cred, &resp,
+                      is_write ? PVFS_IO_WRITE : PVFS_IO_READ, NULL);
+    PVFS_Request_free(&mem_req);
+    if (ret < 0) return to_errno(ret);
+    *done = (uint64_t) resp.total_completed;
+    return 0;
+}
+
+/* Reads up to max entries (with type/size/mtime) starting at *token.
+ * *out is malloc'd (free with ofs_free); *token is updated, and set to
+ * UINT64_MAX when the directory is exhausted. */
+int ofs_readdir(const void *cred, int32_t fs, uint64_t dir, uint64_t *token,
+                int32_t max, ofs_dirent_t **out, uint32_t *count)
+{
+    PVFS_sysresp_readdirplus resp;
+    uint32_t i;
+    int ret;
+    *out = NULL;
+    *count = 0;
+    if (max <= 0 || max > PVFS_SYS_LIMIT_DIRENT_COUNT_READDIRPLUS)
+        max = PVFS_SYS_LIMIT_DIRENT_COUNT_READDIRPLUS;
+    memset(&resp, 0, sizeof(resp));
+    ret = PVFS_sys_readdirplus(mkref(fs, dir),
+                               *token == 0 ? PVFS_ITERATE_START : (PVFS_ds_position) *token,
+                               max, (const PVFS_credential *) cred,
+                               PVFS_ATTR_SYS_COMMON_ALL | PVFS_ATTR_SYS_SIZE, &resp, NULL);
+    if (ret < 0) return to_errno(ret);
+    if (resp.pvfs_dirent_outcount > 0) {
+        *out = calloc(resp.pvfs_dirent_outcount, sizeof(ofs_dirent_t));
+        if (!*out) ret = -ENOMEM;
+    }
+    for (i = 0; i < resp.pvfs_dirent_outcount; i++) {
+        if (*out) {
+            ofs_dirent_t *d = &(*out)[i];
+            snprintf(d->name, sizeof(d->name), "%s", resp.dirent_array[i].d_name);
+            d->handle = resp.dirent_array[i].handle;
+            d->err = resp.stat_err_array ? resp.stat_err_array[i] : 0;
+            if (resp.attr_array && d->err == 0) {
+                d->type = map_type(resp.attr_array[i].objtype);
+                d->size = (resp.attr_array[i].mask & PVFS_ATTR_SYS_SIZE) ? (uint64_t) resp.attr_array[i].size : 0;
+                d->mtime = resp.attr_array[i].mtime;
+            }
+        }
+        if (resp.attr_array) free_sys_attr_strings(&resp.attr_array[i]);
+    }
+    if (ret == 0) *count = resp.pvfs_dirent_outcount;
+    if (resp.pvfs_dirent_outcount == 0 || resp.token == PVFS_ITERATE_END)
+        *token = UINT64_MAX;
+    else
+        *token = (uint64_t) resp.token;
+    if (resp.dirent_array) PINT_free2(resp.dirent_array);
+    if (resp.stat_err_array) PINT_free2(resp.stat_err_array);
+    if (resp.attr_array) PINT_free2(resp.attr_array);
+    return ret;
+}
+
+void ofs_free(void *p) { free(p); }
+
+/* --------------------------------------------------------------------- */
+/* extended attributes (user.ofs.s3.*)                                    */
+/* --------------------------------------------------------------------- */
+
+int ofs_setxattr(const void *cred, int32_t fs, uint64_t h, const char *key,
+                 const void *val, uint32_t vlen)
+{
+    PVFS_ds_keyval k, v;
+    memset(&k, 0, sizeof(k)); memset(&v, 0, sizeof(v));
+    k.buffer = (void *) key;
+    k.buffer_sz = (int32_t) strlen(key) + 1;
+    v.buffer = (void *) val;
+    v.buffer_sz = (int32_t) vlen;
+    return to_errno(PVFS_sys_seteattr(mkref(fs, h), (const PVFS_credential *) cred, &k, &v, 0, NULL));
+}
+
+int ofs_getxattr(const void *cred, int32_t fs, uint64_t h, const char *key,
+                 void *buf, uint32_t buflen, uint32_t *outlen)
+{
+    PVFS_ds_keyval k, v;
+    int ret;
+    memset(&k, 0, sizeof(k)); memset(&v, 0, sizeof(v));
+    k.buffer = (void *) key;
+    k.buffer_sz = (int32_t) strlen(key) + 1;
+    v.buffer = buf;
+    v.buffer_sz = (int32_t) buflen;
+    ret = PVFS_sys_geteattr(mkref(fs, h), (const PVFS_credential *) cred, &k, &v, NULL);
+    if (ret < 0) return to_errno(ret);
+    *outlen = (uint32_t) v.read_sz;
+    return 0;
+}

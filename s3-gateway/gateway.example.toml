@@ -1,0 +1,27 @@
+# ofs-s3-gw example configuration.  All key files are deployment secrets.
+listen = "127.0.0.1:3620"        # put TLS in front (proxy / load balancer)
+region = "us-east-1"
+
+[orangefs]
+root = "/s3"                      # directory inside the file system holding buckets
+client_key = "/etc/orangefs/pvfs2-clientkey.pem"   # host client key, mode 0600
+# issuer_host = "gw-node-1"       # keystore alias "C:<issuer_host>" (default: hostname)
+credential_ttl_secs = 3600
+blocking_threads = 8              # max concurrent libpvfs2 calls
+io_chunk_bytes = 4194304          # 4 MiB PVFS_sys_io chunks
+
+[sts]
+master_key_file = "/etc/ofs-s3-gw/master.key"      # >= 32 random bytes, hex; same on every gateway
+jwt_issuer = "https://trust.example.org"
+jwt_audience = "ofs-s3-gateway"
+jwt_public_key = "/etc/ofs-s3-gw/issuer.pub.pem"   # Ed25519 (EdDSA) or RSA (RS256)
+jwt_algorithms = ["EdDSA"]
+revoked_subjects_file = "/var/lib/ofs-s3-gw/revoked-subjects"
+default_session_secs = 3600
+max_session_secs = 3600
+
+# federated subject -> OrangeFS identity (uid/gid 0 are refused)
+[[identity]]
+subject = "agent-a@org-one.example"
+uid = 2001
+gid = 2001

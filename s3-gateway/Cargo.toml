@@ -1,0 +1,45 @@
+[package]
+name = "ofs-s3-gw"
+version = "0.1.0"
+edition = "2021"
+description = "OrangeFS S3/HTTP gateway (Phase 1 prototype: S3 over the POSIX namespace via libpvfs2)"
+license = "LGPL-2.1-or-later"
+publish = false
+
+[dependencies]
+s3s = "=0.17.0"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "server-graceful", "http1", "http2"] }
+http-body-util = "0.1"
+tokio = { version = "1", features = ["full"] }
+bytes = "1"
+futures = "0.3"
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+jsonwebtoken = { version = "12", default-features = false, features = ["use_pem", "rust_crypto"] }
+hmac = "0.12"
+sha2 = "0.10"
+md-5 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+rand = "0.8"
+url = "2"
+percent-encoding = "2"
+tokio-stream = "0.1"
+http = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+time = { version = "0.3", features = ["formatting", "macros"] }
+anyhow = "1"
+libc = "0.2"
+
+[build-dependencies]
+cc = "1"
+
+[profile.release]
+debug = 1
+
+[dev-dependencies]
+ed25519-dalek = "2"
