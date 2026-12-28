@@ -49,5 +49,17 @@ if [ -f "$SEC/pint-crypto-agile.c" ]; then
 else
   echo "== crypto-agile-test skipped (tree has no pint-crypto-agile.c)"
 fi
+# pre-consolidation review fixes: issuer roles, capability lifetime
+# ceiling, fail-closed issuers, AdminIssuers squash, canonical payloads
+if [ -f "$SEC/pint-issuer-policy.c" ]; then
+  echo "== panel-fixes-test ($OBJ)"
+  $CC -g -O1 -Wall -Wextra -Wno-unused-parameter -I"$SEC" \
+      "$HERE/panel-fixes-test.c" "$SEC/pint-crypto-agile.c" \
+      "$SEC/pint-keyring.c" "$SEC/pint-issuer-policy.c" \
+      -o "$OUT/panel-fixes-test" -lcrypto -lpthread || exit 2
+  "$OUT/panel-fixes-test" || rc=1
+else
+  echo "== panel-fixes-test skipped (tree has no pint-issuer-policy.c)"
+fi
 rm -rf "$OUT"
 exit $rc

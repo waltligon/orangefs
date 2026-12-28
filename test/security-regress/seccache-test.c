@@ -12,6 +12,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "pvfs2-config.h"
 #include "pvfs2-types.h"
 #include "server-config.h"
 #include "pint-util.h"
@@ -127,6 +128,94 @@ static void test_capcache(void)
           "cached signature + fsid changed misses");
 }
 
+#if defined(ENABLE_SECURITY_KEY) || defined(ENABLE_SECURITY_CERT)
+/* kid revocation on cache hits */
+static unsigned char revoked_kid[SECCACHE_KID_LEN];
+static int revoked_set = 0;
+static int test_kid_revoked(const unsigned char *kid)
+{
+    return revoked_set && memcmp(kid, revoked_kid, SECCACHE_KID_LEN) == 0;
+}
+
+/* a well-formed "OFS" v1 envelope (Ed25519) whose kid bytes are all k */
+static unsigned char envsig[4][88];
+static unsigned char *make_env_sig(int slot, unsigned char k)
+{
+    unsigned char *e = envsig[slot];
+    e[0] = 'O'; e[1] = 'F'; e[2] = 'S'; e[3] = 1; e[4] = 0x01; e[5] = 16;
+    memset(e + 6, k, 16);
+    e[22] = 0; e[23] = 64;
+    memset(e + 24, 0x5a + slot, 64);
+    return e;
+}
+
+static void test_kid_revocation(void)
+{
+    PVFS_credential c, t; PVFS_gid g1[2], g2[2];
+    PVFS_capability p, q; PVFS_handle h1[2], h2[2];
+
+    PINT_seccache_set_kid_revoked_check(test_kid_revoked);
+
+    /* credential cache */
+    make_cred(&c, g1); c.userid = 3000;
+    c.signature = make_env_sig(0, 0xa1); c.sig_size = 88;
+    CHECK(PINT_credcache_insert(&c) == 0, "insert credential signed by kid A");
+    make_cred(&t, g2); t.userid = 3000; t.signature = envsig[0]; t.sig_size = 88;
+    {
+        seccache_entry_t *e = PINT_credcache_lookup(&t);
+        CHECK(e != NULL && ((credcache_data_t *) e->data)->has_kid &&
+              ((credcache_data_t *) e->data)->kid[0] == 0xa1,
+              "credcache entry records kid A (has_kid)");
+    }
+    memset(revoked_kid, 0xa1, sizeof(revoked_kid)); revoked_set = 1;
+    make_cred(&t, g2); t.userid = 3000; t.signature = envsig[0]; t.sig_size = 88;
+    CHECK(PINT_credcache_lookup(&t) == NULL,
+          "revoking kid A: cached credential is an immediate miss");
+    CHECK(PINT_credcache_lookup(&t) == NULL,
+          "revoked credential entry was dropped (still a miss)");
+    make_cred(&t, g2);
+    CHECK(PINT_credcache_lookup(&t) != NULL,
+          "legacy (kid-less) cached credential unaffected");
+
+    /* capability cache */
+    make_cap(&p, h1); p.fsid = 77;
+    p.signature = make_env_sig(1, 0xb2); p.sig_size = 88;
+    CHECK(PINT_capcache_insert(&p) == 0, "insert capability signed by kid B");
+    make_cap(&q, h2); q.fsid = 77; q.signature = envsig[1]; q.sig_size = 88;
+    CHECK(PINT_capcache_lookup(&q) != NULL, "capability with kid B hits");
+    memset(revoked_kid, 0xb2, sizeof(revoked_kid));
+    make_cap(&q, h2); q.fsid = 77; q.signature = envsig[1]; q.sig_size = 88;
+    CHECK(PINT_capcache_lookup(&q) == NULL,
+          "revoking kid B: cached capability is an immediate miss");
+
+    /* purge_by_kid */
+    revoked_set = 0;
+    make_cred(&c, g1); c.userid = 4000;
+    c.signature = make_env_sig(2, 0xc3); c.sig_size = 88;
+    PINT_credcache_insert(&c);
+    make_cred(&c, g1); c.userid = 4001;
+    c.signature = envsig[2]; c.sig_size = 88;
+    PINT_credcache_insert(&c);
+    make_cap(&p, h1); p.fsid = 78;
+    p.signature = make_env_sig(3, 0xc3); p.sig_size = 88;
+    PINT_capcache_insert(&p);
+    {
+        unsigned char k[SECCACHE_KID_LEN];
+        memset(k, 0xc3, sizeof(k));
+        CHECK(PINT_credcache_purge_by_kid(k) == 2,
+              "credcache purge_by_kid removes both kid C entries");
+        CHECK(PINT_capcache_purge_by_kid(k) == 1,
+              "capcache purge_by_kid removes the kid C entry");
+    }
+    make_cred(&t, g2); t.userid = 4000; t.signature = envsig[2]; t.sig_size = 88;
+    CHECK(PINT_credcache_lookup(&t) == NULL, "purged credential misses");
+    make_cap(&q, h2); q.fsid = 78; q.signature = envsig[3]; q.sig_size = 88;
+    CHECK(PINT_capcache_lookup(&q) == NULL, "purged capability misses");
+
+    PINT_seccache_set_kid_revoked_check(NULL);
+}
+#endif
+
 #ifdef TEST_CERT
 static X509 *self_signed(const char *cn)
 {
@@ -184,6 +273,9 @@ int main(void)
     CHECK(PINT_credcache_init() == 0, "credcache init");
     test_credcache();
     test_capcache();
+#if defined(ENABLE_SECURITY_KEY) || defined(ENABLE_SECURITY_CERT)
+    test_kid_revocation();
+#endif
 #ifdef TEST_CERT
     CHECK(PINT_certcache_init() == 0, "certcache init");
     test_certcache();

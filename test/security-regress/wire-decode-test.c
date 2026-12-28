@@ -175,6 +175,7 @@ static void tamper_groups_huge(char *g, size_t len) { uint32_t v = 0x7fffffff; m
 static void tamper_groups_33(char *g, size_t len)   { uint32_t v = 33; memcpy(g + 12, &v, 4); }
 static void tamper_issuer_len(char *g, size_t len)  { uint32_t v = 0xfffffff0; memcpy(g + 16 + 16, &v, 4); }
 static void tamper_issuer_nul(char *g, size_t len)  { g[16 + 16 + 4 + 13] = 'X'; }
+static void tamper_issuer_embedded_nul(char *g, size_t len) { g[16 + 16 + 4 + 3] = '\0'; }
 
 static void test_decode_cred(void)
 {
@@ -197,10 +198,61 @@ static void test_decode_cred(void)
     CHECK(err, "issuer length 0xfffffff0 rejected");
     err = roundtrip_cred(&in, &out, tamper_issuer_nul, 0);
     CHECK(err, "unterminated issuer string rejected");
+    err = roundtrip_cred(&in, &out, tamper_issuer_embedded_nul, 0);
+    CHECK(err, "issuer with an embedded NUL byte rejected");
     err = roundtrip_cred(&in, &out, NULL, 16 + 16 + 24 + 16 + 100);
     CHECK(err, "credential truncated inside signature rejected");
     err = roundtrip_cred(&in, &out, NULL, 16 + 16 + 24 + 16 + 256 + 8 + 100);
     CHECK(err, "credential truncated inside certificate rejected");
+}
+
+/* nested decodes: push/pop must restore the outer bound exactly */
+static void test_decode_bound_nesting(void)
+{
+    static char outer[64] __attribute__((aligned(8)));
+    static char inner[64] __attribute__((aligned(8)));
+    PINT_decode_bound_save so, si;
+    char *p, *str;
+    int ie;
+
+    PINT_decode_limit = NULL; PINT_decode_error = 0;
+    PINT_decode_bound_push(&so, outer + 64);
+    PINT_decode_bound_push(&si, inner + 32);
+    CHECK(PINT_decode_limit == inner + 32 && PINT_decode_error == 0,
+          "push installs the nested bound with a clear error flag");
+    PINT_decode_error = 1;            /* the nested decode fails */
+    ie = PINT_decode_bound_pop(&si);
+    CHECK(ie == 1, "pop returns the nested decode's error");
+    CHECK(PINT_decode_limit == outer + 64 && PINT_decode_error == 0,
+          "pop restores the outer bound and error flag (not NULL)");
+    CHECK(!PINT_decode_room(outer + 60, 8) && PINT_decode_room(outer + 56, 8),
+          "outer bound still enforced after a nested decode");
+    PINT_decode_error = 1;            /* outer error survives a nested ok */
+    PINT_decode_bound_push(&si, inner + 64);
+    ie = PINT_decode_bound_pop(&si);
+    CHECK(ie == 0 && PINT_decode_error == 1,
+          "a successful nested decode does not clear an outer error");
+    PINT_decode_bound_pop(&so);
+    CHECK(PINT_decode_limit == NULL && PINT_decode_error == 0,
+          "outermost pop restores the unbounded state");
+
+    /* embedded NUL: length 5, bytes "ab\0cd", terminator */
+    memset(inner, 0, sizeof(inner));
+    { uint32_t v = 5; memcpy(inner, &v, 4); }
+    memcpy(inner + 4, "ab\0cd", 5);
+    PINT_decode_bound_push(&so, inner + sizeof(inner));
+    p = inner;
+    CHECK(PINT_decode_string_bounded(&p, &str, 64) == -1 && p == inner &&
+          PINT_decode_error == 1 && str[0] == '\0',
+          "PINT_decode_string_bounded rejects an embedded NUL");
+    PINT_decode_bound_pop(&so);
+    memcpy(inner + 4, "abXcd", 5);
+    PINT_decode_bound_push(&so, inner + sizeof(inner));
+    p = inner;
+    CHECK(PINT_decode_string_bounded(&p, &str, 64) == 0 &&
+          strcmp(str, "abXcd") == 0 && PINT_decode_error == 0,
+          "same string without the NUL decodes");
+    PINT_decode_bound_pop(&so);
 }
 
 static int roundtrip_cap(PVFS_capability *in, PVFS_capability *out,
@@ -330,6 +382,7 @@ int main(void)
 #ifndef LEGACY_TREE
     test_decode_cred();
     test_decode_cap();
+    test_decode_bound_nesting();
 #endif
     test_lebf();
     PINT_encode_finalize();
