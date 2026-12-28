@@ -41,6 +41,32 @@ pub fn effective_cs(explicit: Option<usize>, stripe: Option<u64>, max_on_disk: u
     explicit.unwrap_or_else(|| enc::stripe_to_plaintext_chunk(stripe.unwrap_or(enc::DEFAULT_STRIPE), max_on_disk))
 }
 
+/// Plaintext length of a request body when it is known before reading it:
+/// the stream's exact remaining length (s3s reports the decoded length of
+/// aws-chunked bodies), x-amz-decoded-content-length, else Content-Length
+/// for bodies that are not aws-chunked.
+fn declared_len(body: &StreamingBlob, headers: &http::HeaderMap, content_length: Option<i64>) -> Option<u64> {
+    use s3s::stream::ByteStream;
+    if let Some(n) = body.remaining_length().exact() {
+        return Some(n as u64);
+    }
+    if let Some(n) = headers.get("x-amz-decoded-content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()) {
+        return Some(n);
+    }
+    let chunked = headers
+        .get(http::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("aws-chunked")));
+    let streaming = headers
+        .get("x-amz-content-sha256")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("STREAMING-"));
+    if chunked || streaming {
+        return None;
+    }
+    content_length.and_then(|n| u64::try_from(n).ok())
+}
+
 fn sse_aes256() -> ServerSideEncryption {
     ServerSideEncryption::from_static(ServerSideEncryption::AES256)
 }
@@ -219,7 +245,7 @@ impl Gateway {
         while let Some(next) = body.next().await {
             let b: Bytes = next.map_err(|e| S3Error::with_message(S3ErrorCode::IncompleteBody, e.to_string()))?;
             integ.update(&b);
-            sealer.push(&b, &mut out);
+            sealer.push(&b, &mut out).map_err(|e| S3Error::with_message(S3ErrorCode::IncompleteBody, e.0))?;
             if out.len() >= chunk {
                 let n = out.len() as u64;
                 out = self.backend.write(id, wh, off, out).await.map_err(berr)?;
@@ -227,7 +253,7 @@ impl Gateway {
                 off += n;
             }
         }
-        sealer.finish(&mut out);
+        sealer.finish().map_err(|e| S3Error::with_message(S3ErrorCode::IncompleteBody, e.0))?;
         if !out.is_empty() {
             let n = out.len() as u64;
             self.backend.write(id, wh, off, out).await.map_err(berr)?;
@@ -251,7 +277,7 @@ impl Gateway {
         let max = self.enc.as_ref().map(|p| p.max_chunk_size).unwrap_or(enc::DEFAULT_MAX_ON_DISK_CHUNK);
         if let Some(pol) = target.policy {
             return match &self.enc {
-                Some(p) if p.ring.has_kek(&pol.kek) => Ok(Some(enc::EncChoice { cs: effective_cs(pol.cs, target.stripe, max), kek: pol.kek })),
+                Some(p) if p.ring.has_kek(&pol.kek) => Ok(Some(enc::EncChoice { cs: pol.cs, kek: pol.kek })),
                 _ => Err(s3_error!(AccessDenied, "directory encryption policy names KEK {:?}, which this gateway does not hold", pol.kek)),
             };
         }
@@ -283,8 +309,8 @@ impl Gateway {
         let (h, k) = self
             .ring()?
             .unwrap(hdr, &enc::oid(self.backend.fs_id(), info.handle), info.size)
-            .map_err(|e| s3_error!(InternalError, "encrypted object cannot be opened: {}", e))?;
-        Ok(Some((h.size, k)))
+            .map_err(|e| s3_error!(AccessDenied, "encrypted object cannot be opened: {}", e))?;
+        Ok(Some((h.ps, k)))
     }
 
     fn meta_from(content_type: Option<String>, md: Option<Metadata>) -> ObjectMeta {
@@ -352,7 +378,17 @@ impl S3 for Gateway {
         let mut integ = Integrity::new(expected, input.checksum_algorithm.as_ref(), &headers)?;
         let encrypt = self.want_encryption(&id, &input.bucket, &input.key, input.server_side_encryption.as_ref()).await?;
         let wh = self.backend.begin_write(&id, &input.bucket, &input.key).await.map_err(berr)?;
-        let mut sealer = encrypt.as_ref().map(|c| Sealer::new(enc::ObjectKey::generate(enc::oid(self.backend.fs_id(), wh.handle()), c.cs)));
+        // the plaintext size is bound into every chunk and the header, so an
+        // encrypted PUT needs it up front (Content-Length, or the decoded
+        // length of an aws-chunked body)
+        let declared = declared_len(&body, &headers, input.content_length);
+        if encrypt.is_some() && declared.is_none() {
+            self.backend.abort_write(&id, wh).await;
+            return Err(s3_error!(MissingContentLength, "encrypted objects need a Content-Length"));
+        }
+        let mut sealer = encrypt
+            .as_ref()
+            .map(|c| Sealer::new(enc::ObjectKey::generate(enc::oid(self.backend.fs_id(), wh.handle()), declared.unwrap_or(0), c.cs)));
         let r = async {
             match sealer.as_mut() {
                 Some(s) => self.stream_into_sealed(&id, &wh, body, &mut integ, s).await?,
@@ -370,7 +406,7 @@ impl S3 for Gateway {
         };
         let meta = Self::meta_from(input.content_type.map(|c| c.to_string()), input.metadata);
         let enc_hdr = match (&sealer, &self.enc, &encrypt) {
-            (Some(s), Some(p), Some(c)) => Some(p.ring.wrap_with(&c.kek, &s.key, s.plain_len()).map_err(|e| s3_error!(InternalError, "{}", e))?),
+            (Some(s), Some(p), Some(c)) => Some(p.ring.wrap_with(&c.kek, &s.key).map_err(|e| s3_error!(InternalError, "{}", e))?),
             _ => None,
         };
         self.backend
@@ -619,9 +655,14 @@ impl S3 for Gateway {
             .map_err(berr)?;
         // Parts of an encrypted upload are sealed at rest under their own DEK.
         let part_kek = wh.encrypted_upload().cloned();
+        let declared = declared_len(&body, &headers, input.content_length);
         let mut sealer = if let Some(c) = &part_kek {
-            self.ring()?;
-            Some(Sealer::new(enc::ObjectKey::generate(enc::oid(self.backend.fs_id(), wh.handle()), c.cs)))
+            let ready = self.ring().map(|_| ()).and_then(|_| declared.ok_or_else(|| s3_error!(MissingContentLength, "encrypted uploads need a Content-Length")));
+            if let Err(e) = ready {
+                self.backend.abort_write(&id, wh).await;
+                return Err(e);
+            }
+            Some(Sealer::new(enc::ObjectKey::generate(enc::oid(self.backend.fs_id(), wh.handle()), declared.unwrap_or(0), c.cs)))
         } else {
             None
         };
@@ -641,7 +682,7 @@ impl S3 for Gateway {
             }
         };
         let enc_hdr = match (&sealer, &self.enc, &part_kek) {
-            (Some(s), Some(p), Some(c)) => Some(p.ring.wrap_with(&c.kek, &s.key, s.plain_len()).map_err(|e| s3_error!(InternalError, "{}", e))?),
+            (Some(s), Some(p), Some(c)) => Some(p.ring.wrap_with(&c.kek, &s.key).map_err(|e| s3_error!(InternalError, "{}", e))?),
             _ => None,
         };
         self.backend.commit_part(&id, wh, &md5, enc_hdr).await.map_err(berr)?;

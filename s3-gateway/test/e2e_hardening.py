@@ -37,6 +37,9 @@ HUMAN = "human@org-one.example"
 AGENT = "agent:runner-42"
 OLD_BOT = "agent:old-bot"
 CHUNK, TAG = 65520, 16  # default cs: exact 64 KiB (one OrangeFS stripe) on disk
+# canonical user.ofs.enc.hdr, as libpvfs2's PINT_enc_header_encode writes it
+HDR_RE = re.compile(r"OFSENC1;alg=A256GCM;cs=[1-9]\d*;ps=(0|[1-9]\d*);kek=[A-Za-z0-9_.:/@-]{1,64};wrap=A256GCM;wn=[A-Za-z0-9+/]{16};wd=[A-Za-z0-9+/]{64}")
+RING = os.path.join(WORK, "kek-ring")
 WAIT = 2.6  # > 2 poll intervals of the 1 s JWKS/feed refresh
 
 results = []
@@ -134,7 +137,7 @@ def ct_len(n, cs=CHUNK):
 
 
 def hdr_cs(path):
-    m = re.search(r'"chunk":(\d+)', xget("user.ofs.enc.hdr", path))
+    m = re.search(r'OFSENC1;alg=A256GCM;cs=(\d+);ps=\d+;kek=', xget("user.ofs.enc.hdr", path))
     return int(m.group(1)) if m else None
 
 
@@ -160,6 +163,224 @@ def leaks(plain, ciphertext, window=32):
 def gw3_log():
     with open(os.path.join(WORK, "gw3.log")) as f:
         return f.read()
+
+
+# ---------------------------------------------------------------- H8 C <-> Rust interop
+def sha(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def wlocal(name, data):
+    p = os.path.join(WORK, name)
+    with open(p, "wb") as f:
+        f.write(data)
+    return p
+
+
+def cput(local, path, *opts):
+    """pvfs2-enc put (libpvfs2 C encryption) -> returncode, stdout+stderr"""
+    p = ofs("pvfs2-enc", "put", *opts, local, MNT + path, check_rc=False)
+    return p.returncode, p.stdout + p.stderr
+
+
+def cget(path, off=None, length=None, ring=None):
+    """pvfs2-enc get -> plaintext bytes, or None when it fails (rc != 0)"""
+    out = os.path.join(WORK, "cget.bin")
+    if os.path.exists(out):
+        os.remove(out)
+    a = ["get", "--kek-ring", ring or RING]
+    if off is not None:
+        a += ["--offset", str(off)]
+    if length is not None:
+        a += ["--length", str(length)]
+    p = ofs("pvfs2-enc", *a, MNT + path, out, check_rc=False)
+    if p.returncode != 0:
+        return None
+    with open(out, "rb") as f:
+        return f.read()
+
+
+def cinfo(path):
+    p = ofs("pvfs2-enc", "info", MNT + path, check_rc=False)
+    t = p.stdout
+    g = lambda rx: (re.search(rx, t) or [None, None])[1]
+    return {"rc": p.returncode, "cs": g(r"OFS-ENC-v1 \(AES-256-GCM, (\d+)-byte chunks"), "ps": g(r"plaintext size:\s+(\d+)"),
+            "consistent": "(consistent)" in t, "kek": g(r"kek id:\s+(\S+)"), "oid": g(r"object id:\s+(.+)")}
+
+
+def c_ranges(cs, n):
+    """start, mid-chunk, cross-chunk, multi-chunk, suffix (offset, length)"""
+    rs = [(0, 100), (cs // 2, 1000), (cs - 10, 20), (cs // 2, 2 * cs + 17), (n - 100, 100), (n - 1, 1)]
+    return [(o, l) for o, l in rs if o >= 0 and o + l <= n]
+
+
+def c_reads_ok(path, data, cs):
+    full = cget(path)
+    if full is None or sha(full) != sha(data):
+        return False
+    return all(cget(path, o, l) == data[o:o + l] for o, l in c_ranges(cs, len(data)))
+
+
+def rust_get(h, bucket, key, rng=None):
+    """plaintext from the gateway, or None if the request or the body stream fails"""
+    try:
+        kw = {"Range": rng} if rng else {}
+        return h.get_object(Bucket=bucket, Key=key, **kw)["Body"].read()
+    except Exception:  # ClientError, or the body stream aborted mid-way
+        return None
+
+
+def rust_reads_ok(h, bucket, key, data, cs):
+    full = rust_get(h, bucket, key)
+    return full is not None and sha(full) == sha(data) and range_ok(h, bucket, key, data, cs)
+
+
+def multipart(h, bucket, key, data, part=5 << 20):
+    up = h.create_multipart_upload(Bucket=bucket, Key=key)["UploadId"]
+    parts = []
+    for i, off in enumerate(range(0, len(data), part), start=1):
+        p = h.upload_part(Bucket=bucket, Key=key, UploadId=up, PartNumber=i, Body=data[off:off + part])
+        parts.append({"PartNumber": i, "ETag": p["ETag"]})
+    h.complete_multipart_upload(Bucket=bucket, Key=key, UploadId=up, MultipartUpload={"Parts": parts})
+
+
+def interop(h):
+    print("== H8. byte-level interop with libpvfs2 pvfs2-enc (C) in both directions")
+    B = "h-interop"
+    R = "/s3/" + B
+    h.create_bucket(Bucket=B)
+    for d in ("c64", "clegacy", "cpol", "rp64", "rp256", "tamper", "badpol"):
+        h.put_object(Bucket=B, Key=d + "/", Body=b"")
+    # C writers need the stripe hint as pvfs2-enc mkdir stores it (a dist_name set
+    # with pvfs2-xattr lacks the trailing NUL and 2.x PVFS_sys_create rejects it)
+    ofs("pvfs2-enc", "mkdir", "--stripe-size", "262144", MNT + R + "/c256")
+    set_stripe(R + "/rp256", 262144)
+    with open(os.path.join(WORK, "kek-a.hex")) as f:
+        ka = f.read().strip()
+    with open(os.path.join(WORK, "kek-b.hex")) as f:
+        kb = f.read().strip()
+    with open(RING, "w") as f:
+        f.write(f"# test-only KEK ring shared by pvfs2-enc and the gateway config\nkek-a {ka}\nkek-b {kb}\n")
+    os.chmod(RING, 0o600)
+    kfa = os.path.join(WORK, "kek-a.hex")
+    ofs("pvfs2-enc", "policy", "set", "--kek-id", "kek-a", MNT + R + "/rp64")
+    ofs("pvfs2-enc", "policy", "set", "--kek-id", "kek-b", MNT + R + "/rp256")
+    ofs("pvfs2-enc", "policy", "set", "--kek-id", "kek-b", MNT + R + "/cpol")
+    check("H8a pvfs2-enc policies are canonical and the gateway accepts them (64 KiB -> 65520, 256 KiB -> 262128)",
+          "OFSENCPOL1;v=1;alg=A256GCM;cs=65520;kek=kek-a" in xget("user.ofs.enc.policy", R + "/rp64")
+          and "OFSENCPOL1;v=1;alg=A256GCM;cs=262128;kek=kek-b" in xget("user.ofs.enc.policy", R + "/rp256"))
+
+    # ---- C writes, Rust reads
+    cases = [("c64/a.bin", 3 * 65520 + 12345, 65520, ()), ("c256/a.bin", 3 * 262128 + 54321, 262128, ()),
+             ("clegacy/a.bin", 300_007, 65536, ("--chunk-size", "65536"))]
+    cdata = {}
+    for k, n, cs, extra in cases:
+        d = os.urandom(n)
+        cdata[k] = d
+        rc, out = cput(wlocal("c-in.bin", d), f"{R}/{k}", "--kek-file", kfa, "--kek-id", "kek-a", *extra)
+        hx = xget("user.ofs.enc.hdr", f"{R}/{k}")
+        check(f"H8b C put {k} (cs={cs}): canonical header, stored size = ciphertext size",
+              rc == 0 and hdr_cs(f"{R}/{k}") == cs and ";kek=kek-a;" in hx and HDR_RE.search(hx) and len(raw(f"{R}/{k}")) == ct_len(n, cs), out[-300:])
+        check(f"H8c C -> Rust {k}: full GET SHA-256 + start/mid/cross-chunk/multi-chunk/suffix Range GETs exact",
+              rust_reads_ok(h, B, k, d, cs))
+    dpol = os.urandom(200_001)
+    rc, out = cput(wlocal("c-in.bin", dpol), f"{R}/cpol/a.bin", "--kek-ring", RING)
+    check("H8d C put under a C-set directory policy (kek-b from the ring) -> Rust GET + Range exact",
+          rc == 0 and ";kek=kek-b;" in xget("user.ofs.enc.hdr", f"{R}/cpol/a.bin") and rust_reads_ok(h, B, "cpol/a.bin", dpol, 65520), out[-300:])
+    edge = {"c64/empty.bin": b"", "c64/one.bin": b"\x07", "c64/two-chunks.bin": os.urandom(2 * 65520)}
+    for k, d in edge.items():
+        cput(wlocal("c-in.bin", d), f"{R}/{k}", "--kek-file", kfa, "--kek-id", "kek-a")
+    ls = {o["Key"]: o["Size"] for o in h.list_objects_v2(Bucket=B, Prefix="c64/")["Contents"]}
+    check("H8e C edge sizes (0 B, 1 B, exactly 2 chunks): Rust GET, HEAD and ListObjectsV2 report the plaintext",
+          all(rust_get(h, B, k) == d and h.head_object(Bucket=B, Key=k)["ContentLength"] == len(d) and ls.get(k) == len(d) for k, d in edge.items())
+          and all(hdr_cs(f"{R}/{k}") == 65520 for k in edge), ls)
+
+    # ---- Rust writes, C reads
+    rcases = []
+    d1 = os.urandom(3 * 65520 + 777)
+    r = h.put_object(Bucket=B, Key="rp64/single.bin", Body=d1)
+    rcases.append(("rp64/single.bin", d1, 65520, "kek-a", r.get("ServerSideEncryption")))
+    d2 = os.urandom((5 << 20) + 333)
+    multipart(h, B, "rp64/multi.bin", d2)
+    rcases.append(("rp64/multi.bin", d2, 65520, "kek-a", "AES256"))
+    d3 = os.urandom(3 * 262128 + 4321)
+    r = h.put_object(Bucket=B, Key="rp256/single.bin", Body=d3)
+    rcases.append(("rp256/single.bin", d3, 262128, "kek-b", r.get("ServerSideEncryption")))
+    d4 = os.urandom((10 << 20) + 99)
+    multipart(h, B, "rp256/multi.bin", d4)
+    rcases.append(("rp256/multi.bin", d4, 262128, "kek-b", "AES256"))
+    d5 = os.urandom(600_013)
+    r = h.put_object(Bucket=B, Key="c256/sse.bin", Body=d5, ServerSideEncryption="AES256")
+    rcases.append(("c256/sse.bin", d5, 262128, "kek-a", r.get("ServerSideEncryption")))
+    r = h.put_object(Bucket=B, Key="rp64/empty.bin", Body=b"")
+    rcases.append(("rp64/empty.bin", b"", 65520, "kek-a", r.get("ServerSideEncryption")))
+    for k, d, cs, kek, sse in rcases:
+        inf = cinfo(f"{R}/{k}")
+        hx = xget("user.ofs.enc.hdr", f"{R}/{k}")
+        check(f"H8f Rust -> C {k}: pvfs2-enc info cs={cs} ps={len(d)} kek={kek} consistent; canonical header",
+              sse == "AES256" and inf["rc"] == 0 and inf["cs"] == str(cs) and inf["ps"] == str(len(d)) and inf["kek"] == kek
+              and inf["consistent"] and HDR_RE.search(hx), (inf, hx[-200:]))
+        check(f"H8g Rust -> C {k}: pvfs2-enc get full SHA-256 + --offset/--length ranges exact", c_reads_ok(f"{R}/{k}", d, cs))
+    # a header rewritten without the trailing NUL (pvfs2-xattr) is read by both
+    hv = re.search(HDR_RE, xget("user.ofs.enc.hdr", f"{R}/rp64/single.bin")).group(0)
+    ofs("pvfs2-xattr", "-s", "-k", "user.ofs.enc.hdr", "-v", hv, MNT + f"{R}/rp64/single.bin")
+    check("H8h header stored with or without a trailing NUL is accepted by both sides",
+          rust_get(h, B, "rp64/single.bin") == d1 and cget(f"{R}/rp64/single.bin") == d1)
+
+    # ---- fail closed on both sides
+    tk = "tamper/t.bin"
+    dt = os.urandom(3 * 65520 + 5)
+    cput(wlocal("c-in.bin", dt), f"{R}/{tk}", "--kek-file", kfa, "--kek-id", "kek-a")
+    oid_before = cinfo(f"{R}/{tk}")["oid"]
+    ct = bytearray(raw(f"{R}/{tk}"))
+    ct[65536 + 100] ^= 0x01  # inside on-disk chunk 1
+    subprocess.run([os.path.join(WORK, "ofs-poke"), MNT + f"{R}/{tk}", str(65536 + 100), "0x01"], check=True, capture_output=True)
+    same_obj = cinfo(f"{R}/{tk}")["oid"] == oid_before and raw(f"{R}/{tk}") == bytes(ct)
+    check("H8i tampered ciphertext chunk: Rust full GET + Range over it fail, untouched chunk 0 still reads",
+          same_obj and rust_get(h, B, tk) is None and rust_get(h, B, tk, "bytes=65000-66000") is None
+          and rust_get(h, B, tk, "bytes=0-999") == dt[:1000], oid_before)
+    check("H8j tampered ciphertext chunk: pvfs2-enc get (full and ranged over it) fails, chunk 0 range still reads",
+          cget(f"{R}/{tk}") is None and cget(f"{R}/{tk}", 65000, 1000) is None and cget(f"{R}/{tk}", 0, 1000) == dt[:1000])
+    hk = "tamper/h.bin"
+    dh = os.urandom(100_000)
+    h.put_object(Bucket=B, Key=hk, Body=dh, ServerSideEncryption="AES256")
+    hv = re.search(HDR_RE, xget("user.ofs.enc.hdr", f"{R}/{hk}")).group(0)
+    ofs("pvfs2-xattr", "-s", "-k", "user.ofs.enc.hdr", "-v", hv.replace(";kek=kek-a;", ";kek=kek-b;"), MNT + f"{R}/{hk}")
+    check("H8k tampered header (kek id edited; wrap AAD covers every field): both sides refuse",
+          rust_get(h, B, hk) is None and cget(f"{R}/{hk}") is None)
+    # wrong KEK: same id, different key bytes
+    wrong = os.path.join(WORK, "kek-wrong.hex")
+    with open(wrong, "w") as f:
+        f.write(os.urandom(32).hex() + "\n")
+    os.chmod(wrong, 0o600)
+    wring = os.path.join(WORK, "kek-ring-wrong")
+    with open(wring, "w") as f:
+        f.write(f"kek-a {os.urandom(32).hex()}\nkek-b {os.urandom(32).hex()}\n")
+    os.chmod(wring, 0o600)
+    dw = os.urandom(70_000)
+    rc, _ = cput(wlocal("c-in.bin", dw), f"{R}/tamper/wk.bin", "--kek-file", wrong, "--kek-id", "kek-a")
+    check("H8l wrong KEK: C object sealed under another key named kek-a is refused by the gateway (AccessDenied)",
+          rc == 0 and code(lambda: h.get_object(Bucket=B, Key="tamper/wk.bin")) == "AccessDenied" and cget(f"{R}/tamper/wk.bin", ring=wring) is None)
+    check("H8m wrong KEK: pvfs2-enc with a ring holding other keys refuses Rust and C objects",
+          cget(f"{R}/rp64/single.bin", ring=wring) is None and cget(f"{R}/rp256/multi.bin", ring=wring) is None
+          and cget(f"{R}/c64/a.bin", ring=wring) is None)
+    # wrong OID: a valid header moved onto another object of the same size
+    do1, do2 = os.urandom(150_000), os.urandom(150_000)
+    cput(wlocal("c-in.bin", do1), f"{R}/tamper/o1.bin", "--kek-file", kfa, "--kek-id", "kek-a")
+    h.put_object(Bucket=B, Key="tamper/o2.bin", Body=do2, ServerSideEncryption="AES256")
+    h1 = re.search(HDR_RE, xget("user.ofs.enc.hdr", f"{R}/tamper/o1.bin")).group(0)
+    h2 = re.search(HDR_RE, xget("user.ofs.enc.hdr", f"{R}/tamper/o2.bin")).group(0)
+    ofs("pvfs2-xattr", "-s", "-k", "user.ofs.enc.hdr", "-v", h1, MNT + f"{R}/tamper/o2.bin")
+    ofs("pvfs2-xattr", "-s", "-k", "user.ofs.enc.hdr", "-v", h2, MNT + f"{R}/tamper/o1.bin")
+    check("H8n wrong OID: headers swapped between a C object and a Rust object are refused by both sides",
+          rust_get(h, B, "tamper/o1.bin") is None and rust_get(h, B, "tamper/o2.bin") is None
+          and cget(f"{R}/tamper/o1.bin") is None and cget(f"{R}/tamper/o2.bin") is None)
+    for bad in ("OFSENCPOL1;v=1;alg=A256GCM;cs=auto;kek=kek-a", "OFSENCPOL1;v=1;alg=A256GCM;kek=kek-a"):
+        ofs("pvfs2-xattr", "-s", "-k", "user.ofs.enc.policy", "-v", bad, MNT + f"{R}/badpol")
+        rcb, _ = cput(wlocal("c-in.bin", b"s" * 5000), f"{R}/badpol/c.bin", "--kek-ring", RING)
+        check(f"H8o non-canonical policy {bad.split(';')[3]!r} fails closed on both sides (nothing written)",
+              code(lambda: h.put_object(Bucket=B, Key="badpol/r.bin", Body=b"s" * 5000)) == "AccessDenied" and rcb != 0
+              and "r.bin" not in ofs("pvfs2-ls", MNT + f"{R}/badpol", check_rc=False).stdout)
 
 
 def main():
@@ -323,7 +544,7 @@ def main():
     hdr = xget("user.ofs.enc.hdr", f"/s3/enc-bucket/{big_k}")
     check("H5o default cs=65520: each full on-disk chunk is exactly one 64 KiB stripe",
           hdr_cs(f"/s3/enc-bucket/{big_k}") == 65520 and ct_len(3 * CHUNK) == 3 * 65536 and len(rb) == ct_len(len(big), 65520))
-    check("H5i user.ofs.enc.hdr holds a wrapped DEK under kek-a (no plaintext key)", '"kek_id":"kek-a"' in hdr and '"dek":"' in hdr, hdr[:200])
+    check("H5i user.ofs.enc.hdr holds a wrapped DEK under kek-a (no plaintext key)", ";kek=kek-a;wrap=A256GCM;wn=" in hdr and ";wd=" in hdr and HDR_RE.search(hdr), hdr[:200])
     mp = os.urandom((5 << 20) + 12345)
     up = h.create_multipart_upload(Bucket="enc-bucket", Key="mp/big.bin")["UploadId"]
     parts = []
@@ -366,7 +587,7 @@ def main():
     check("H6a object under the policy directory auto-encrypted (ciphertext at rest)",
           r.get("ServerSideEncryption") == "AES256" and len(rs) == ct_len(len(sec), 65536) and not leaks(sec, rs))
     hx = xget("user.ofs.enc.hdr", "/s3/h-dirpol/secure/a.bin")
-    check("H6b encrypted under the directory's KEK (kek-b), not the default", '"kek_id":"kek-b"' in hx, hx[:200])
+    check("H6b encrypted under the directory's KEK (kek-b), not the default", ";kek=kek-b;" in hx and HDR_RE.search(hx), hx[:200])
     check("H6c GET + mid-chunk Range return exact plaintext",
           h.get_object(Bucket="h-dirpol", Key="secure/a.bin")["Body"].read() == sec
           and h.get_object(Bucket="h-dirpol", Key="secure/a.bin", Range="bytes=65000-200000")["Body"].read() == sec[65000:200001])
@@ -405,16 +626,21 @@ def main():
     for d in ("s256", "p256", "pauto", "s4m", "s4mplain"):
         h.put_object(Bucket="h-stripe", Key=d + "/", Body=b"")
     set_stripe("/s3/h-stripe/s256", 262144)
-    ofs("pvfs2-xattr", "-s", "-k", "user.ofs.enc.policy", "-v", "OFSENCPOL1;v=1;alg=A256GCM;kek=kek-a", MNT + "/s3/h-stripe/s256")
+    # stripe-derived policies are written by libpvfs2's own tool (cs = strip_size - 16)
+    ofs("pvfs2-enc", "policy", "set", "--kek-id", "kek-a", MNT + "/s3/h-stripe/s256")
     ofs("pvfs2-xattr", "-s", "-k", "user.ofs.enc.policy", "-v", "OFSENCPOL1;v=1;alg=A256GCM;cs=262128;kek=kek-a", MNT + "/s3/h-stripe/p256")
     set_stripe("/s3/h-stripe/pauto", 1048576)
-    ofs("pvfs2-xattr", "-s", "-k", "user.ofs.enc.policy", "-v", "OFSENCPOL1;v=1;alg=A256GCM;cs=auto;kek=kek-a", MNT + "/s3/h-stripe/pauto")
+    ofs("pvfs2-enc", "policy", "set", "--kek-id", "kek-a", MNT + "/s3/h-stripe/pauto")
     set_stripe("/s3/h-stripe/s4m", 4194304)
-    ofs("pvfs2-xattr", "-s", "-k", "user.ofs.enc.policy", "-v", "OFSENCPOL1;v=1;alg=A256GCM;cs=0;kek=kek-a", MNT + "/s3/h-stripe/s4m")
+    ofs("pvfs2-enc", "policy", "set", "--kek-id", "kek-a", MNT + "/s3/h-stripe/s4m")
     d256 = os.urandom(3 * 262128 + 54321)
     h.put_object(Bucket="h-stripe", Key="s256/a.bin", Body=d256)
     r256 = raw("/s3/h-stripe/s256/a.bin")
     vd = ofs("pvfs2-viewdist", "-f", MNT + "/s3/h-stripe/s256/a.bin", check_rc=False)
+    check("H7a2 pvfs2-enc policy set derives cs from the stripe (256 KiB / 1 MiB / 4 MiB -> 262128 / 1048560 / 1048560)",
+          [re.search(f"OFSENCPOL1;v=1;alg=A256GCM;cs={c};kek=kek-a(?![A-Za-z0-9_.:/@;-])", xget("user.ofs.enc.policy", f"/s3/h-stripe/{d}")) is not None for d, c in
+           (("s256", 262128), ("pauto", 1048560), ("s4m", 1048560))] == [True] * 3,
+          [xget("user.ofs.enc.policy", f"/s3/h-stripe/{d}")[-80:] for d in ("s256", "pauto", "s4m")])
     check("H7b dist_params strip_size:262144 -> cs=262128 (exact 256 KiB on-disk chunks)",
           hdr_cs("/s3/h-stripe/s256/a.bin") == 262128 and len(r256) == ct_len(len(d256), 262128) and not leaks(d256, r256))
     check("H7c file under that directory really has a 256 KiB stripe (pvfs2-viewdist)", "strip_size:262144" in vd.stdout, (vd.stdout + vd.stderr)[-200:])
@@ -442,12 +668,12 @@ def main():
           and range_ok(h, "h-stripe", "p256/a.bin", dp, 262128))
     da = os.urandom((3 << 20) + 5)
     h.put_object(Bucket="h-stripe", Key="pauto/a.bin", Body=da)
-    check("H7h cs=auto with a 1 MiB stripe -> cs=1048560 (exact 1 MiB on disk) + Range",
+    check("H7h 1 MiB stripe policy -> cs=1048560 (exact 1 MiB on disk) + Range",
           hdr_cs("/s3/h-stripe/pauto/a.bin") == 1048560 and len(raw("/s3/h-stripe/pauto/a.bin")) == ct_len(len(da), 1048560)
           and range_ok(h, "h-stripe", "pauto/a.bin", da, 1048560))
     d4 = os.urandom((5 << 20) + 3)
     h.put_object(Bucket="h-stripe", Key="s4m/a.bin", Body=d4)
-    check("H7i 4 MiB stripe capped by max_chunk_size (1 MiB): cs=1048560, 4 chunks per stripe + Range",
+    check("H7i 4 MiB stripe capped at 1 MiB on disk: cs=1048560, 4 chunks per stripe + Range",
           hdr_cs("/s3/h-stripe/s4m/a.bin") == 1048560 and len(raw("/s3/h-stripe/s4m/a.bin")) == ct_len(len(d4), 1048560)
           and range_ok(h, "h-stripe", "s4m/a.bin", d4, 1048560))
     set_stripe("/s3/h-stripe/s4mplain", 262144)
@@ -458,6 +684,8 @@ def main():
           and h.get_object(Bucket="h-stripe", Key="s4mplain/sse.bin")["Body"].read() == dq)
     h.put_object(Bucket="h-stripe", Key="s4mplain/plain.bin", Body=b"p" * 5000)
     check("H7k without a policy or SSE header the striped sibling stays plaintext", raw("/s3/h-stripe/s4mplain/plain.bin") == b"p" * 5000)
+
+    interop(h)
 
     npass = sum(1 for _, ok in results if ok)
     print(f"\nRESULT {npass}/{len(results)} passed (hardening)")

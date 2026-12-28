@@ -192,6 +192,9 @@ RUST_LOG=${RUST_LOG:-info} $GW --config $W/gateway3.toml > $W/gw3.log 2>&1 &
 echo $! > $W/gw3.pid
 for i in $(seq 1 50); do grep -q listening $W/gw3.log && break; sleep 0.2; done
 grep listening $W/gw3.log || { echo "gateway 3 failed"; cat $W/gw3.log; exit 6; }
+# test-only in-place byte flipper for the tamper checks (needs pvfs2-enc in $INST/bin too)
+cc -O1 -I$INST/include -o $W/ofs-poke $HERE/test/ofs-poke.c -L$INST/lib -lpvfs2 -Wl,-rpath,$INST/lib || { echo "cannot build test/ofs-poke.c"; exit 7; }
+[ -x $INST/bin/pvfs2-enc ] || { echo "$INST/bin/pvfs2-enc missing (needs a libpvfs2 with client-side encryption)"; exit 8; }
 # --- suites ---
 rc=0
 if [ -z "${SKIP_BASE:-}" ]; then

@@ -20,6 +20,7 @@ serde_json = "1"
 toml = "0.8"
 jsonwebtoken = { version = "12", default-features = false, features = ["use_pem", "rust_crypto"] }
 hmac = "0.12"
+hkdf = "0.12"
 sha2 = "0.10"
 md-5 = "0.10"
 hex = "0.4"

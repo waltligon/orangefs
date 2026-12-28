@@ -93,46 +93,60 @@ verbs `read` (GetObject/HeadObject), `write` (PutObject + multipart), `delete`
 * Scopes only narrow access: the OrangeFS servers still enforce POSIX permissions for the
   human's mapped uid/gid.
 
-### Encrypted objects (OFS-ENC-v1)
+### Encrypted objects (OFS-ENC-v1, shared with libpvfs2)
 `[encryption] kek_file, kek_id, previous = [{kek_id, kek_file}], buckets,
-allow_request_header, chunk_size, max_chunk_size` enables chunked AES-256-GCM objects:
+allow_request_header, chunk_size, max_chunk_size` enables chunked AES-256-GCM objects.
+`src/enc.rs` is a byte-for-byte port of libpvfs2's `src/common/security/pint-crypto-enc.{h,c}`
+(the code behind `pvfs2-enc`), so an object written by either side is read by the other
+with no copy or re-encryption (checked by known-answer vectors in `test/vectors/` and by
+the live C <-> Rust suite H8):
 * plaintext chunk size `cs`; chunk `i` is stored at `i * (cs + 16)` as
-  `ciphertext || 16-byte tag`. `cs` is recorded in each object's `user.ofs.enc.hdr`, so
-  readers are self-describing and any valid `cs` (4096..16 MiB, including the earlier
-  65536) decrypts and Range-reads.
+  `ciphertext || 16-byte tag` (an empty object has no chunks). Readers take `cs` from the
+  object's header and accept any `cs` in 4080..16777200 (including the earlier 65536).
 * **Stripe-aligned chunks.** New objects default to `cs = strip_size - 16`, so each
   on-disk chunk is exactly one OrangeFS stripe and never straddles two I/O servers: 65520
   for the 64 KiB default stripe, 262128 for 256 KiB, 1048560 for 1 MiB. The stripe comes
   from the nearest `user.pvfs2.dist_params` (`strip_size:<N>`) on the key's parent
   directories (default 65536). Stripes larger than `max_chunk_size` (on-disk cap, default
   1 MiB, allowed 4 KiB..16 MiB) are split into equal sub-chunks that divide the stripe
-  (a 4 MiB stripe gives four 1 MiB chunks). Raise the cap (4 or 16 MiB) for sequential
-  HPC/AI streaming; lower it (64 KiB) for random I/O with small Range reads. An explicit
-  `cs=` in a directory policy, or `[encryption] chunk_size` for bucket/request
-  encryption, overrides the derived value. Staged uploads and assembled multipart objects
-  are created with the destination directory's strip size, so the renamed object has its
-  directory's layout, and directories the gateway creates copy the parent's stripe hint.
-  `aad = "OFS-ENC-v1" || object_id(16, LE) || i (u64 LE)`, `nonce = SHA-256(aad)[0..12]`;
-  object_id on 2.10/2.11 = `fsid u32 || handle u64 || u32 0` (little endian).
-* a fresh random DEK per object (and per multipart part); only the DEK wrapped under the
-  KEK (AES-256-GCM, random IV, AAD binds kek_id, object_id and plaintext size) is stored
-  in the `user.ofs.enc.hdr` xattr (JSON). Truncation, extension, chunk swaps and a header
-  moved to another object are all detected.
+  (a 4 MiB stripe gives four 1 MiB chunks); the rule is `PINT_enc_stripe_to_chunk`'s.
+  Raise the cap (4 or 16 MiB) for sequential HPC/AI streaming; lower it (64 KiB) for random
+  I/O with small Range reads. A directory policy's `cs`, or `[encryption] chunk_size` for
+  bucket/request encryption, overrides the derived value. Staged uploads and assembled
+  multipart objects are created with the destination directory's strip size, and
+  directories the gateway creates copy the parent's stripe hint.
+* Key schedule: a fresh random 32-byte DEK per object (and per multipart part);
+  `nk = HKDF-SHA256(ikm = DEK, salt = "OFS-ENC-v1", info = "nonce-key")`,
+  `nonce_i = HMAC-SHA256(nk, "OFS-ENC-v1" || oid || u64le(i))[0..12]`,
+  `aad_i = "OFS-ENC-v1" || oid || u64le(i) || u64le(plaintext_size) || u32le(cs) || u8(final)`,
+  with `oid = u32le(fs_id) || u64le(handle) || u32le(0)` on 2.x (the real `(fs_id, handle)`
+  from libpvfs2). Tamper, chunk swap/reorder, truncation, extension and ciphertext moved to
+  another object all fail authentication.
+* `user.ofs.enc.hdr` holds only the wrapped DEK, as canonical ASCII (NUL-terminated, as
+  `pvfs2-enc` stores it; readers accept it with or without the NUL):
+  `OFSENC1;alg=A256GCM;cs=<cs>;ps=<size>;kek=<kek_id>;wrap=A256GCM;wn=<b64 nonce>;wd=<b64 wrapped DEK+tag>`.
+  The wrap is AES-256-GCM under the KEK with a random 12-byte nonce and
+  `AAD = "OFS-ENC-HDR-v1" || oid || <header up to ";wn=">`, so every header field and the
+  object id are authenticated. Only the canonical encoding is accepted. KEK ids are 1-64 of
+  `A-Z a-z 0-9 - _ . : / @`; KEK files hold 32 raw bytes or 64 hex digits (mode 0600).
 * Which objects are encrypted: (1) a **directory policy** — `user.ofs.enc.policy` =
-  `OFSENCPOL1;v=1;alg=A256GCM[;cs=<n>|auto|0];kek=<kek_id>` (`cs` omitted, `auto` or `0`
-  means derive it from the stripe) on the bucket directory or any parent
-  directory of the key (nearest ancestor wins; directories the gateway creates below it
-  inherit the xattr); (2) buckets listed in `buckets`; (3) a request with
-  `x-amz-server-side-encryption: AES256` when `allow_request_header`. Siblings without a
-  policy stay plaintext. A policy naming a KEK the gateway does not hold, or an invalid
-  policy, fails closed (AccessDenied, nothing written), including on gateways without
-  `[encryption]`.
-* PutObject and UploadPart stream-seal; CompleteMultipartUpload opens each part and re-seals
-  the assembled object under a new DEK bound to its final object id. GetObject reads and
-  opens only the chunks overlapping a `Range`. HeadObject/ListObjectsV2 report plaintext
-  sizes, ETags are plaintext MD5s, and `ServerSideEncryption: AES256` is returned.
-  Plaintext objects (including files written through POSIX) are served unchanged. A gateway
-  without the KEK refuses to serve ciphertext.
+  `OFSENCPOL1;v=1;alg=A256GCM;cs=<cs>;kek=<kek_id>` (canonical, as
+  `pvfs2-enc policy set` writes it, with `cs` derived from the directory's stripe) on the
+  bucket directory or any parent directory of the key (nearest ancestor wins; directories
+  the gateway creates below it inherit the xattr); (2) buckets listed in `buckets`; (3) a
+  request with `x-amz-server-side-encryption: AES256` when `allow_request_header`. Siblings
+  without a policy stay plaintext. A policy naming a KEK the gateway does not hold, or a
+  policy that `PINT_enc_policy_decode` would reject (for example `cs=auto` or no `cs`),
+  fails closed (AccessDenied, nothing written), including on gateways without `[encryption]`.
+* The plaintext size is bound into every chunk and the header, so an encrypted PutObject /
+  UploadPart needs it up front (`Content-Length`, or the decoded length of an
+  `aws-chunked` body); without it the request fails with `MissingContentLength`, and a body
+  longer or shorter than declared is rejected. CompleteMultipartUpload opens each part and
+  re-seals the assembled object under a new DEK bound to its final object id and total size.
+  GetObject reads and opens only the chunks overlapping a `Range`. HeadObject/ListObjectsV2
+  report plaintext sizes, ETags are plaintext MD5s, and `ServerSideEncryption: AES256` is
+  returned. Plaintext objects (including files written through POSIX) are served unchanged.
+  A gateway without the right KEK refuses to serve ciphertext (AccessDenied).
 
 ## Supported operations
 
@@ -182,8 +196,10 @@ s3 = boto3.client("s3", endpoint_url=GW, aws_access_key_id=c["AccessKeyId"],
 
 ## Tests
 
-* `cargo test`: OFS-ENC-v1 round trips/ranges/tamper/binding/rotation at cs 4080, 65520,
-  65536, 262128 and 1048560, the stripe-to-chunk rule (caps of 4 KiB..16 MiB, sub-chunking,
+* `cargo test`: OFS-ENC-v1 known-answer vectors written by libpvfs2's `pint-crypto-enc.c`
+  (`test/vectors/ofs-enc-v1-c.txt`: header parse, DEK unwrap, nonces, chunk AAD and
+  re-sealing to identical bytes), canonical header/policy encodings, round trips/ranges/
+  tamper/binding/rotation at cs 4080, 65520, 65536, 262128 and 1048560, the stripe-to-chunk rule (caps of 4 KiB..16 MiB, sub-chunking,
   non-power-of-two stripes), `dist_params` parsing, chunk-size resolution, directory policy
   parsing, scope parsing and the agent sandbox, sealed delegated sessions and agent
   revocation, fail-closed feed and JWKS handling, STS mint/verify/tamper, cross-gateway verification, JWT
@@ -220,8 +236,16 @@ s3 = boto3.client("s3", endpoint_url=GW, aws_access_key_id=c["AccessKeyId"],
   and KEK-less gateways fail closed), and stripe-aligned chunks (default cs=65520 with
   64 KiB on-disk chunks; a `strip_size:262144` directory and a `cs=262128` policy give
   256 KiB on-disk chunks for PUT and multipart, with the file's real stripe checked by
-  `pvfs2-viewdist`; `cs=auto` on a 1 MiB stripe; a 4 MiB stripe capped to 1 MiB
-  chunks; per-request SSE following the stripe; legacy cs=65536 objects still readable).
+  `pvfs2-viewdist`; `pvfs2-enc policy set` policies on 256 KiB / 1 MiB / 4 MiB stripes; a
+  4 MiB stripe capped to 1 MiB chunks; per-request SSE following the stripe; legacy
+  cs=65536 objects still readable), and **C <-> Rust interop** with libpvfs2's `pvfs2-enc`
+  (must be in `<ofs-prefix>/bin`): `pvfs2-enc put` objects (cs 65520, 262128, 65536, under a
+  C-set policy, 0 B / 1 B / exact-chunk sizes) read through the gateway (full SHA-256 and
+  start, mid-chunk, cross-chunk, multi-chunk and suffix Ranges); gateway PUT and multipart
+  objects (64 KiB and 256 KiB stripe policies, per-request SSE, empty) read by `pvfs2-enc
+  get` (full and `--offset/--length`) and `pvfs2-enc info`; headers with and without the
+  trailing NUL; and tampered ciphertext, tampered headers, wrong KEKs, swapped headers
+  (wrong object id) and non-canonical policies failing closed on both sides.
   `SKIP_BASE=1` runs only the hardening suite.
 
 ## Known limits (Phase 1)
@@ -245,11 +269,12 @@ s3 = boto3.client("s3", endpoint_url=GW, aws_access_key_id=c["AccessKeyId"],
   receiver in the gateway yet (ofs-revocation-sidecar has one). There is no "feed too old"
   fail-closed mode yet: if the feed stops updating, the last verified set stays in force.
 * Encrypted objects: deterministic nonces are safe only because every object/part gets a
-  fresh DEK and S3 objects are never rewritten in place; a POSIX client that rewrites an
-  encrypted file in place must re-key it (this is the libpvfs2-side rule of the shared
-  format). Encryption/decryption runs on the async workers (AES-NI; no separate pool).
-  Directory policies are honoured by the gateway and inherited by directories it creates;
-  plain POSIX writes into a policy directory are not encrypted by the gateway. KEKs are
+  fresh DEK and S3 objects are never rewritten in place; `pvfs2-enc put` over an existing
+  file also re-keys it (the shared format's rule). Encryption/decryption runs on the async workers (AES-NI; no separate pool).
+  Directory policies are honoured by the gateway (nearest ancestor) and inherited by
+  directories it creates; `pvfs2-enc put` looks only at the immediate parent directory, so a
+  subdirectory made by plain `mkdir` (not `pvfs2-enc mkdir` or the gateway) has no policy for
+  C clients. Plain POSIX writes into a policy directory are not encrypted. KEKs are
   files (no KMS/HSM integration yet); rotation is by adding `previous` KEKs.
 * The JWKS/feed fetchers do not follow redirects and use a 10 s timeout; no proxy support.
 * The gateway holds the host client key and can sign credentials for any mapped uid

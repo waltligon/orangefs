@@ -601,7 +601,7 @@ impl Inner {
             }
             let size = if q.enc_sizes {
                 match ffi::getxattr(c, self.fs, e.handle, X_ENC).map_err(map_errno)? {
-                    Some(h) => enc::parse_header(&h).map(|h| h.size).unwrap_or(e.size),
+                    Some(h) => enc::parse_header(&h).map(|h| h.ps).unwrap_or(e.size),
                     None => e.size,
                 }
             } else {
@@ -988,7 +988,16 @@ impl StorageBackend for PosixBackend {
         if rec.enc.is_some() && !enc::valid_cs(cs) {
             return Err(BError::Internal(format!("upload record has invalid chunk size {cs}")));
         }
-        let mut sealer = if rec.enc.is_some() { Some(Sealer::new(enc::ObjectKey::generate(enc::oid(fsid, dst), cs))) } else { None };
+        // the assembled object's plaintext size is bound into every chunk,
+        // so it is summed from the parts' headers before sealing starts
+        let mut total = 0u64;
+        for (_, size, _, hdr) in &srcs {
+            total += match hdr {
+                Some(hb) => enc::parse_header(hb).map_err(|e| BError::Internal(format!("part header: {e}")))?.ps,
+                None => *size,
+            };
+        }
+        let mut sealer = if rec.enc.is_some() { Some(Sealer::new(enc::ObjectKey::generate(enc::oid(fsid, dst), total, cs))) } else { None };
         let mut md5s = Vec::with_capacity(srcs.len() * 16);
         let mut out_off = 0u64;
         let mut pending: Vec<u8> = Vec::with_capacity(self.chunk + cs + enc::TAG);
@@ -1036,7 +1045,7 @@ impl StorageBackend for PosixBackend {
                     }
                 };
                 match sealer.as_mut() {
-                    Some(s) => s.push(&plain, &mut pending),
+                    Some(s) => s.push(&plain, &mut pending).map_err(|e| BError::Internal(format!("assemble: {e}")))?,
                     None => pending.extend_from_slice(&plain),
                 }
                 if pending.len() as u64 >= chunk {
@@ -1050,9 +1059,9 @@ impl StorageBackend for PosixBackend {
         }
         let mut enc_hdr = None;
         if let Some(s) = sealer.as_mut() {
-            let total = s.finish(&mut pending);
+            s.finish().map_err(|e| BError::Internal(format!("assemble: {e}")))?;
             let kek = rec.enc.as_deref().unwrap_or_default();
-            enc_hdr = Some(ring.as_ref().unwrap().wrap_with(kek, &s.key, total).map_err(|e| BError::Internal(e.to_string()))?);
+            enc_hdr = Some(ring.as_ref().unwrap().wrap_with(kek, &s.key).map_err(|e| BError::Internal(e.to_string()))?);
         }
         if !pending.is_empty() {
             let (o0, w) = (out_off, std::mem::take(&mut pending));
