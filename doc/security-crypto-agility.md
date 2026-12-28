@@ -95,7 +95,8 @@ mode, replaces the security trust state without a restart:
 * in pki mode the CA bundle (`TrustStore` / `CAFile`) is re-read into a new
   X.509 trust store (see "pki mode: CA certificate reload" below);
 * `RevokedKeyIDs`, `AdminIssuers`, `CryptoProfile`, `AllowedAlgorithms`
-  and `LegacyCryptoCompat` take their new values.
+  and `LegacyCryptoCompat` take their new values;
+* the `RevokedKeyIDsFile` is re-read (see "Revocation file" below).
 
 The signal handler only sets a flag; the reload runs on the server main
 loop.  The new key ring is built and checked completely before it is
@@ -115,6 +116,9 @@ revocation list and policy stay active, when:
 * the TrustStore cannot be read or parsed, or has no keys;
 * it has no usable key for this server's own `S:` alias;
 * `RevokedKeyIDs` is malformed or lists this server's own key;
+* `RevokedKeyIDsFile` is set and the file is missing, unreadable, not a
+  regular file, larger than 4 MiB, holds a malformed key id, or lists this
+  server's own key;
 * `CryptoProfile` is unknown, or the new policy would reject this
   server's own signing algorithm.
 
@@ -199,13 +203,15 @@ openssl pkey -in key.pem -pubout -outform DER | openssl dgst -sha256 -binary | h
 | `AllowedAlgorithms` | `ed25519,ecdsa-p256-sha256,ecdsa-p384-sha384,rsa-pss-sha256,rsa-pss-sha384` | algorithms accepted on verify |
 | `LegacyCryptoCompat` | `no` | accept (and allow signing with) legacy RSA/SHA-1, accept PKCS#1 v1.5 key transport and non-PKCS#8 private keys from old clients (each use is logged) |
 | `RevokedKeyIDs` | none | comma separated hex key ids that are always rejected |
+| `RevokedKeyIDsFile` | none | file of hex key ids that are always rejected, merged with `RevokedKeyIDs` (see "Revocation file") |
+| `MaxCredentialTimeoutSecs` | `3600` | longest remaining lifetime a server accepts on a presented credential, plus 300 s of clock skew; never below `CredentialTimeoutSecs`; 5 to 315360000 |
 | `CAKeyFile` | none | certificate mode: CA private key used to issue user certificates |
 | `AdminIssuers` | local server issuers | comma or space separated issuers allowed to act as administrator (see below) |
 | `TrustStore` | none | unified name for `KeyStore` (key mode) / `CAFile` (pki mode), see above |
 | `CryptoProfile` | `modern` | `modern`, `strict` or `compat` preset for `AllowedAlgorithms` / `LegacyCryptoCompat` |
 
-All of these except `SigningAlgorithm` and `CAKeyFile` are re-read on
-SIGHUP (see "Live reload").
+All of these except `SigningAlgorithm`, `CAKeyFile` and
+`MaxCredentialTimeoutSecs` are re-read on SIGHUP (see "Live reload").
 
 The server refuses to start if its ServerKey cannot sign with an allowed
 algorithm, if the signature would exceed the protocol limit (for example
@@ -226,6 +232,29 @@ Servers accept a capability only if
 * it has not expired; and
 * it expires no later than now + `CapabilityTimeoutSecs` + 300 s of clock
   skew (both time checks are skipped only when timeouts are turned off).
+
+### Credential lifetime ceiling
+
+Clients sign their own credentials and choose their timeout
+(`pvfs2-gencred -t`, `PVFS_util_gen_credential`, the client core's
+credential timeout).  Unless timeouts are turned off, a server accepts a
+credential only if it has not expired and
+
+    timeout <= now + max(MaxCredentialTimeoutSecs, CredentialTimeoutSecs) + 300
+
+`MaxCredentialTimeoutSecs` defaults to 3600 s, the default client
+credential timeout, so a client can no longer mint a credential that is
+valid for days or years (for example `-t 315360000`).  Credentials that are
+too long-lived are refused like expired ones (the request fails with
+"Operation not permitted") and the server logs, at most once a second:
+
+    Security: credential from C:host (uid 1000) rejected: remaining lifetime
+    315360000 s exceeds MaxCredentialTimeoutSecs 3600 + 300 s clock skew
+
+Sites that run clients with a longer credential timeout must raise
+`MaxCredentialTimeoutSecs` to match (restart needed).
+
+### Server-issued credentials
 
 Credentials with an `S:` issuer (root squash, server-to-server work) are
 accepted only from servers in the local file system configuration, and in
@@ -307,7 +336,43 @@ A SIGHUP reload that adds a kid to `RevokedKeyIDs` (or drops a key from the
 TrustStore) calls both purges for that kid right away.  These purges are
 also the hook a future push-based revocation feed would call.
 
+### Revocation file
+
+`RevokedKeyIDsFile <path>` keeps revocations out of fs.conf.  Servers
+serve fs.conf to clients and clients check that every server serves the
+same bytes, so editing `RevokedKeyIDs` on one server, or restarting one
+server after its fs.conf changed, makes clients fail with "FS config file
+integrity checks failed".  With a revocation file fs.conf never changes
+when a key is revoked; only the file does (distribute it to every server,
+for example from a ConfigMap, Secret or the revocation sidecar, and send
+SIGHUP).
+
+Format: plain text; hex key ids (32 hex digits, lowercase as printed by the
+tools) separated by new lines, commas or white space; `#` starts a comment
+that runs to the end of the line; blank lines and surrounding white space
+are ignored.  An empty or comment-only file revokes nothing:
+
+    # revoked client keys
+    0f1e2d3c4b5a69788796a5b4c3d2e1f0   # lost laptop
+    00112233445566778899aabbccddeeff, 8899aabbccddeeff0011223344556677
+
+The file is read at start-up and on every SIGHUP and merged with
+`RevokedKeyIDs`.  At start-up a missing, unreadable or malformed file
+stops the server.  On SIGHUP it fails the reload and the previous trust
+store and revocation set stay active, so a truncated or half-written file
+never un-revokes a key (write it to a temporary name and rename it into
+place).  Newly revoked kids are purged from the credential and capability
+caches immediately.  The log shows one line per load:
+
+    Security: RevokedKeyIDsFile /etc/orangefs/revoked-kids: 1 revoked key id
+
 ## Admin tool exit status
+
+`pvfs2-ls` and `pvfs2-stat` exit 1 when any lookup, getattr or readdir
+fails, including permission errors ("Operation not permitted") from an
+untrusted, revoked or expired credential, and 0 only when everything listed
+could be read.  `pvfs2-ls -l` also reports entries whose attributes could
+not be read.
 
 `pvfs2-set-mode`, `pvfs2-set-debugmask`, `pvfs2-set-turn-off-timeouts` and
 `pvfs2-drop-caches` print the server that refused a change and exit
@@ -537,7 +602,8 @@ and it builds and runs crypto-enc-test.exe natively.
 2. Switch the client key file or ServerKey to the new key (a new ServerKey
    needs a server restart).
 3. Remove the old key from the TrustStore, or list its key id in
-   `RevokedKeyIDs` to reject it immediately, and send SIGHUP again.
+   `RevokedKeyIDsFile` (or `RevokedKeyIDs`) to reject it immediately, and
+   send SIGHUP again.
 
 ## Certificate mode without the CA key on every server
 
