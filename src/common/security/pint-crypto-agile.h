@@ -213,17 +213,27 @@ int PINT_sig_verify(int context, const PINT_sig_policy *policy,
  *
  *   credential: lp("OFS-CRED-v1") u32 userid  u32 num_groups
  *               num_groups x u32 gid  lp(issuer)  u64 timeout
- *   capability: lp("OFS-CAP-v1")  lp(issuer)  u32 fsid  u64 timeout
- *               u32 op_mask  u32 num_handles  num_handles x u64 handle
+ *   capability: lp("OFS-CAP-v3")  lp(issuer)  u32 fsid  u64 timeout
+ *               u32 op_mask  u32 num_handles  num_handles x 16-byte handle
+ *
+ *   OrangeFS v3 handles are 128-bit PVFS_OIDs (a uuid_t, an array of 16
+ *   bytes with no host byte order), so each handle is covered as its 16
+ *   raw bytes, in array order.  The "OFS-CAP-v3" label keeps a v3 payload
+ *   from ever being read as a 2.x "OFS-CAP-v1" payload (64-bit handles):
+ *   the same signature can never verify under both layouts.
  *
  *   lp(x) = u32 byte length of x, then the bytes of x (no terminator)
  *
  * The issuer is mandatory in the canonical form.  Legacy RSA/SHA-1
  * signatures (LegacyCryptoCompat only) keep the historical layout: the raw
- * host-order fields concatenated without lengths.
+ * host-order fields concatenated without lengths (on v3 the handle part
+ * is num_handles x 16 raw OID bytes; 2.x peers cannot talk to v3 servers,
+ * so there is no cross-version legacy capability to stay compatible with).
  */
 #define PINT_SIG_TBS_CRED_LABEL     "OFS-CRED-v1"
-#define PINT_SIG_TBS_CAP_LABEL      "OFS-CAP-v1"
+#define PINT_SIG_TBS_CAP_LABEL      "OFS-CAP-v3"
+/* bytes per capability handle in the signed payload (sizeof(PVFS_OID)) */
+#define PINT_SIG_CAP_HANDLE_SIZE    16
 #define PINT_SIG_MAX_PAYLOAD_SEGS   6
 
 typedef struct
@@ -242,7 +252,9 @@ typedef struct
     uint64_t timeout;
     uint32_t op_mask;
     uint32_t num_handles;
-    const uint64_t *handles;
+    /* num_handles x PINT_SIG_CAP_HANDLE_SIZE raw handle bytes (an array
+     * of PVFS_OID); never reinterpreted as integers */
+    const unsigned char *handles;
 } PINT_sig_cap_fields;
 
 /* Build the payload segments to sign or verify.

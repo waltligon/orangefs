@@ -440,6 +440,9 @@ int PINT_security_cache_ca_cert(void)
  * in scope while segs is used; *canon must be freed by the caller.
  * Returns the number of segments or a negative PINT_SIG_* error.
  */
+/* the signed payload layout depends on the in-memory handle size */
+typedef char PINT_sig_cap_handle_size_check[
+    (sizeof(PVFS_handle) == PINT_SIG_CAP_HANDLE_SIZE) ? 1 : -1];
 static int capability_segs(const PVFS_capability *cap, int legacy,
                            PINT_sig_cap_fields *f, PINT_sig_seg *segs,
                            unsigned char **canon)
@@ -450,7 +453,9 @@ static int capability_segs(const PVFS_capability *cap, int legacy,
     f->timeout = (uint64_t) cap->timeout;
     f->op_mask = cap->op_mask;
     f->num_handles = cap->num_handles;
-    f->handles = (const uint64_t *) cap->handle_array;
+    /* v3: PVFS_handle is a 16-byte PVFS_OID; sign its raw bytes, never
+     * a 64-bit truncation of it */
+    f->handles = (const unsigned char *) cap->handle_array;
     return PINT_sig_cap_payload(f, legacy, segs, canon);
 }
 

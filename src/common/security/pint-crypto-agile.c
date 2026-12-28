@@ -1050,6 +1050,17 @@ static void tb_lp(tbs_buf *b, const char *str)
     b->len += n;
 }
 
+static void tb_raw(tbs_buf *b, const unsigned char *p, size_t n)
+{
+    tb_room(b, n);
+    if (b->err)
+    {
+        return;
+    }
+    memcpy(b->buf + b->len, p, n);
+    b->len += n;
+}
+
 void PINT_sig_payload_free(unsigned char *canon)
 {
     free(canon);
@@ -1144,7 +1155,8 @@ int PINT_sig_cap_payload(const PINT_sig_cap_fields *f, int legacy,
         if (f->num_handles)
         {
             segs[n].base = f->handles;
-            segs[n++].len = (size_t) f->num_handles * sizeof(uint64_t);
+            segs[n++].len = (size_t) f->num_handles *
+                            PINT_SIG_CAP_HANDLE_SIZE;
         }
         return n;
     }
@@ -1161,7 +1173,9 @@ int PINT_sig_cap_payload(const PINT_sig_cap_fields *f, int legacy,
     tb_u32(&b, f->num_handles);
     for (i = 0; i < f->num_handles; i++)
     {
-        tb_u64(&b, f->handles[i]);
+        /* 128-bit PVFS_OID: its 16 bytes as stored (uuid byte order) */
+        tb_raw(&b, f->handles + (size_t) i * PINT_SIG_CAP_HANDLE_SIZE,
+               PINT_SIG_CAP_HANDLE_SIZE);
     }
     return tb_finish(&b, segs, canon);
 }
