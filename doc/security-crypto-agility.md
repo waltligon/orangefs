@@ -37,9 +37,26 @@ and how to roll them out.  Code: `src/common/security/pint-crypto-agile.c`,
 | 24 | n | signature |
 
 The signed bytes are `"OrangeFS-signature-v1\0"`, a context byte
-(1 = credential, 2 = capability), the header (offset 0 to 21) and then the
-same payload fields, in the same order, that were signed before.  alg_id,
-kid and the object type are therefore all covered by the signature.
+(1 = credential, 2 = capability), the header (offset 0 to 21) and then a
+canonical payload.  alg_id, kid and the object type are therefore all
+covered by the signature.
+
+The canonical payload is independent of host byte order, structure
+padding and `time_t` width.  All integers are little endian, every string
+is a 4-byte length followed by its bytes (no terminator), and each object
+starts with its own length-prefixed label:
+
+| object | canonical payload |
+|---|---|
+| credential | `lp("OFS-CRED-v1")`, u32 userid, u32 num_groups, num_groups x u32 gid, `lp(issuer)`, u64 timeout |
+| capability | `lp("OFS-CAP-v1")`, `lp(issuer)`, u32 fsid, u64 timeout, u32 op_mask, u32 num_handles, num_handles x u64 handle |
+
+`lp(x)` is u32 length then the bytes of x.  The builder is
+`PINT_sig_cred_payload()` / `PINT_sig_cap_payload()` in
+`pint-crypto-agile.c`; the Linux tools and the Windows client service use
+the same function, so they stay wire compatible.  Only the legacy
+(alg 0x7f, `LegacyCryptoCompat`) format still signs the raw in-memory
+field layout of earlier releases.
 
 | alg_id | name | signature size | fits 512-byte limit |
 |---|---|---|---|
@@ -70,13 +87,77 @@ openssl pkey -in key.pem -pubout -outform DER | openssl dgst -sha256 -binary | h
 |---|---|---|
 | `SigningAlgorithm` | `auto` | algorithm this server signs with; auto picks from the ServerKey type (Ed25519, ECDSA P-256/P-384, RSA-PSS SHA-256 for RSA >= 2048) |
 | `AllowedAlgorithms` | `ed25519,ecdsa-p256-sha256,ecdsa-p384-sha384,rsa-pss-sha256,rsa-pss-sha384` | algorithms accepted on verify |
-| `LegacyCryptoCompat` | `no` | accept (and allow signing with) legacy RSA/SHA-1, and accept PKCS#1 v1.5 key transport from old clients |
+| `LegacyCryptoCompat` | `no` | accept (and allow signing with) legacy RSA/SHA-1, accept PKCS#1 v1.5 key transport and non-PKCS#8 private keys from old clients (each use is logged) |
 | `RevokedKeyIDs` | none | comma separated hex key ids that are always rejected |
 | `CAKeyFile` | none | certificate mode: CA private key used to issue user certificates |
+| `AdminIssuers` | local server issuers | comma or space separated issuers allowed to act as administrator (see below) |
 
 The server refuses to start if its ServerKey cannot sign with an allowed
 algorithm, if the signature would exceed the protocol limit (for example
 RSA-4096), or if the ServerKey is itself revoked.
+
+## Issuer roles and capability lifetime
+
+Every key ring entry is bound to one name and a role taken from the
+KeyStore prefix it was listed under: `S:` (server), `C:` (client) or no
+prefix.  A converged host may list the same key as both `S:host` and
+`C:host` and holds both roles.  A signature only verifies for an issuer
+whose name and role match the entry, so a key listed only as `C:...`
+can never sign a capability or an `S:` credential.
+
+Servers accept a capability only if
+
+* its issuer starts with `S:` and the signing key has the server role;
+* it has not expired; and
+* it expires no later than now + `CapabilityTimeoutSecs` + 300 s of clock
+  skew (both time checks are skipped only when timeouts are turned off).
+
+Credentials with an `S:` issuer (root squash, server-to-server work) are
+accepted only from servers in the local file system configuration, and in
+certificate mode they are verified against server keys, never against a
+user certificate.  A NULL or empty issuer is rejected everywhere.
+
+The server's precreate pool refiller no longer uses a long-lived
+capability; it re-signs when less than half of the capability timeout is
+left.
+
+## Administrators and root squash
+
+`AdminIssuers` limits who receives the administrator capability bit
+(`setparam`, `set-mode`, `drop-caches` and other management requests).
+Entries are matched exactly; a trailing `*` matches a prefix and a lone
+`*` matches any issuer.
+
+* Key mode: a user credential's issuer (`C:host`) is matched.  Without the
+  option, any client issuer in the KeyStore may act as administrator
+  (the previous behaviour).
+* Certificate mode: the user certificate's subject DN, as printed by
+  `X509_NAME_oneline` (for example `/C=US/O=Example/CN=admin`), is
+  matched, because the issuer string inside a certificate-mode credential
+  is not authenticated.  Without the option, root on any client is
+  administrator, as before.
+* `S:` credentials from local servers are administrators unless the list
+  exists and does not name them.
+
+uid 0 from an issuer that is not an administrator never gets the
+administrator bit and is squashed to uid/gid 65534 when the credential is
+mapped, in both key and certificate mode.  Squash events are logged
+(rate limited).
+
+## Revocation and the security caches
+
+Credential and capability cache entries remember the kid of the signature
+they were verified with.  Every cache hit re-checks the kid against
+`RevokedKeyIDs`, so a revoked kid takes effect on the next request instead
+of when the entry ages out, and all entries for a kid can be dropped at
+once (`PINT_credcache_purge_by_kid` / `PINT_capcache_purge_by_kid`).
+
+## Admin tool exit status
+
+`pvfs2-set-mode`, `pvfs2-set-debugmask`, `pvfs2-set-turn-off-timeouts` and
+`pvfs2-drop-caches` print the server that refused a change and exit
+non-zero when any server denies it (for example, an unprivileged user or
+a non-administrator issuer).
 
 ## Clients
 
