@@ -93,3 +93,35 @@ directory; nothing is installed.
 Example:
   ./prepare && ./configure --enable-security=key && make
   test/security-regress/run-tests.sh .
+
+Client-side encrypted objects and in-process credential signing
+(doc/security-crypto-agility.md):
+
+  run-tests.sh also runs
+      crypto-enc-test   - stand-alone (OpenSSL only) tests of OFS-ENC-v1:
+                          round trips at chunk-boundary sizes, O(1) range
+                          math, arbitrary byte-range reads, single-bit
+                          ciphertext/tag tamper, chunk swap, truncation,
+                          wrong object id, wrong KEK, header tamper,
+                          canonical header/policy encodings, KEK ring
+                          lookup (unknown ids fail closed).  Also runs
+                          natively on Windows in .github/workflows/windows-msvc.yml.
+
+  enc-smoke.sh <key-mode install prefix> <port>
+      live server: pvfs2-enc put/get/info; stored size follows the
+      64 KiB + 16-byte tag layout; a plaintext marker never reaches the
+      server's storage directory (while a plaintext control file's does);
+      exact whole-file and byte-range reads; wrong KEK, storage-side bit
+      flip, header copied onto another object all rejected; rewrite uses a
+      fresh DEK; directory policy: /enc-project policy -> inherited by
+      subdirectories -> files encrypted automatically, sibling
+      /plain-project stays plaintext, unheld or malformed policy fails
+      closed.
+
+  inproc-sign-smoke.sh <key-mode install prefix> <port> <inproc-sign-bench> [n]
+      in-process vs pvfs2-gencred credential signing: which path runs
+      (PVFS2_DEBUGMASK=security), server acceptance for Ed25519 / P-256 /
+      RSA-PSS keys, fallbacks (PVFS2_FORCE_GENCRED_EXEC=1, unreadable key,
+      unknown algorithm), byte-identical Ed25519 credentials from both
+      paths (also after an in-place key rotation), and latency numbers.
+      Build inproc-sign-bench.c against the build tree (see the script).
