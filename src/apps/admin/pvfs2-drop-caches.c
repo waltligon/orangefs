@@ -18,6 +18,7 @@
 
 #include "pvfs2.h"
 #include "pvfs2-mgmt.h"
+#include "pvfs2-setparam-status.h"
 
 #ifndef PVFS2_VERSION
 #define PVFS2_VERSION "Unknown"
@@ -73,21 +74,18 @@ int main(int argc, char **argv)
         return(-1);
     }
 
-    ret = PVFS_mgmt_setparam_all(cur_fs,
-				 &creds,
-				 PVFS_SERV_PARAM_DROP_CACHES,
-				 0,
-				 NULL,
-				 NULL /* detailed errors */);
+    ret = setparam_all_checked(cur_fs, &creds, PVFS_SERV_PARAM_DROP_CACHES,
+                               NULL, "pvfs2-drop-caches");
     if(ret < 0)
     {
         PVFS_perror("PVFS_mgmt_setparam_all", ret);
-        return(-1);
+        PVFS_sys_finalize();
+        return(EXIT_FAILURE);
     }
 
     PVFS_sys_finalize();
 
-    return(ret);
+    return(EXIT_SUCCESS);
 }
 
 

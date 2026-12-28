@@ -4,10 +4,10 @@
 # TurnOffTimeouts in key/cert builds, but a crafted client could still
 # send the request, which is what the server-side check covers).
 #
-# The stock admin tools do not report per-server setparam errors, so the
-# outcome is read from the server log: a denial logs
-# "denied mgmt_setparam", and an applied TurnOffTimeouts change logs
-# "Modified bypass_timeout_check".
+# The outcome is read from the server log (a denial logs
+# "denied mgmt_setparam", an applied TurnOffTimeouts change logs
+# "Modified bypass_timeout_check") and from the tool's exit status, which
+# must be non-zero when a server denied the request.
 #
 # usage: setparam-it.sh <built-tree> <port>
 set -u
@@ -34,14 +34,15 @@ run() {
   local before after new
   before=$(wc -l < $W/server.log)
   timeout 30 "$@" > $W/last.out 2>&1
+  local rc=$?
   sleep 0.3
   new=$(tail -n +$((before + 1)) $W/server.log)
   local denied=0 applied=0
   echo "$new" | grep -q 'denied mgmt_setparam' && denied=1
   [ "$marker" != - ] && echo "$new" | grep -q "$marker" && applied=1
-  if [ $expect = deny ] && [ $denied = 1 ] && [ $applied = 0 ]; then echo "ok:   $label"
-  elif [ $expect = allow ] && [ $denied = 0 ] && { [ "$marker" = - ] || [ $applied = 1 ]; }; then echo "ok:   $label"
-  else echo "FAIL: $label (denied=$denied applied=$applied)"; tail -2 $W/last.out; FAILED=1; fi
+  if [ $expect = deny ] && [ $denied = 1 ] && [ $applied = 0 ] && [ $rc != 0 ]; then echo "ok:   $label (exit $rc)"
+  elif [ $expect = allow ] && [ $denied = 0 ] && [ $rc = 0 ] && { [ "$marker" = - ] || [ $applied = 1 ]; }; then echo "ok:   $label (exit $rc)"
+  else echo "FAIL: $label (denied=$denied applied=$applied exit=$rc)"; tail -2 $W/last.out; FAILED=1; fi
 }
 echo "client uid: $(id -u)"
 if $ADM/pvfs2-ping -m $MNT > $W/ping.out 2>&1; then echo "ok:   unprivileged pvfs2-ping (FSID_CHECK/ROOT_CHECK) still works"
