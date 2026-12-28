@@ -24,7 +24,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* legacy PVFS headers are /W3 clean; keep this file /W4 clean */
+#ifdef _MSC_VER
+#pragma warning(push, 3)
+#endif
 #include "pvfs2-types.h"
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 #include "mount-config.h"
 #include "mount-table.h"
