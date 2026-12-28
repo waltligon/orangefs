@@ -341,6 +341,141 @@ Building needs OpenSSL 1.1.1 or later (3.x recommended).  All Visual Studio
 `libssl_static.lib` and `crypt32.lib`; static linking also avoids passing
 C runtime `FILE` pointers across a DLL boundary.
 
+## In-process credential signing (key mode)
+
+Before this change every fresh client credential cost a fork() and exec()
+of pvfs2-gencred (about 3.5-5 ms on a workstation).  In key mode libpvfs2
+now signs the credential itself when the calling process can read the
+client key:
+
+* The key file is $PVFS2KEY_FILE or the default client key path.  The
+  parsed key is cached and reloaded automatically when the file's path,
+  inode, size or mtime changes, so an in-place key rotation needs no
+  client restart.
+* The credential is built exactly as pvfs2-gencred builds it: same
+  issuer ("C:<hostname>"), same group list (getgrouplist with the primary
+  group first), same timeout, same PVFS2_SIGNING_ALG choice and the same
+  canonical OFS-CRED-v1 signed payload.  With a deterministic algorithm
+  (Ed25519) the in-process credential is byte-for-byte identical to the
+  one pvfs2-gencred returns for the same second (checked by
+  test/security-regress/inproc-sign-smoke.sh, also after an in-place key
+  rotation inside one process).
+* It runs only when pvfs2-gencred would sign without consulting the
+  service-user file: a process signing for its own uid/gid, or a
+  root:root process.  Everything else executes pvfs2-gencred unchanged:
+  an unreadable key (for example a root-owned key used through a setuid
+  pvfs2-gencred), a setuid/setgid caller, another user's credential, an
+  unknown user, an unresolvable group list, an unknown
+  PVFS2_SIGNING_ALG, or PVFS2_FORCE_GENCRED_EXEC=1.
+* PVFS2_DEBUGMASK=security logs which path was used.
+
+Measured on a workstation against a live key-mode server (1000 iterations,
+mean; p99 in parentheses):
+
+| client key | gen_credential: gencred exec | in-process | fresh credential + lookup/getattr: exec | in-process |
+|---|---|---|---|---|
+| Ed25519 | 3.61 ms (3.98) | 0.19 ms (0.25) | 4.22 ms (5.05) | 0.36 ms (0.63) |
+| ECDSA P-256 | 4.03 ms (5.42) | 0.19 ms (0.26) | 4.82 ms (5.95) | 0.46 ms (0.76) |
+| RSA-PSS 2048 | 4.75 ms (5.24) | 0.63 ms (0.93) | 5.47 ms (5.93) | 0.95 ms (1.40) |
+
+Certificate (pki) mode keeps using pvfs2-gencred.
+
+## Client-side encrypted objects (optional, OFS-ENC-v1)
+
+Files can be encrypted on the client before they are written, so the
+servers only ever store ciphertext.  The module is
+src/common/security/pint-crypto-enc.{h,c} (OpenSSL EVP only, built into
+libpvfs2 in every security mode and compiled with MSVC for Windows); the
+user tool is pvfs2-enc.
+
+Format:
+
+* Plaintext is cut into 64 KiB chunks.  Chunk i is stored at offset
+  i * 65552 as [AES-256-GCM ciphertext | 16-byte tag], so random access is
+  O(1) and a byte-range read decrypts only the chunks it touches.
+* Each object has its own random 32-byte DEK, generated fresh on every
+  write of the object.  The per-chunk 12-byte nonce is derived, never
+  stored: HMAC-SHA256(HKDF(DEK), "OFS-ENC-v1" || object id || chunk index).
+  Because the DEK is new on every write, a (key, nonce) pair is never
+  reused.
+* The per-chunk AAD binds "OFS-ENC-v1", the 16-byte object id, the chunk
+  index, the plaintext size and a final-chunk flag, so a flipped bit, a
+  swapped or reordered chunk, a truncated object, or ciphertext copied onto
+  another object all fail authentication.  The 16-byte object id is
+  u32 fs_id || u64 handle || u32 0 on 2.x and the 16-byte metafile OID on
+  v3.
+* The DEK is wrapped with a KEK (AES-256-GCM, random nonce, AAD covering
+  the object id and every header field) and kept in the xattr
+  user.ofs.enc.hdr, a short ASCII string well under the 8192-byte xattr
+  limit:
+  OFSENC1;alg=A256GCM;cs=65536;ps=<size>;kek=<kek_id>;wrap=A256GCM;wn=..;wd=..
+  It never holds a plaintext key.  The header is written after the data,
+  and a rewrite removes the old header first.
+* v1 objects are written whole.  Changing an object rewrites it under a new
+  DEK; in-place partial updates are not supported in v1.  Because the
+  ciphertext is bound to the object id, a plain byte copy of an encrypted
+  file to a new object is unreadable; copies must decrypt and re-encrypt.
+
+Usage:
+
+    pvfs2-enc put  [--kek-file K [--kek-id ID]] [--kek-ring R] <local> <ofs path>
+    pvfs2-enc get  [--kek-file K] [--kek-ring R] [--offset N] [--length N] <ofs path> <local|->
+    pvfs2-enc info <ofs path>
+
+A KEK file holds 32 raw bytes or 64 hex digits ($PVFS2_ENC_KEK_FILE).  A
+KEK ring holds "<kek_id> <64 hex digits>" lines ($PVFS2_ENC_KEK_RING).
+The default key id is "k-" followed by 16 hex digits of
+SHA-256("OFS-ENC-KEK-ID" || KEK).  KEKs never leave the client; in a
+federated deployment they would come from the organization's key service
+(for example released by a TrustEdge AuthZEN decision) rather than files.
+
+Verified: crypto-enc-test (unit, also under ASan/UBSan/LSan and natively on
+Windows in CI) and enc-smoke.sh (live server).  In enc-smoke.sh a plaintext
+marker written into encrypted files never appears in the server's storage
+directory, while the same marker in a plaintext control file does.  On a
+loopback single-server setup, a 256 MiB encrypted put/get ran at about
+1.14 GiB/s each way, against about 1.9 GiB/s write / 1.7 GiB/s read for
+plain pvfs2-cp (single client process, encryption not yet parallelized).
+
+## Directory encryption policy (user.ofs.enc.policy)
+
+A directory can ask for every file written into it to be encrypted:
+
+    pvfs2-enc policy set --kek-id org-a/project-x /mnt/ofs/enc-project
+    # -> OFSENCPOL1;v=1;alg=A256GCM;cs=65536;kek=org-a/project-x
+    pvfs2-enc policy get|clear <dir>
+    pvfs2-enc mkdir /mnt/ofs/enc-project/run-42      # inherits the policy
+
+* pvfs2-enc put into a directory with a policy encrypts automatically with
+  the KEK the policy names, taken from the caller's KEK ring (or a KEK file
+  whose key id matches).  A sibling directory without a policy gets
+  plaintext unless a KEK file is given explicitly.
+* Fail closed: if the policy names a KEK the caller does not hold, or the
+  policy xattr is malformed, nothing is written.  A damaged policy is
+  never treated as "no policy".
+* The policy names a key and never holds one.  Encode, decode and
+  validate helpers are PINT_enc_policy_*; only the canonical encoding is
+  accepted.
+* Inheritance is done by policy-aware clients (pvfs2-enc mkdir) in the
+  same way the client copies striping hints to a new subdirectory.
+  Directories created through other clients (kernel mount, pvfs2-mkdir)
+  do not inherit it yet.  Copying the policy in sys-mkdir.sm, next to the
+  dist_name/num_dfiles hints, is the follow-up that makes inheritance
+  universal.
+* The policy is an ordinary xattr, so whoever can change the directory's
+  xattrs (its owner, or a compromised server) can remove it.  Clients that
+  must never write plaintext should use an explicit KEK file or a
+  client-side "require encryption" configuration rather than relying only
+  on the server-stored policy.
+
+## Windows MSVC CI
+
+.github/workflows/windows-msvc.yml runs on windows-latest with MSVC
+cl.exe and OpenSSL 3 from vcpkg.  It compile-checks pint-crypto-agile.c,
+pint-keyring.c, pint-issuer-policy.c, pint-crypto-enc.c and the Windows
+client's credential signing (src/client/windows/client-service/cred.c),
+and it builds and runs crypto-enc-test.exe natively.
+
 ## Key rotation
 
 1. Generate the new key and add it to every TrustStore (KeyStore) next to
