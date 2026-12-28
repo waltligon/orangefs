@@ -24,6 +24,111 @@ and how to roll them out.  Code: `src/common/security/pint-crypto-agile.c`,
 * Certificate mode no longer requires every server to hold the CA private
   key (see below).
 
+## Security modes
+
+Configure picks one of three modes:
+
+| switch | mode | meaning |
+|---|---|---|
+| `--enable-security=none` (default; also `--disable-security`) | none | no signed credentials or capabilities |
+| `--enable-security=key` | key | credentials signed with client keys, capabilities with server keys; public keys in the TrustStore |
+| `--enable-security=pki` | pki | certificate mode: X.509 user certificates checked against the CA certificate (TrustStore) |
+
+`--enable-security=cert` is a deprecated alias for `pki` (configure prints a
+warning).  The older `--enable-security-key` and `--enable-security-cert`
+switches still work and mean `key` and `pki`.  Combining a mode with an
+older switch for a different mode, or `--enable-security` without a mode,
+is a configure error.  The chosen mode is recorded as `PVFS2_SECURITY_MODE`
+in `pvfs2-config.h`.  The mode is still fixed at build time; the
+cache switches (`--disable-capcache`, `--disable-credcache`,
+`--disable-certcache`) are unchanged.
+
+## Unified trust settings
+
+A secured server needs three settings in `<Security>`:
+
+| setting | meaning | older names (still accepted) |
+|---|---|---|
+| `ServerKey` | this server's private key (PEM) | `ServerKey` |
+| `TrustStore` | key mode: the file of `S:`/`C:` public keys; pki mode: the CA certificate file | `KeyStore` (key mode), `CAFile` (pki mode) |
+| `CryptoProfile` | `modern` (default), `strict` or `compat` | `AllowedAlgorithms`, `LegacyCryptoCompat` |
+
+Existing configurations keep working unchanged.  Giving `TrustStore` and
+the older name with *different* paths is a configuration error; the same
+path is fine.  In pki mode `KeyStore` keeps its separate meaning (the
+per-server capability keys, see below), so `TrustStore` there sets only
+the CA certificate.
+
+`CryptoProfile` presets:
+
+| profile | accepted algorithms | legacy RSA/SHA-1 |
+|---|---|---|
+| `modern` | Ed25519, ECDSA P-256/P-384, RSA-PSS SHA-256/384 (RSA >= 2048 bits) | no |
+| `strict` | Ed25519, ECDSA P-384 | no |
+| `compat` | as modern | yes (rolling upgrades only; each use is logged) |
+
+`AllowedAlgorithms` and `LegacyCryptoCompat`, when present, override the
+profile: the profile is applied first, then `LegacyCryptoCompat`, then
+`AllowedAlgorithms` (naming `legacy-rsa-sha1` there still turns legacy
+acceptance on).  `strict` combined with an explicit legacy setting is
+logged, and the explicit setting wins.  The server refuses to start if
+its own ServerKey cannot sign under the resulting policy.
+
+Example:
+
+    <Security>
+        ServerKey /etc/orangefs/server.pem
+        TrustStore /etc/orangefs/truststore
+        CryptoProfile modern
+    </Security>
+
+## Live reload (SIGHUP)
+
+`kill -HUP <server pid>` re-reads the configuration and, in key and pki
+mode, replaces the security trust state without a restart:
+
+* the TrustStore (key mode) or per-server KeyStore (pki mode) is loaded
+  into a new key ring;
+* `RevokedKeyIDs`, `AdminIssuers`, `CryptoProfile`, `AllowedAlgorithms`
+  and `LegacyCryptoCompat` take their new values.
+
+The signal handler only sets a flag; the reload runs on the server main
+loop.  The new key ring is built and checked completely before it is
+swapped in under a lock.  Key rings are reference counted, so a
+verification that started against the old ring finishes against it and the
+old ring is freed when its last reference is dropped.
+
+After the swap, cached credentials and capabilities are purged
+(`PINT_credcache_purge_by_kid` / `PINT_capcache_purge_by_kid`) for every
+kid that is newly revoked and for every kid that the old ring trusted and
+the new one does not.  Cache hits also re-check revocation, so a revoked
+key is rejected on its next request either way.
+
+A reload is fail-safe.  It is refused, and the previous trust store,
+revocation list and policy stay active, when:
+
+* the TrustStore cannot be read or parsed, or has no keys;
+* it has no usable key for this server's own `S:` alias;
+* `RevokedKeyIDs` is malformed or lists this server's own key;
+* `CryptoProfile` is unknown, or the new policy would reject this
+  server's own signing algorithm.
+
+A missing or revoked key for *another* server is logged but does not stop
+the reload, so a compromised server key can be revoked live.  Each reload
+logs one summary line, for example:
+
+    Security: reload OK: TrustStore /etc/orangefs/truststore, CryptoProfile modern:
+    3 keys, 1 revoked kids (1 new), 0 keys no longer trusted; purged 2 cached
+    entries for 1 kids (generation 2)
+
+or `Security: reload FAILED (...); keeping the previous trust store ...`.
+
+These still need a restart: `ServerKey` and `SigningAlgorithm`, the CA
+certificate in pki mode, and adding or removing the per-server KeyStore
+in pki mode.  SIGHUP also still reopens the log file and reloads the
+settings it reloaded before (event logging, TurnOffTimeouts, root squash,
+read-only and trusted-network settings).
+
 ## Envelope (version 1)
 
 | offset | size | field |
@@ -91,6 +196,11 @@ openssl pkey -in key.pem -pubout -outform DER | openssl dgst -sha256 -binary | h
 | `RevokedKeyIDs` | none | comma separated hex key ids that are always rejected |
 | `CAKeyFile` | none | certificate mode: CA private key used to issue user certificates |
 | `AdminIssuers` | local server issuers | comma or space separated issuers allowed to act as administrator (see below) |
+| `TrustStore` | none | unified name for `KeyStore` (key mode) / `CAFile` (pki mode), see above |
+| `CryptoProfile` | `modern` | `modern`, `strict` or `compat` preset for `AllowedAlgorithms` / `LegacyCryptoCompat` |
+
+All of these except `SigningAlgorithm` and `CAKeyFile` are re-read on
+SIGHUP (see "Live reload").
 
 The server refuses to start if its ServerKey cannot sign with an allowed
 algorithm, if the signature would exceed the protocol limit (for example
@@ -151,6 +261,9 @@ they were verified with.  Every cache hit re-checks the kid against
 `RevokedKeyIDs`, so a revoked kid takes effect on the next request instead
 of when the entry ages out, and all entries for a kid can be dropped at
 once (`PINT_credcache_purge_by_kid` / `PINT_capcache_purge_by_kid`).
+A SIGHUP reload that adds a kid to `RevokedKeyIDs` (or drops a key from the
+TrustStore) calls both purges for that kid right away.  These purges are
+also the hook a future push-based revocation feed would call.
 
 ## Admin tool exit status
 
@@ -188,11 +301,13 @@ C runtime `FILE` pointers across a DLL boundary.
 
 ## Key rotation
 
-1. Generate the new key and add it to every KeyStore next to the old one
-   (same `C:` or `S:` issuer name).  Both key ids verify.
-2. Switch the client key file or ServerKey to the new key.
-3. Remove the old key from the KeyStore, or list its key id in
-   `RevokedKeyIDs` to reject it immediately.
+1. Generate the new key and add it to every TrustStore (KeyStore) next to
+   the old one (same `C:` or `S:` issuer name) and send the servers SIGHUP.
+   Both key ids verify.
+2. Switch the client key file or ServerKey to the new key (a new ServerKey
+   needs a server restart).
+3. Remove the old key from the TrustStore, or list its key id in
+   `RevokedKeyIDs` to reject it immediately, and send SIGHUP again.
 
 ## Certificate mode without the CA key on every server
 
