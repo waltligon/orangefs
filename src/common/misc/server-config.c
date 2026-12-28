@@ -150,6 +150,10 @@ static DOTCONF_CB(get_credcache_timeout);
 static DOTCONF_CB(get_capcache_timeout);
 static DOTCONF_CB(get_certcache_timeout);
 static DOTCONF_CB(get_ca_file);
+static DOTCONF_CB(get_crypto_agility_option);
+#if defined(ENABLE_SECURITY_KEY) || defined(ENABLE_SECURITY_CERT)
+static int resolve_trust_store(struct server_configuration_s *config_s);
+#endif
 static DOTCONF_CB(get_user_cert_dn);
 static DOTCONF_CB(get_user_cert_exp);
 static DOTCONF_CB(enter_ldap_context);
@@ -361,6 +365,54 @@ static const configoption_t options[] =
      * Security section.
      */
     {"CAFile", ARG_STR, get_ca_file, NULL,
+        CTX_DEFAULTS|CTX_SERVER_OPTIONS|CTX_SECURITY, NULL},
+
+    /* Crypto agility options; see
+     * src/common/security/pint-security-policy.h.
+     * SigningAlgorithm: auto (default, from the ServerKey type), ed25519,
+     *   ecdsa-p256-sha256, ecdsa-p384-sha384, rsa-pss-sha256,
+     *   rsa-pss-sha384 or legacy-rsa-sha1.
+     * AllowedAlgorithms: comma separated algorithms accepted on verify.
+     * LegacyCryptoCompat: yes|no (default no), accept RSA/SHA-1 signatures
+     *   from releases without the signature envelope (rolling upgrades).
+     * RevokedKeyIDs: comma separated hex key ids to reject.
+     * CAKeyFile: certificate mode, CA private key for issuing user
+     *   certificates when ServerKey is not the CA key.
+     * AdminIssuers: issuers whose uid 0 is root (PINT_CAP_ADMIN, no
+     *   squash); default: every issuer of the local trust domain.
+     */
+    {"SigningAlgorithm", ARG_STR, get_crypto_agility_option, NULL,
+        CTX_DEFAULTS|CTX_SERVER_OPTIONS|CTX_SECURITY, NULL},
+    {"AllowedAlgorithms", ARG_STR, get_crypto_agility_option, NULL,
+        CTX_DEFAULTS|CTX_SERVER_OPTIONS|CTX_SECURITY, NULL},
+    {"LegacyCryptoCompat", ARG_STR, get_crypto_agility_option, NULL,
+        CTX_DEFAULTS|CTX_SERVER_OPTIONS|CTX_SECURITY, NULL},
+    {"RevokedKeyIDs", ARG_STR, get_crypto_agility_option, NULL,
+        CTX_DEFAULTS|CTX_SERVER_OPTIONS|CTX_SECURITY, NULL},
+    {"CAKeyFile", ARG_STR, get_crypto_agility_option, NULL,
+        CTX_DEFAULTS|CTX_SERVER_OPTIONS|CTX_SECURITY, NULL},
+    {"AdminIssuers", ARG_STR, get_crypto_agility_option, NULL,
+        CTX_DEFAULTS|CTX_SERVER_OPTIONS|CTX_SECURITY, NULL},
+
+    /* Unified trust settings (Milestone 3).  A security configuration
+     * needs three things: ServerKey (this server's private key, above),
+     * TrustStore and CryptoProfile.
+     *
+     * TrustStore: the keys or certificates this server trusts.  In key
+     *   mode it is the KeyStore file of "S:"/"C:" public keys; in pki
+     *   (certificate) mode it is the CA certificate file (CAFile).  The
+     *   older names keep working; giving both TrustStore and the older
+     *   name with different paths is a configuration error.
+     * CryptoProfile: modern (default), strict or compat; see
+     *   pint-crypto-agile.h.  AllowedAlgorithms and LegacyCryptoCompat,
+     *   when present, override the profile.
+     *
+     * Trust store, revocation, AdminIssuers and the algorithm policy are
+     * re-read when the server gets SIGHUP.
+     */
+    {"TrustStore", ARG_STR, get_crypto_agility_option, NULL,
+        CTX_DEFAULTS|CTX_SERVER_OPTIONS|CTX_SECURITY, NULL},
+    {"CryptoProfile", ARG_STR, get_crypto_agility_option, NULL,
         CTX_DEFAULTS|CTX_SERVER_OPTIONS|CTX_SECURITY, NULL},
 
     /* DN used for root of generated user certificate subject DN
@@ -1389,6 +1441,15 @@ int PINT_parse_config(struct server_configuration_s *config_obj,
      * the config.  The issues addressed in these checks should not
      * change after the initial load
      */
+#if defined(ENABLE_SECURITY_KEY) || defined(ENABLE_SECURITY_CERT)
+    /* TrustStore -> KeyStore / CAFile on every parse: the SIGHUP reload
+     * (no PARSE_CONFIG_INIT) needs it to re-read the trust store */
+    if (resolve_trust_store(config_s) != 0)
+    {
+        return 1;
+    }
+#endif
+
     if (!(server_flag & PARSE_CONFIG_INIT))
     {
         return 0;
@@ -1488,10 +1549,12 @@ int PINT_parse_config(struct server_configuration_s *config_obj,
         return 1;
     }
 
+
 #ifdef ENABLE_SECURITY_KEY
     if ((server_flag & PARSE_CONFIG_SERVER) && !config_s->keystore_path)
     {
-        gossip_err("Configuration file error. No keystore path specified.\n");
+        gossip_err("Configuration file error. No TrustStore (KeyStore) "
+                   "path specified.\n");
         return 1;
     }
 #endif
@@ -1960,10 +2023,20 @@ DOTCONF_CB(enter_rootsrvs_context)
 {
     struct server_configuration_s *config_s = 
                     (struct server_configuration_s *)cmd->context;
-    static int first_time = 1;
+    struct filesystem_configuration_s *fs_conf =
+            (struct filesystem_configuration_s *)
+            PINT_llist_tail(config_s->file_systems);
 
-    /* V3 this is NOT right */
-    if (!first_time)
+    /* One RootServers section per file system.  This used to be a
+     * process-wide static flag, which made every later parse of the
+     * configuration fail (the SIGHUP reload of the trust state re-parses
+     * it, and so do tools and tests that parse more than once). */
+    if (fs_conf == NULL)
+    {
+        return("Config file format error - RootServers must be inside "
+               "a FileSystem context\n");
+    }
+    if (fs_conf->root_servers != NULL || fs_conf->root_sid_array != NULL)
     {
         /* can only specify root servers once, this is an error */
         gossip_err("Error, invalid filesystem configuration, only one "
@@ -1972,7 +2045,6 @@ DOTCONF_CB(enter_rootsrvs_context)
                "can be specified\n");
     }
 
-    first_time = 0;
     config_s->configuration_context = CTX_ROOTSERVERS;
     return NULL;
 }
@@ -4138,6 +4210,92 @@ DOTCONF_CB(get_certcache_timeout)
 }
 
 
+/* kept in step with PINT_sig_profile_valid (pint-crypto-agile.c), which
+ * is not linked into every program that parses the configuration */
+static int crypto_profile_name_valid(const char *name)
+{
+    return name != NULL && (strcasecmp(name, "modern") == 0 ||
+                            strcasecmp(name, "strict") == 0 ||
+                            strcasecmp(name, "compat") == 0);
+}
+
+#if defined(ENABLE_SECURITY_KEY) || defined(ENABLE_SECURITY_CERT)
+/* TrustStore is the unified name for KeyStore (key mode) and CAFile
+ * (pki/cert mode); returns 0, or 1 when both names give different paths */
+static int resolve_trust_store(struct server_configuration_s *config_s)
+{
+#ifdef ENABLE_SECURITY_KEY
+    char **legacy = &config_s->keystore_path;
+    const char *legacy_name = "KeyStore";
+#else
+    char **legacy = &config_s->ca_file;
+    const char *legacy_name = "CAFile";
+#endif
+    if (config_s->trust_store == NULL)
+    {
+        return 0;
+    }
+    if (*legacy && strcmp(*legacy, config_s->trust_store) != 0)
+    {
+        gossip_err("Configuration file error. TrustStore %s conflicts with "
+                   "%s %s; set only one of them.\n", config_s->trust_store,
+                   legacy_name, *legacy);
+        return 1;
+    }
+    if (*legacy == NULL)
+    {
+        *legacy = strdup(config_s->trust_store);
+        if (*legacy == NULL)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+#endif
+
+DOTCONF_CB(get_crypto_agility_option)
+{
+    struct server_configuration_s *config_s =
+            (struct server_configuration_s*)cmd->context;
+    char **field = NULL;
+
+    if (config_s->configuration_context == CTX_SERVER_OPTIONS &&
+            config_s->my_server_options == 0)
+    {
+        return NULL;
+    }
+    if (strcasecmp(cmd->name, "SigningAlgorithm") == 0)
+        field = &config_s->signing_algorithm;
+    else if (strcasecmp(cmd->name, "AllowedAlgorithms") == 0)
+        field = &config_s->allowed_algorithms;
+    else if (strcasecmp(cmd->name, "LegacyCryptoCompat") == 0)
+        field = &config_s->legacy_crypto_compat;
+    else if (strcasecmp(cmd->name, "RevokedKeyIDs") == 0)
+        field = &config_s->revoked_key_ids;
+    else if (strcasecmp(cmd->name, "CAKeyFile") == 0)
+        field = &config_s->ca_key_path;
+    else if (strcasecmp(cmd->name, "AdminIssuers") == 0)
+        field = &config_s->admin_issuers;
+    else if (strcasecmp(cmd->name, "TrustStore") == 0)
+        field = &config_s->trust_store;
+    else if (strcasecmp(cmd->name, "CryptoProfile") == 0)
+    {
+        if (!crypto_profile_name_valid(cmd->data.str))
+        {
+            return "CryptoProfile must be modern, strict or compat\n";
+        }
+        field = &config_s->crypto_profile;
+    }
+    if (field == NULL)
+    {
+        return "Unknown crypto agility option\n";
+    }
+    free(*field);
+    *field = (cmd->data.str ? strdup(cmd->data.str) : NULL);
+    return NULL;
+}
+
 DOTCONF_CB(get_ca_file)
 { 
     struct server_configuration_s *config_s = 
@@ -4612,6 +4770,23 @@ void PINT_config_release(struct server_configuration_s *config_s)
             free(config_s->user_cert_dn);
             config_s->user_cert_dn = NULL;
         }
+
+        free(config_s->signing_algorithm);
+        config_s->signing_algorithm = NULL;
+        free(config_s->allowed_algorithms);
+        config_s->allowed_algorithms = NULL;
+        free(config_s->legacy_crypto_compat);
+        config_s->legacy_crypto_compat = NULL;
+        free(config_s->revoked_key_ids);
+        config_s->revoked_key_ids = NULL;
+        free(config_s->ca_key_path);
+        config_s->ca_key_path = NULL;
+        free(config_s->admin_issuers);
+        config_s->admin_issuers = NULL;
+        free(config_s->trust_store);
+        config_s->trust_store = NULL;
+        free(config_s->crypto_profile);
+        config_s->crypto_profile = NULL;
 
         if (config_s->bmi_opts)
         {

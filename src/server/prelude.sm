@@ -1295,6 +1295,38 @@ static int iterate_root_squash_wildcards(
     return 0;
 }
 
+#if defined(ENABLE_SECURITY_KEY) || defined(ENABLE_SECURITY_CERT)
+/* replace uid/gid 0 in request attributes with the requester's mapped ids */
+static void clamp_root_attr_ids(struct PINT_server_op *s_op,
+                                PVFS_uid uid, PVFS_gid gid)
+{
+    PVFS_object_attr *a = NULL;
+
+    switch (s_op->req->op)
+    {
+    case PVFS_SERV_SETATTR:
+        a = &s_op->req->u.setattr.attr;
+        break;
+    case PVFS_SERV_MKDIR:
+        a = &s_op->req->u.mkdir.attr;
+        break;
+    case PVFS_SERV_CREATE:
+        a = &s_op->req->u.create.attr;
+        break;
+    default:
+        return;
+    }
+    if (a->owner == 0 && uid != 0)
+    {
+        a->owner = uid;
+    }
+    if (a->group == 0 && gid != 0)
+    {
+        a->group = gid;
+    }
+}
+#endif
+
 /* Translate_ids will return 1 if it did some uid/gid squashing, 0 otherwise */
 static int translate_ids(PVFS_fs_id fsid,
                          PVFS_uid uid,

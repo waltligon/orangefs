@@ -261,44 +261,49 @@ typedef struct server_configuration_s
                                      */
     int trove_method;
 	
-    char *keystore_path;            /* location of trusted server public keys */
-    char *serverkey_path;           /* location of server private key       */
-    char *ca_file;                  /* location of CA certificate           */
-    char *user_cert_dn;             /* dn that forms the root of the
-                                     * user certificate dn
-                                     */
-    int user_cert_exp;              /* expiration of a user certificate
-                                     * in days
-                                     */
-/* V3 ECQ - unneeded? */
-#if 0
-    char *ca_path;                  /* location of CA certificate */
-#endif
+    char *keystore_path;             /* location of trusted server public keys */
+    char *serverkey_path;            /* location of server private key */
+    char *ca_file;                   /* location of CA certificate */
+    /* crypto agility (see src/common/security/pint-security-policy.h) */
+    char *signing_algorithm;         /* SigningAlgorithm */
+    char *allowed_algorithms;        /* AllowedAlgorithms */
+    char *legacy_crypto_compat;      /* LegacyCryptoCompat yes|no */
+    char *revoked_key_ids;           /* RevokedKeyIDs */
+    char *ca_key_path;               /* CAKeyFile (certificate mode) */
+    char *admin_issuers;             /* AdminIssuers (see pint-security.h) */
+    char *trust_store;               /* TrustStore: KeyStore (key mode) or
+                                      * CAFile (pki/cert mode) */
+    char *crypto_profile;            /* CryptoProfile modern|strict|compat */
+    char *user_cert_dn;              /* dn that forms the root of the 
+                                      * user certificate dn
+                                      */
+    int user_cert_exp;               /* expiration of a user certificate 
+                                      * in days
+                                      */
 
-    char *ldap_hosts;               /* list of LDAP host URIs               */
-    char *ldap_bind_dn;             /* LDAP bind user                       */
-    char *ldap_bind_password;       /* LDAP bind password                   */
-    int ldap_search_mode;           /* PVFS2_LDAP_SEARCH_CN or ..._DN       */
-    char *ldap_search_root;         /* DN of LDAP search container          */
-    char *ldap_search_class;        /* LDAP user class name                 */
-    char *ldap_search_attr;         /* LDAP naming attribute                */
-    int ldap_search_scope;          /* Corresponds to SUBTREE or ONELEVEL   */
-    char *ldap_uid_attr;            /* attribute that stores UID            */
-    char *ldap_gid_attr;            /* attribute that stores GID            */
-    int ldap_search_timeout;        /* search timeout in seconds            */
+    char *ldap_hosts;                /* list of LDAP host URIs */
+    char *ldap_bind_dn;              /* LDAP bind user */
+    char *ldap_bind_password;        /* LDAP bind password */
+    int ldap_search_mode;            /* PVFS2_LDAP_SEARCH_CN or ..._DN */
+    char *ldap_search_root;          /* DN of LDAP search container */
+    char *ldap_search_class;         /* LDAP user class name */
+    char *ldap_search_attr;          /* LDAP naming attribute */
+    int ldap_search_scope;           /* Corresponds to SUBTREE or ONELEVEL */
+    char *ldap_uid_attr;             /* attribute that stores UID */
+    char *ldap_gid_attr;             /* attribute that stores GID */
+    int ldap_search_timeout;         /* search timeout in seconds */
 
-    int credential_timeout;         /* credential timeout in seconds        */
-    int capability_timeout;         /* capability timeout in seconds        */
+    int credential_timeout;          /* credential timeout in seconds */
+    int capability_timeout;          /* capability timeout in seconds */
 
-    int bypass_timeout_check;       /* Correlates to TurnOffTimeouts        */
-                                    /*    in server conf file               */
-                                    /*    Only applies to a server.         */
-                                    /*    1 = don't check for timeout       */
-                                    /*    0 = check for timeout             */
+    int bypass_timeout_check;        /* Correlates to TurnOffTimeouts in server conf file */
+                                     /* Only applies to a server.                         */
+                                     /* 1 = don't check for timeout                       */
+                                     /* 0 = check for timeout                             */
 
-    int credcache_timeout;          /* credential cache timeout in seconds  */
-    int capcache_timeout;           /* capability cache timeout in seconds  */
-    int certcache_timeout;          /* certificate cache timeout in seconds */
+    int credcache_timeout;           /* credential cache timeout in seconds */
+    int capcache_timeout;            /* capability cache timeout in seconds */
+    int certcache_timeout;           /* certificate cache timeout in seconds */
 
     void *private_data;
     int32_t tree_width;             /* treee based collective operations ?  */
