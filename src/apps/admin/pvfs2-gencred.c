@@ -451,7 +451,9 @@ static int sign_credential(PVFS_credential *cred,
     int keyfile_open = 0;
     struct stat stats;
     EVP_PKEY *privkey = NULL;
-    PINT_sig_seg segs[5];
+    PINT_sig_seg segs[PINT_SIG_MAX_PAYLOAD_SEGS];
+    PINT_sig_cred_fields fields;
+    unsigned char *canon = NULL;
     int nsegs = 0, alg, preferred = 0;
     uint32_t sig_len = 0;
     int err;
@@ -499,29 +501,27 @@ static int sign_credential(PVFS_credential *cred,
     cred->signature = malloc(PVFS_REQ_LIMIT_SIGNATURE);
     CHECK_NULL(cred->signature, sign_error, "error: out of memory\n");
 
-    /* signed fields, in the historical order */
-    segs[nsegs].base = &cred->userid;
-    segs[nsegs++].len = sizeof(PVFS_uid);
-    segs[nsegs].base = &cred->num_groups;
-    segs[nsegs++].len = sizeof(uint32_t);
-    if (cred->num_groups)
-    {
-        segs[nsegs].base = cred->group_array;
-        segs[nsegs++].len = cred->num_groups * sizeof(PVFS_gid);
-    }
-    if (cred->issuer)
-    {
-        segs[nsegs].base = cred->issuer;
-        segs[nsegs++].len = strlen(cred->issuer);
-    }
-    segs[nsegs].base = &cred->timeout;
-    segs[nsegs++].len = sizeof(PVFS_time);
+    /* signed payload: canonical little-endian encoding for envelope
+       algorithms, historical layout for legacy RSA/SHA-1 (see
+       pint-crypto-agile.h; must match PINT_verify_credential) */
+    fields.userid = (uint32_t) cred->userid;
+    fields.num_groups = cred->num_groups;
+    fields.groups = (const uint32_t *) cred->group_array;
+    fields.issuer = cred->issuer;
+    fields.timeout = (uint64_t) cred->timeout;
+    nsegs = PINT_sig_cred_payload(&fields,
+                                  alg == PINT_SIG_ALG_LEGACY_RSA_SHA1,
+                                  segs, &canon);
+    CHECK_ERROR_BOOL((nsegs > 0), sign_error, "error: cannot encode "
+                     "credential: %s\n", PINT_sig_strerror(nsegs));
 
     /* sign credential; an unsigned credential will result 
        if errors occur */
     ret = PINT_sig_sign(PINT_SIG_CTX_CREDENTIAL, alg, privkey, segs, nsegs,
                         (unsigned char *) cred->signature,
                         PVFS_REQ_LIMIT_SIGNATURE, &sig_len);
+    PINT_sig_payload_free(canon);
+    canon = NULL;
     CHECK_ERROR_BOOL((ret == PINT_SIG_OK), sign_error, "security error: "
                      "%s signing failed: %s\n", PINT_sig_alg_name(alg),
                      PINT_sig_strerror(ret));

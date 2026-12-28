@@ -111,7 +111,9 @@ int sign_credential(const char *key_file,
 {
     EVP_PKEY *privkey = NULL;
     BOOL key_flag = FALSE;
-    PINT_sig_seg segs[5];
+    PINT_sig_seg segs[PINT_SIG_MAX_PAYLOAD_SEGS];
+    PINT_sig_cred_fields fields;
+    unsigned char *canon = NULL;
     int nsegs = 0, alg;
     uint32_t sig_len = 0;
     int ret = 0;
@@ -161,28 +163,35 @@ int sign_credential(const char *key_file,
         goto sign_credential_exit;
     }
 
-    /* signed fields, in the historical order (matches pvfs2-gencred and
-       PINT_verify_credential on the server) */
-    segs[nsegs].base = &cred->userid;
-    segs[nsegs++].len = sizeof(PVFS_uid);
-    segs[nsegs].base = &cred->num_groups;
-    segs[nsegs++].len = sizeof(uint32_t);
-    if (cred->num_groups)
+    /* signed payload: canonical little-endian encoding for envelope
+       algorithms, historical layout for legacy RSA/SHA-1; identical to
+       pvfs2-gencred and PINT_verify_credential (see pint-crypto-agile.h) */
+    memset(&fields, 0, sizeof(fields));
+    fields.userid = (uint32_t) cred->userid;
+    fields.num_groups = cred->num_groups;
+    fields.groups = (const uint32_t *) cred->group_array;
+    fields.issuer = cred->issuer;
+    fields.timeout = (uint64_t) cred->timeout;
+    nsegs = PINT_sig_cred_payload(&fields,
+                                  alg == PINT_SIG_ALG_LEGACY_RSA_SHA1,
+                                  segs, &canon);
+    if (nsegs <= 0)
     {
-        segs[nsegs].base = cred->group_array;
-        segs[nsegs++].len = cred->num_groups * sizeof(PVFS_gid);
+        _snprintf(errbuf, sizeof(errbuf), "Credential signing error: "
+            "cannot encode credential: %s", PINT_sig_strerror(nsegs));
+        report_error(errbuf, -PVFS_ESECURITY);
+        free(cred->signature);
+        cred->signature = NULL;
+        cred->sig_size = 0;
+        ret = -PVFS_ESECURITY;
+        goto sign_credential_exit;
     }
-    if (cred->issuer)
-    {
-        segs[nsegs].base = cred->issuer;
-        segs[nsegs++].len = strlen(cred->issuer);
-    }
-    segs[nsegs].base = &cred->timeout;
-    segs[nsegs++].len = sizeof(PVFS_time);
 
     ret = PINT_sig_sign(PINT_SIG_CTX_CREDENTIAL, alg, privkey, segs, nsegs,
                         (unsigned char *) cred->signature,
                         PVFS_REQ_LIMIT_SIGNATURE, &sig_len);
+    PINT_sig_payload_free(canon);
+    canon = NULL;
     if (ret != PINT_SIG_OK)
     {
         _snprintf(errbuf, sizeof(errbuf), "Credential signing error: %s "

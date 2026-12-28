@@ -405,43 +405,45 @@ int PINT_security_cache_ca_cert(void)
 
 /* capability_segs / credential_segs
  *
- * The signed fields of a capability / credential, in the order the
- * pre-agility code fed them to EVP_Sign*, so legacy signatures (when
- * LegacyCryptoCompat is enabled) stay byte-compatible.
+ * The signed payload of a capability / credential.  Envelope signatures
+ * cover the canonical little-endian, length-prefixed encoding (see
+ * pint-crypto-agile.h), which is identical on every platform; legacy
+ * RSA/SHA-1 signatures (LegacyCryptoCompat) keep the historical host-order
+ * layout so they stay byte-compatible with older releases.  f must stay
+ * in scope while segs is used; *canon must be freed by the caller.
+ * Returns the number of segments or a negative PINT_SIG_* error.
  */
-static int capability_segs(const PVFS_capability *cap, PINT_sig_seg *segs)
+static int capability_segs(const PVFS_capability *cap, int legacy,
+                           PINT_sig_cap_fields *f, PINT_sig_seg *segs,
+                           unsigned char **canon)
 {
-    int n = 0;
-    segs[n].base = cap->issuer;       segs[n++].len = strlen(cap->issuer);
-    segs[n].base = &cap->fsid;        segs[n++].len = sizeof(PVFS_fs_id);
-    segs[n].base = &cap->timeout;     segs[n++].len = sizeof(PVFS_time);
-    segs[n].base = &cap->op_mask;     segs[n++].len = sizeof(uint32_t);
-    segs[n].base = &cap->num_handles; segs[n++].len = sizeof(uint32_t);
-    if (cap->num_handles)
-    {
-        segs[n].base = cap->handle_array;
-        segs[n++].len = cap->num_handles * sizeof(PVFS_handle);
-    }
-    return n;
+    memset(f, 0, sizeof(*f));
+    f->issuer = cap->issuer;
+    f->fsid = (int32_t) cap->fsid;
+    f->timeout = (uint64_t) cap->timeout;
+    f->op_mask = cap->op_mask;
+    f->num_handles = cap->num_handles;
+    f->handles = (const uint64_t *) cap->handle_array;
+    return PINT_sig_cap_payload(f, legacy, segs, canon);
 }
 
-static int credential_segs(const PVFS_credential *cred, PINT_sig_seg *segs)
+static int credential_segs(const PVFS_credential *cred, int legacy,
+                           PINT_sig_cred_fields *f, PINT_sig_seg *segs,
+                           unsigned char **canon)
 {
-    int n = 0;
-    segs[n].base = &cred->userid;     segs[n++].len = sizeof(PVFS_uid);
-    segs[n].base = &cred->num_groups; segs[n++].len = sizeof(uint32_t);
-    if (cred->num_groups)
-    {
-        segs[n].base = cred->group_array;
-        segs[n++].len = cred->num_groups * sizeof(PVFS_gid);
-    }
-    if (cred->issuer)
-    {
-        segs[n].base = cred->issuer;
-        segs[n++].len = strlen(cred->issuer);
-    }
-    segs[n].base = &cred->timeout;    segs[n++].len = sizeof(PVFS_time);
-    return n;
+    memset(f, 0, sizeof(*f));
+    f->userid = (uint32_t) cred->userid;
+    f->num_groups = cred->num_groups;
+    f->groups = (const uint32_t *) cred->group_array;
+    f->issuer = cred->issuer;
+    f->timeout = (uint64_t) cred->timeout;
+    return PINT_sig_cred_payload(f, legacy, segs, canon);
+}
+
+/* signing with the legacy (pre-envelope) algorithm? */
+static int signing_legacy(void)
+{
+    return PINT_security_signing_alg() == PINT_SIG_ALG_LEGACY_RSA_SHA1;
 }
 
 /*  PINT_init_capability
@@ -486,8 +488,10 @@ int PINT_init_capability(PVFS_capability *cap)
 int PINT_sign_capability(PVFS_capability *cap, PVFS_time *force_timeout)
 {
     const struct server_configuration_s *config;
-    PINT_sig_seg segs[6];
-    int nsegs = 0;
+    PINT_sig_seg segs[PINT_SIG_MAX_PAYLOAD_SEGS];
+    PINT_sig_cap_fields fields;
+    unsigned char *canon = NULL;
+    int nsegs = 0, ret;
 
     if (cap == NULL || cap->issuer == NULL || cap->signature == NULL ||
         (cap->num_handles != 0 && cap->handle_array == NULL))
@@ -516,15 +520,24 @@ int PINT_sign_capability(PVFS_capability *cap, PVFS_time *force_timeout)
        cap->timeout = PINT_util_get_current_time() + config->capability_timeout;
     }
 
-    /* signed fields, in the historical order (see pint-crypto-agile.h) */
-    nsegs = capability_segs(cap, segs);
+    /* signed payload (see pint-crypto-agile.h) */
+    nsegs = capability_segs(cap, signing_legacy(), &fields, segs, &canon);
+    if (nsegs < 0)
+    {
+        gossip_err("%s: cannot encode capability: %s\n", __func__,
+                   PINT_sig_strerror(nsegs));
+        cap->sig_size = 0;
+        return -1;
+    }
 
     /* cap->signature is PVFS_SYS_LIMIT_SIGNATURE bytes (PINT_init_capability) */
-    if (PINT_security_sign_segs(PINT_SIG_CTX_CAPABILITY, security_privkey,
-                                segs, nsegs,
-                                (unsigned char *) cap->signature,
-                                PVFS_SYS_LIMIT_SIGNATURE, &cap->sig_size,
-                                __func__) != 0)
+    ret = PINT_security_sign_segs(PINT_SIG_CTX_CAPABILITY, security_privkey,
+                                  segs, nsegs,
+                                  (unsigned char *) cap->signature,
+                                  PVFS_SYS_LIMIT_SIGNATURE, &cap->sig_size,
+                                  __func__);
+    PINT_sig_payload_free(canon);
+    if (ret != 0)
     {
         cap->sig_size = 0;
         return -1;
@@ -586,9 +599,11 @@ int PINT_server_to_server_capability(PVFS_capability *capability,
 int PINT_verify_capability(const PVFS_capability *cap)
 {
     struct server_configuration_s *config = PINT_server_config_mgr_get_config();
-    PINT_sig_seg segs[6];
+    PINT_sig_seg segs[PINT_SIG_MAX_PAYLOAD_SEGS];
+    PINT_sig_cap_fields fields;
+    unsigned char *canon = NULL;
     EVP_PKEY *bound_key = NULL;
-    int nsegs;
+    int nsegs, ret;
     
     if (cap == NULL || cap->issuer == NULL || cap->signature == NULL ||
         (cap->num_handles != 0 && cap->handle_array == NULL))
@@ -635,11 +650,23 @@ int PINT_verify_capability(const PVFS_capability *cap)
     }
 #endif
 
-    nsegs = capability_segs(cap, segs);
-    return PINT_security_verify_segs(PINT_SIG_CTX_CAPABILITY, cap->issuer,
-                                     bound_key, segs, nsegs,
-                                     (const unsigned char *) cap->signature,
-                                     cap->sig_size, "Capability");
+    nsegs = capability_segs(cap,
+                            PINT_sig_is_legacy(
+                                (const unsigned char *) cap->signature,
+                                cap->sig_size),
+                            &fields, segs, &canon);
+    if (nsegs < 0)
+    {
+        gossip_debug(GOSSIP_SECURITY_DEBUG, "Capability from %s rejected: "
+                     "%s\n", cap->issuer, PINT_sig_strerror(nsegs));
+        return 0;
+    }
+    ret = PINT_security_verify_segs(PINT_SIG_CTX_CAPABILITY, cap->issuer,
+                                    bound_key, segs, nsegs,
+                                    (const unsigned char *) cap->signature,
+                                    cap->sig_size, "Capability");
+    PINT_sig_payload_free(canon);
+    return ret;
 }
 
 /* PINT_init_credential
@@ -681,8 +708,10 @@ int PINT_init_credential(PVFS_credential *cred)
 int PINT_sign_credential(PVFS_credential *cred)
 {
     const struct server_configuration_s *config;
-    PINT_sig_seg segs[5];
-    int nsegs;
+    PINT_sig_seg segs[PINT_SIG_MAX_PAYLOAD_SEGS];
+    PINT_sig_cred_fields fields;
+    unsigned char *canon = NULL;
+    int nsegs, ret;
 
     if (cred == NULL || (cred->num_groups != 0 && cred->group_array == NULL))
     {
@@ -718,12 +747,21 @@ int PINT_sign_credential(PVFS_credential *cred)
         }
     }
 
-    nsegs = credential_segs(cred, segs);
-    if (PINT_security_sign_segs(PINT_SIG_CTX_CREDENTIAL, security_privkey,
-                                segs, nsegs,
-                                (unsigned char *) cred->signature,
-                                PVFS_SYS_LIMIT_SIGNATURE, &cred->sig_size,
-                                __func__) != 0)
+    nsegs = credential_segs(cred, signing_legacy(), &fields, segs, &canon);
+    if (nsegs < 0)
+    {
+        gossip_err("%s: cannot encode credential: %s\n", __func__,
+                   PINT_sig_strerror(nsegs));
+        cred->sig_size = 0;
+        return -1;
+    }
+    ret = PINT_security_sign_segs(PINT_SIG_CTX_CREDENTIAL, security_privkey,
+                                  segs, nsegs,
+                                  (unsigned char *) cred->signature,
+                                  PVFS_SYS_LIMIT_SIGNATURE, &cred->sig_size,
+                                  __func__);
+    PINT_sig_payload_free(canon);
+    if (ret != 0)
     {
         cred->sig_size = 0;
         return -1;
@@ -743,7 +781,9 @@ int PINT_sign_credential(PVFS_credential *cred)
 int PINT_verify_credential(const PVFS_credential *cred)
 {
     struct server_configuration_s *config = PINT_server_config_mgr_get_config();
-    PINT_sig_seg segs[5];
+    PINT_sig_seg segs[PINT_SIG_MAX_PAYLOAD_SEGS];
+    PINT_sig_cred_fields fields;
+    unsigned char *canon = NULL;
     EVP_PKEY *bound_key = NULL;
     char sigbuf[16];
     int nsegs, ret;
@@ -837,11 +877,26 @@ int PINT_verify_credential(const PVFS_credential *cred)
 #endif /* ENABLE_SECURITY_CERT */
 
     /* key mode: the key ring entry must be bound to cred->issuer */
-    nsegs = credential_segs(cred, segs);
-    ret = PINT_security_verify_segs(PINT_SIG_CTX_CREDENTIAL, cred->issuer,
-                                    bound_key, segs, nsegs,
-                                    (const unsigned char *) cred->signature,
-                                    cred->sig_size, "Credential");
+    nsegs = credential_segs(cred,
+                            PINT_sig_is_legacy(
+                                (const unsigned char *) cred->signature,
+                                cred->sig_size),
+                            &fields, segs, &canon);
+    if (nsegs < 0)
+    {
+        gossip_debug(GOSSIP_SECURITY_DEBUG, "Credential from %s rejected: "
+                     "%s\n", cred->issuer ? cred->issuer : "(none)",
+                     PINT_sig_strerror(nsegs));
+        ret = 0;
+    }
+    else
+    {
+        ret = PINT_security_verify_segs(PINT_SIG_CTX_CREDENTIAL,
+                                        cred->issuer, bound_key, segs, nsegs,
+                                        (const unsigned char *) cred->signature,
+                                        cred->sig_size, "Credential");
+    }
+    PINT_sig_payload_free(canon);
 
 #ifdef ENABLE_SECURITY_CERT
     X509_free(cert);

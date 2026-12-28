@@ -890,6 +890,208 @@ out:
     return ret;
 }
 
+/* ---- canonical payloads ---- */
+
+typedef struct
+{
+    unsigned char *buf;
+    size_t len;
+    size_t cap;
+    int err;
+} tbs_buf;
+
+static void tb_room(tbs_buf *b, size_t n)
+{
+    unsigned char *nb;
+    size_t nc;
+    if (b->err)
+    {
+        return;
+    }
+    if (n > ((size_t) -1) / 2 - b->len)
+    {
+        b->err = PINT_SIG_EINVAL;
+        return;
+    }
+    if (b->len + n <= b->cap)
+    {
+        return;
+    }
+    nc = b->cap ? b->cap : 128;
+    while (nc < b->len + n)
+    {
+        nc *= 2;
+    }
+    nb = realloc(b->buf, nc);
+    if (nb == NULL)
+    {
+        b->err = PINT_SIG_ENOMEM;
+        return;
+    }
+    b->buf = nb;
+    b->cap = nc;
+}
+
+static void tb_u32(tbs_buf *b, uint32_t v)
+{
+    tb_room(b, 4);
+    if (b->err)
+    {
+        return;
+    }
+    b->buf[b->len++] = (unsigned char) (v & 0xff);
+    b->buf[b->len++] = (unsigned char) ((v >> 8) & 0xff);
+    b->buf[b->len++] = (unsigned char) ((v >> 16) & 0xff);
+    b->buf[b->len++] = (unsigned char) ((v >> 24) & 0xff);
+}
+
+static void tb_u64(tbs_buf *b, uint64_t v)
+{
+    tb_u32(b, (uint32_t) (v & 0xffffffffu));
+    tb_u32(b, (uint32_t) (v >> 32));
+}
+
+static void tb_lp(tbs_buf *b, const char *str)
+{
+    size_t n = strlen(str);
+    if (n > 0xffffffffu)
+    {
+        b->err = PINT_SIG_EINVAL;
+        return;
+    }
+    tb_u32(b, (uint32_t) n);
+    tb_room(b, n);
+    if (b->err)
+    {
+        return;
+    }
+    memcpy(b->buf + b->len, str, n);
+    b->len += n;
+}
+
+void PINT_sig_payload_free(unsigned char *canon)
+{
+    free(canon);
+}
+
+static int tb_finish(tbs_buf *b, PINT_sig_seg *segs, unsigned char **canon)
+{
+    if (b->err)
+    {
+        free(b->buf);
+        return b->err;
+    }
+    *canon = b->buf;
+    segs[0].base = b->buf;
+    segs[0].len = b->len;
+    return 1;
+}
+
+int PINT_sig_cred_payload(const PINT_sig_cred_fields *f, int legacy,
+                          PINT_sig_seg *segs, unsigned char **canon)
+{
+    tbs_buf b;
+    uint32_t i;
+    int n = 0;
+
+    if (f == NULL || segs == NULL || canon == NULL ||
+        (f->num_groups != 0 && f->groups == NULL))
+    {
+        return PINT_SIG_EINVAL;
+    }
+    *canon = NULL;
+    if (legacy)
+    {
+        /* historical order and host byte order (pre-agility releases) */
+        segs[n].base = &f->userid;     segs[n++].len = sizeof(uint32_t);
+        segs[n].base = &f->num_groups; segs[n++].len = sizeof(uint32_t);
+        if (f->num_groups)
+        {
+            segs[n].base = f->groups;
+            segs[n++].len = (size_t) f->num_groups * sizeof(uint32_t);
+        }
+        if (f->issuer)
+        {
+            segs[n].base = f->issuer;
+            segs[n++].len = strlen(f->issuer);
+        }
+        segs[n].base = &f->timeout;    segs[n++].len = sizeof(uint64_t);
+        return n;
+    }
+    if (f->issuer == NULL || f->issuer[0] == '\0')
+    {
+        return PINT_SIG_EISSUER;
+    }
+    memset(&b, 0, sizeof(b));
+    tb_lp(&b, PINT_SIG_TBS_CRED_LABEL);
+    tb_u32(&b, f->userid);
+    tb_u32(&b, f->num_groups);
+    for (i = 0; i < f->num_groups; i++)
+    {
+        tb_u32(&b, f->groups[i]);
+    }
+    tb_lp(&b, f->issuer);
+    tb_u64(&b, f->timeout);
+    return tb_finish(&b, segs, canon);
+}
+
+int PINT_sig_cap_payload(const PINT_sig_cap_fields *f, int legacy,
+                         PINT_sig_seg *segs, unsigned char **canon)
+{
+    tbs_buf b;
+    uint32_t i;
+    int n = 0;
+
+    if (f == NULL || segs == NULL || canon == NULL ||
+        (f->num_handles != 0 && f->handles == NULL))
+    {
+        return PINT_SIG_EINVAL;
+    }
+    *canon = NULL;
+    if (legacy)
+    {
+        if (f->issuer == NULL)
+        {
+            return PINT_SIG_EISSUER;
+        }
+        /* historical order and host byte order (pre-agility releases) */
+        segs[n].base = f->issuer;       segs[n++].len = strlen(f->issuer);
+        segs[n].base = &f->fsid;        segs[n++].len = sizeof(int32_t);
+        segs[n].base = &f->timeout;     segs[n++].len = sizeof(uint64_t);
+        segs[n].base = &f->op_mask;     segs[n++].len = sizeof(uint32_t);
+        segs[n].base = &f->num_handles; segs[n++].len = sizeof(uint32_t);
+        if (f->num_handles)
+        {
+            segs[n].base = f->handles;
+            segs[n++].len = (size_t) f->num_handles * sizeof(uint64_t);
+        }
+        return n;
+    }
+    if (f->issuer == NULL || f->issuer[0] == '\0')
+    {
+        return PINT_SIG_EISSUER;
+    }
+    memset(&b, 0, sizeof(b));
+    tb_lp(&b, PINT_SIG_TBS_CAP_LABEL);
+    tb_lp(&b, f->issuer);
+    tb_u32(&b, (uint32_t) f->fsid);
+    tb_u64(&b, f->timeout);
+    tb_u32(&b, f->op_mask);
+    tb_u32(&b, f->num_handles);
+    for (i = 0; i < f->num_handles; i++)
+    {
+        tb_u64(&b, f->handles[i]);
+    }
+    return tb_finish(&b, segs, canon);
+}
+
+int PINT_sig_is_legacy(const unsigned char *sig, uint32_t sig_len)
+{
+    PINT_sig_envelope env;
+    return sig != NULL && sig_len > 0 &&
+           PINT_sig_parse(sig, sig_len, &env) == PINT_SIG_ELEGACY;
+}
+
 /*
  * Local variables:
  *  c-indent-level: 4

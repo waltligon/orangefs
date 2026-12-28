@@ -184,4 +184,67 @@ int PINT_sig_verify(int context, const PINT_sig_policy *policy,
                     const unsigned char *sig, uint32_t sig_len,
                     int *alg_out);
 
+/*
+ * Signed payloads of credentials and capabilities.
+ *
+ * Envelope (OFS v1) signatures cover a canonical, platform independent
+ * encoding of the fields: every integer is fixed width little endian,
+ * strings and arrays carry an explicit 4-byte little endian length or
+ * count, and the payload starts with a length-prefixed type label:
+ *
+ *   credential: lp("OFS-CRED-v1") u32 userid  u32 num_groups
+ *               num_groups x u32 gid  lp(issuer)  u64 timeout
+ *   capability: lp("OFS-CAP-v1")  lp(issuer)  u32 fsid  u64 timeout
+ *               u32 op_mask  u32 num_handles  num_handles x u64 handle
+ *
+ *   lp(x) = u32 byte length of x, then the bytes of x (no terminator)
+ *
+ * The issuer is mandatory in the canonical form.  Legacy RSA/SHA-1
+ * signatures (LegacyCryptoCompat only) keep the historical layout: the raw
+ * host-order fields concatenated without lengths.
+ */
+#define PINT_SIG_TBS_CRED_LABEL     "OFS-CRED-v1"
+#define PINT_SIG_TBS_CAP_LABEL      "OFS-CAP-v1"
+#define PINT_SIG_MAX_PAYLOAD_SEGS   6
+
+typedef struct
+{
+    uint32_t userid;
+    uint32_t num_groups;
+    const uint32_t *groups;
+    const char *issuer;
+    uint64_t timeout;
+} PINT_sig_cred_fields;
+
+typedef struct
+{
+    const char *issuer;
+    int32_t fsid;
+    uint64_t timeout;
+    uint32_t op_mask;
+    uint32_t num_handles;
+    const uint64_t *handles;
+} PINT_sig_cap_fields;
+
+/* Build the payload segments to sign or verify.
+ *   legacy != 0: historical layout for PINT_SIG_ALG_LEGACY_RSA_SHA1; the
+ *                segments point into f (and its arrays), which must stay
+ *                valid until they are consumed; *canon is set to NULL.
+ *   legacy == 0: canonical layout in one buffer returned in *canon, which
+ *                the caller must free().
+ * Returns the number of segments (<= PINT_SIG_MAX_PAYLOAD_SEGS) or a
+ * negative PINT_SIG_* error (PINT_SIG_EISSUER for a missing issuer in the
+ * canonical form). */
+int PINT_sig_cred_payload(const PINT_sig_cred_fields *f, int legacy,
+                          PINT_sig_seg *segs, unsigned char **canon);
+int PINT_sig_cap_payload(const PINT_sig_cap_fields *f, int legacy,
+                         PINT_sig_seg *segs, unsigned char **canon);
+/* Release the canonical buffer returned by the payload builders.  Always
+ * use this rather than free(): callers may be built with a different
+ * allocator (pint-malloc) than this file. */
+void PINT_sig_payload_free(unsigned char *canon);
+
+/* 1 if sig is a pre-envelope (legacy) signature, else 0 */
+int PINT_sig_is_legacy(const unsigned char *sig, uint32_t sig_len);
+
 #endif /* PINT_CRYPTO_AGILE_H */
