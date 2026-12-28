@@ -30,6 +30,18 @@ directory; nothing is installed.
                           rejection of every single-bit flip and of
                           alg_id / kid / kid_len / sig_len / version /
                           payload / context tampering.
+      trust-profile-test - stand-alone: CryptoProfile presets (modern,
+                          strict, compat), AllowedAlgorithms /
+                          LegacyCryptoCompat overrides, reference-counted key
+                          ring and PINT_keyring_foreach.
+      trust-config-test - configuration parser: TrustStore as the unified
+                          name for KeyStore (key) / CAFile (pki), legacy names,
+                          conflicting paths, CryptoProfile validation.
+      trust-reload-test - PINT_security_policy_reload against the real
+                          server caches: ring swap, in-flight ring references,
+                          purge of newly revoked / removed kids, and every
+                          refused reload keeping the previous trust state
+                          (key/pki builds only).
       On an unpatched tree only the message-level wire checks are compiled
       (-DLEGACY_TREE), which is how the pre-fix crash is reproduced.
 
@@ -49,6 +61,15 @@ directory; nothing is installed.
       with two trusted kids, RevokedKeyIDs, and refusal to start with a
       ServerKey the policy does not allow.
 
+  sighup-smoke.sh <install-prefix> <tcp-port>
+      Live key-mode SIGHUP reload on one running server (TrustStore and
+      CryptoProfile config names): a key added to the TrustStore works right
+      after SIGHUP; a kid added to RevokedKeyIDs is rejected right after
+      SIGHUP and its cached entries are purged; a corrupt or empty
+      TrustStore is refused while the server stays up with the previous
+      trust; CryptoProfile strict/modern switches live; a burst of 20
+      SIGHUPs; same server pid throughout.
+
 Example:
-  ./prepare && ./configure --enable-security-key && make
+  ./prepare && ./configure --enable-security=key && make
   test/security-regress/run-tests.sh .

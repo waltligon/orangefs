@@ -61,5 +61,39 @@ if [ -f "$SEC/pint-issuer-policy.c" ]; then
 else
   echo "== panel-fixes-test skipped (tree has no pint-issuer-policy.c)"
 fi
+# Milestone 3: CryptoProfile presets, key ring references and foreach
+if grep -q PINT_sig_policy_from_config "$SEC/pint-crypto-agile.h" 2>/dev/null; then
+  echo "== trust-profile-test ($OBJ)"
+  $CC -g -O1 -Wall -Wextra -Wno-unused-parameter -I"$SEC" \
+      "$HERE/trust-profile-test.c" "$SEC/pint-crypto-agile.c" \
+      "$SEC/pint-keyring.c" -o "$OUT/trust-profile-test" \
+      -lcrypto -lpthread || exit 2
+  "$OUT/trust-profile-test" || rc=1
+else
+  echo "== trust-profile-test skipped (tree has no CryptoProfile)"
+fi
+# Milestone 3: TrustStore / CryptoProfile in the configuration parser
+if grep -q crypto_profile "$OBJ/src/common/misc/server-config.h" 2>/dev/null; then
+  echo "== trust-config-test ($OBJ)"
+  $CC -g -O1 -w $INC -D_GNU_SOURCE \
+      "$HERE/trust-config-test.c" -o "$OUT/trust-config-test" $LIBS || exit 2
+  "$OUT/trust-config-test" || rc=1
+else
+  echo "== trust-config-test skipped (tree has no TrustStore)"
+fi
+# Milestone 3: live trust store reload against the real security caches
+if [ -f "$SEC/pint-security-policy-server.o" ] &&
+   grep -q PINT_security_policy_reload "$SEC/pint-security-policy.h"; then
+  echo "== trust-reload-test ($OBJ)"
+  RLOBJS=""
+  for o in pint-security-policy pint-keyring pint-crypto-agile seccache capcache credcache; do
+    f="$SEC/$o-server.o"; [ -f "$f" ] && RLOBJS="$RLOBJS $f"
+  done
+  $CC -g -O1 -w $INC -D_GNU_SOURCE -D__PVFS2_SERVER__ \
+      "$HERE/trust-reload-test.c" $RLOBJS -o "$OUT/trust-reload-test" $LIBS || exit 2
+  "$OUT/trust-reload-test" || rc=1
+else
+  echo "== trust-reload-test skipped (no server security objects)"
+fi
 rm -rf "$OUT"
 exit $rc
