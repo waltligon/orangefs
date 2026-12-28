@@ -30,7 +30,6 @@
 #include "certcache.h"
 #endif
 
-extern X509_STORE *trust_store;
 #endif
 
 #if defined(ENABLE_SECURITY_CERT) && !defined(ENABLE_CERTCACHE)
@@ -41,8 +40,9 @@ static int check_ca_cert(PVFS_credential *cred)
     int ret;
     X509 *xcert;
     X509_STORE_CTX *ctx;
+    X509_STORE *store;
     X509_NAME *subject;
-    X509_OBJECT obj;
+    X509_OBJECT *obj;
 
     if (cred == NULL)
     {
@@ -64,28 +64,34 @@ static int check_ca_cert(PVFS_credential *cred)
         return -PVFS_ESECURITY;
     }
 
-    /* load trust store into context */
-    if (!X509_STORE_CTX_init(ctx, trust_store, NULL, NULL))
+    /* load trust store into context (a reference: SIGHUP may swap it) */
+    store = PINT_trust_store_get();
+    if (store == NULL || !X509_STORE_CTX_init(ctx, store, NULL, NULL))
     {
+        PINT_trust_store_put(store);
         X509_STORE_CTX_free(ctx);
         X509_free(xcert);
         return -PVFS_ESECURITY;
     }
 
     /* get cert subject */
-    if ((subject = X509_get_subject_name(xcert)) == NULL)
+    if ((subject = X509_get_subject_name(xcert)) == NULL ||
+        (obj = X509_OBJECT_new()) == NULL)
     {
         X509_STORE_CTX_cleanup(ctx);
         X509_STORE_CTX_free(ctx);
+        PINT_trust_store_put(store);
         X509_free(xcert);
         return -PVFS_ESECURITY;
     }
 
     /* search trust store by subject */
-    ret = X509_STORE_get_by_subject(ctx, X509_LU_X509, subject, &obj);
+    ret = X509_STORE_CTX_get_by_subject(ctx, X509_LU_X509, subject, obj);
 
+    X509_OBJECT_free(obj);
     X509_STORE_CTX_cleanup(ctx);
     X509_STORE_CTX_free(ctx);
+    PINT_trust_store_put(store);
     X509_free(xcert);
 
     return ret;
