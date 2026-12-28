@@ -4,11 +4,27 @@
  * See COPYING in top-level directory.
  *
  * kid-indexed public key ring.  Each entry binds a public key (identified
- * by its key id, see PINT_sig_key_id) to an issuer name such as "S:host"
- * or "C:host".  Several keys may share one issuer, which is how keys are
- * rotated without downtime: add the new key everywhere, switch signers to
- * it, then retire or revoke the old kid.  Revoked kids are rejected even if
- * the key is also presented in some other way (e.g. a legacy lookup).
+ * by its key id, see PINT_sig_key_id) to one alias and a set of roles
+ * derived from the issuer names it was listed under:
+ *
+ *   "S:<alias>"  PINT_KEY_ROLE_SERVER  may issue capabilities and
+ *                                      server (re-signed) credentials
+ *   "C:<alias>"  PINT_KEY_ROLE_CLIENT  may sign client credentials only
+ *   other name   PINT_KEY_ROLE_OTHER   neither of the above
+ *
+ * A converged host that is both a server and a client may list the same
+ * key as "S:host" and "C:host"; the entry then carries both roles.  A key
+ * listed only as "C:..." never has the server role, so it can never mint a
+ * capability.  One key cannot be bound to two different aliases.
+ *
+ * Several keys may share one issuer, which is how keys are rotated without
+ * downtime: add the new key everywhere, switch signers to it, then retire
+ * or revoke the old kid.  Revoked kids are rejected even if the key is also
+ * presented in some other way (e.g. a legacy lookup).
+ *
+ * Lookups return a new reference (EVP_PKEY_up_ref) that the caller must
+ * release with EVP_PKEY_free, so a key stays valid even if the ring is
+ * reloaded or freed while a verification is in flight.
  *
  * Depends only on OpenSSL, libc and pthreads (Win32 critical
  * sections on Windows).
@@ -19,14 +35,23 @@
 #include <openssl/evp.h>
 #include "pint-crypto-agile.h"
 
+#define PINT_KEY_ROLE_SERVER 0x1u
+#define PINT_KEY_ROLE_CLIENT 0x2u
+#define PINT_KEY_ROLE_OTHER  0x4u
+
 typedef struct PINT_keyring PINT_keyring;
 
 PINT_keyring *PINT_keyring_new(void);
 void PINT_keyring_free(PINT_keyring *ring);
 
-/* add a public key bound to issuer (may be NULL = unbound).  The ring takes
- * a reference on key (caller keeps its own).  Adding the same kid twice
- * with the same issuer is a no-op; with a different issuer it fails with
+/* role implied by an issuer name ("S:x" server, "C:x" client, other
+ * non-empty name other); 0 for NULL, "" or a prefix with an empty alias */
+unsigned PINT_keyring_issuer_role(const char *issuer);
+
+/* add a public key bound to issuer, which must be a non-empty name
+ * (PINT_SIG_EINVAL otherwise).  The ring takes a reference on key (caller
+ * keeps its own).  Adding a kid again under the same alias adds the role
+ * of the new issuer prefix; under a different alias it fails with
  * PINT_SIG_EISSUER. */
 int PINT_keyring_add(PINT_keyring *ring, const char *issuer, EVP_PKEY *key);
 
@@ -38,17 +63,28 @@ int PINT_keyring_revoke_list(PINT_keyring *ring, const char *list);
 int PINT_keyring_is_revoked(PINT_keyring *ring,
                             const unsigned char kid[PINT_SIG_KID_LEN]);
 
-/* look up by kid; returns borrowed key or NULL. issuer_out (optional)
- * receives the bound issuer (borrowed, may be NULL). revoked keys are
- * returned with *revoked set so callers can report the right error. */
+/* look up by kid.  If issuer is non-NULL the entry must be bound to its
+ * alias and carry the role its prefix implies.  On success returns a new
+ * reference (caller must EVP_PKEY_free) and sets *err to PINT_SIG_OK;
+ * otherwise returns NULL with *err = PINT_SIG_EUNKNOWNKID, EREVOKED,
+ * EISSUER or EINVAL.  roles_out (optional) receives the entry's roles. */
 EVP_PKEY *PINT_keyring_lookup(PINT_keyring *ring,
                               const unsigned char kid[PINT_SIG_KID_LEN],
-                              const char **issuer_out, int *revoked);
+                              const char *issuer, unsigned *roles_out,
+                              int *err);
 
-/* iterate keys bound to issuer (legacy, kid-less signatures): returns the
- * idx-th non-revoked key for issuer, or NULL when exhausted */
+/* iterate keys bound to issuer (legacy, kid-less signatures): returns a
+ * new reference to the idx-th non-revoked key bound to issuer (alias and
+ * role), or NULL when exhausted.  Caller must EVP_PKEY_free. */
 EVP_PKEY *PINT_keyring_by_issuer(PINT_keyring *ring, const char *issuer,
                                  int idx);
+
+/* 1 if at least one non-revoked key is bound to issuer, else 0 */
+int PINT_keyring_has_issuer(PINT_keyring *ring, const char *issuer);
+
+/* roles of a kid (0 if unknown or revocation-only) */
+unsigned PINT_keyring_roles(PINT_keyring *ring,
+                            const unsigned char kid[PINT_SIG_KID_LEN]);
 
 int PINT_keyring_count(PINT_keyring *ring);
 

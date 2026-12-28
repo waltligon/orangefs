@@ -749,9 +749,11 @@ static int verify_legacy(const PINT_sig_policy *policy,
         return ret;
     }
 
-    /* no kid: try every non-revoked RSA key bound to the issuer */
-    ret = PINT_SIG_EUNKNOWNKID;
-    if (keyring && issuer)
+    /* no kid: try every non-revoked RSA key bound to the issuer; an
+     * unnamed issuer never matches (fail closed) */
+    ret = (issuer == NULL || issuer[0] == '\0') ? PINT_SIG_EISSUER :
+                                                   PINT_SIG_EUNKNOWNKID;
+    if (keyring && issuer && issuer[0] != '\0')
     {
         for (idx = 0;
              (key = PINT_keyring_by_issuer(keyring, issuer, idx)) != NULL;
@@ -759,11 +761,13 @@ static int verify_legacy(const PINT_sig_policy *policy,
         {
             if (!PINT_sig_alg_matches_key(PINT_SIG_ALG_LEGACY_RSA_SHA1, key))
             {
+                EVP_PKEY_free(key);
                 continue;
             }
             saw_key = 1;
             ret = raw_verify(PINT_SIG_ALG_LEGACY_RSA_SHA1, key, tbs, tbs_len,
                              sig, sig_len);
+            EVP_PKEY_free(key);
             if (ret == PINT_SIG_OK)
             {
                 break;
@@ -789,14 +793,21 @@ int PINT_sig_verify(int context, const PINT_sig_policy *policy,
     unsigned char kid[PINT_SIG_KID_LEN];
     unsigned char *tbs = NULL;
     size_t tbs_len = 0;
-    EVP_PKEY *key = NULL;
-    const char *key_issuer = NULL;
-    int ret, revoked = 0;
+    EVP_PKEY *key = NULL, *ring_key = NULL;
+    int ret;
 
     if (policy == NULL || sig == NULL || sig_len == 0 || nsegs < 0 ||
         (nsegs > 0 && segs == NULL))
     {
         return PINT_SIG_EINVAL;
+    }
+    /* an issuer, when given, must be a real name; with no bound key the
+     * issuer is what the key ring binding is checked against, so it is
+     * mandatory (fail closed) */
+    if ((issuer != NULL && issuer[0] == '\0') ||
+        (issuer == NULL && bound_key == NULL))
+    {
+        return PINT_SIG_EISSUER;
     }
 
     ret = PINT_sig_parse(sig, sig_len, &env);
@@ -850,34 +861,32 @@ int PINT_sig_verify(int context, const PINT_sig_policy *policy,
         {
             return PINT_SIG_EUNKNOWNKID;
         }
-        key = PINT_keyring_lookup(keyring, env.kid, &key_issuer, &revoked);
-        if (key == NULL)
+        /* the entry must be bound to issuer's alias and carry the role
+         * its "S:" / "C:" prefix implies; we hold our own reference */
+        ring_key = PINT_keyring_lookup(keyring, env.kid, issuer, NULL, &ret);
+        if (ring_key == NULL)
         {
-            return PINT_SIG_EUNKNOWNKID;
+            return ret != PINT_SIG_OK ? ret : PINT_SIG_EUNKNOWNKID;
         }
-        if (revoked)
-        {
-            return PINT_SIG_EREVOKED;
-        }
-        if (issuer && key_issuer && strcmp(issuer, key_issuer) != 0)
-        {
-            return PINT_SIG_EISSUER;
-        }
+        key = ring_key;
     }
 
     if (!PINT_sig_alg_matches_key(env.alg, key))
     {
-        return PINT_SIG_EKEYTYPE;
+        ret = PINT_SIG_EKEYTYPE;
+        goto out;
     }
 
     ret = build_tbs(context, sig, PINT_SIG_HDR_LEN, segs, nsegs,
                     &tbs, &tbs_len);
     if (ret != PINT_SIG_OK)
     {
-        return ret;
+        goto out;
     }
     ret = raw_verify(env.alg, key, tbs, tbs_len, env.sig, env.sig_len);
     free(tbs);
+out:
+    EVP_PKEY_free(ring_key);
     return ret;
 }
 

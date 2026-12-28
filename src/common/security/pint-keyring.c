@@ -36,7 +36,8 @@ typedef pthread_mutex_t keyring_mutex_t;
 typedef struct
 {
     unsigned char kid[PINT_SIG_KID_LEN];
-    char *issuer;
+    char *alias;        /* issuer without its "S:" / "C:" prefix */
+    unsigned roles;     /* PINT_KEY_ROLE_* */
     EVP_PKEY *key;      /* NULL for a revocation-only entry */
     int revoked;
 } keyring_entry;
@@ -48,6 +49,39 @@ struct PINT_keyring
     int count;
     int alloc;
 };
+
+/* split an issuer into role and alias; returns 0 if not a usable name */
+static unsigned split_issuer(const char *issuer, const char **alias)
+{
+    if (issuer == NULL || issuer[0] == '\0')
+    {
+        return 0;
+    }
+    if ((issuer[0] == 'S' || issuer[0] == 'C') && issuer[1] == ':')
+    {
+        if (issuer[2] == '\0')
+        {
+            return 0;
+        }
+        *alias = issuer + 2;
+        return issuer[0] == 'S' ? PINT_KEY_ROLE_SERVER : PINT_KEY_ROLE_CLIENT;
+    }
+    *alias = issuer;
+    return PINT_KEY_ROLE_OTHER;
+}
+
+unsigned PINT_keyring_issuer_role(const char *issuer)
+{
+    const char *alias = NULL;
+    return split_issuer(issuer, &alias);
+}
+
+/* caller holds lock: is e bound to issuer (alias and role)? */
+static int bound_to(const keyring_entry *e, unsigned role, const char *alias)
+{
+    return e->alias != NULL && (e->roles & role) != 0 &&
+           strcmp(e->alias, alias) == 0;
+}
 
 PINT_keyring *PINT_keyring_new(void)
 {
@@ -68,7 +102,8 @@ void PINT_keyring_free(PINT_keyring *ring)
     }
     for (i = 0; i < ring->count; i++)
     {
-        free(ring->entries[i].issuer);
+        free(ring->entries[i].alias);
+        /* drops the ring's reference; callers' references stay valid */
         EVP_PKEY_free(ring->entries[i].key);
     }
     free(ring->entries);
@@ -115,10 +150,18 @@ int PINT_keyring_add(PINT_keyring *ring, const char *issuer, EVP_PKEY *key)
 {
     unsigned char kid[PINT_SIG_KID_LEN];
     keyring_entry *e;
-    char *iss = NULL;
+    const char *alias = NULL;
+    char *dup = NULL;
+    unsigned role;
     int ret;
 
     if (ring == NULL || key == NULL)
+    {
+        return PINT_SIG_EINVAL;
+    }
+    /* fail closed: every trusted key is bound to a named issuer */
+    role = split_issuer(issuer, &alias);
+    if (role == 0)
     {
         return PINT_SIG_EINVAL;
     }
@@ -127,23 +170,20 @@ int PINT_keyring_add(PINT_keyring *ring, const char *issuer, EVP_PKEY *key)
     {
         return ret;
     }
-    if (issuer)
+    dup = strdup(alias);
+    if (dup == NULL)
     {
-        iss = strdup(issuer);
-        if (iss == NULL)
-        {
-            return PINT_SIG_ENOMEM;
-        }
+        return PINT_SIG_ENOMEM;
     }
 
     keyring_mutex_lock(&ring->lock);
     e = find(ring, kid);
     if (e && e->key)
     {
-        /* same key again: fine if the binding agrees */
-        if ((e->issuer == NULL && iss == NULL) ||
-            (e->issuer && iss && strcmp(e->issuer, iss) == 0))
+        /* same key again: fine (adding a role) if the alias agrees */
+        if (e->alias && strcmp(e->alias, alias) == 0)
         {
+            e->roles |= role;
             ret = PINT_SIG_OK;
         }
         else
@@ -151,7 +191,7 @@ int PINT_keyring_add(PINT_keyring *ring, const char *issuer, EVP_PKEY *key)
             ret = PINT_SIG_EISSUER;
         }
         keyring_mutex_unlock(&ring->lock);
-        free(iss);
+        free(dup);
         return ret;
     }
     if (e == NULL)
@@ -160,7 +200,7 @@ int PINT_keyring_add(PINT_keyring *ring, const char *issuer, EVP_PKEY *key)
         if (e == NULL)
         {
             keyring_mutex_unlock(&ring->lock);
-            free(iss);
+            free(dup);
             return PINT_SIG_ENOMEM;
         }
         memcpy(e->kid, kid, PINT_SIG_KID_LEN);
@@ -168,7 +208,9 @@ int PINT_keyring_add(PINT_keyring *ring, const char *issuer, EVP_PKEY *key)
     /* e is new or a revocation-only placeholder */
     EVP_PKEY_up_ref(key);
     e->key = key;
-    e->issuer = iss;
+    free(e->alias);
+    e->alias = dup;
+    e->roles = role;
     keyring_mutex_unlock(&ring->lock);
     return PINT_SIG_OK;
 }
@@ -263,39 +305,64 @@ int PINT_keyring_is_revoked(PINT_keyring *ring,
 
 EVP_PKEY *PINT_keyring_lookup(PINT_keyring *ring,
                               const unsigned char kid[PINT_SIG_KID_LEN],
-                              const char **issuer_out, int *revoked)
+                              const char *issuer, unsigned *roles_out,
+                              int *err)
 {
     keyring_entry *e;
     EVP_PKEY *key = NULL;
+    const char *alias = NULL;
+    unsigned role = 0;
+    int ret;
 
-    if (revoked)
+    if (roles_out)
     {
-        *revoked = 0;
-    }
-    if (issuer_out)
-    {
-        *issuer_out = NULL;
+        *roles_out = 0;
     }
     if (ring == NULL || kid == NULL)
     {
-        return NULL;
+        ret = PINT_SIG_EINVAL;
+        goto out;
+    }
+    if (issuer != NULL)
+    {
+        role = split_issuer(issuer, &alias);
+        if (role == 0)
+        {
+            /* an empty issuer never matches anything */
+            ret = PINT_SIG_EISSUER;
+            goto out;
+        }
     }
     keyring_mutex_lock(&ring->lock);
     e = find(ring, kid);
-    if (e && e->key)
+    if (e == NULL || e->key == NULL)
     {
+        ret = (e && e->revoked) ? PINT_SIG_EREVOKED : PINT_SIG_EUNKNOWNKID;
+    }
+    else if (e->revoked)
+    {
+        ret = PINT_SIG_EREVOKED;
+    }
+    else if (issuer != NULL && !bound_to(e, role, alias))
+    {
+        ret = PINT_SIG_EISSUER;
+    }
+    else
+    {
+        EVP_PKEY_up_ref(e->key);
         key = e->key;
-        if (issuer_out)
+        if (roles_out)
         {
-            *issuer_out = e->issuer;
+            *roles_out = e->roles;
         }
-        if (revoked)
-        {
-            *revoked = e->revoked;
-        }
+        ret = PINT_SIG_OK;
     }
     keyring_mutex_unlock(&ring->lock);
-    /* keys are only released by PINT_keyring_free */
+out:
+    if (err)
+    {
+        *err = ret;
+    }
     return key;
 }
 
@@ -303,9 +370,12 @@ EVP_PKEY *PINT_keyring_by_issuer(PINT_keyring *ring, const char *issuer,
                                  int idx)
 {
     EVP_PKEY *key = NULL;
+    const char *alias = NULL;
+    unsigned role;
     int i, seen = 0;
 
-    if (ring == NULL || issuer == NULL || idx < 0)
+    role = split_issuer(issuer, &alias);
+    if (ring == NULL || role == 0 || idx < 0)
     {
         return NULL;
     }
@@ -313,11 +383,11 @@ EVP_PKEY *PINT_keyring_by_issuer(PINT_keyring *ring, const char *issuer,
     for (i = 0; i < ring->count; i++)
     {
         keyring_entry *e = &ring->entries[i];
-        if (e->key && !e->revoked && e->issuer &&
-            strcmp(e->issuer, issuer) == 0)
+        if (e->key && !e->revoked && bound_to(e, role, alias))
         {
             if (seen++ == idx)
             {
+                EVP_PKEY_up_ref(e->key);
                 key = e->key;
                 break;
             }
@@ -325,6 +395,36 @@ EVP_PKEY *PINT_keyring_by_issuer(PINT_keyring *ring, const char *issuer,
     }
     keyring_mutex_unlock(&ring->lock);
     return key;
+}
+
+int PINT_keyring_has_issuer(PINT_keyring *ring, const char *issuer)
+{
+    EVP_PKEY *key = PINT_keyring_by_issuer(ring, issuer, 0);
+    if (key == NULL)
+    {
+        return 0;
+    }
+    EVP_PKEY_free(key);
+    return 1;
+}
+
+unsigned PINT_keyring_roles(PINT_keyring *ring,
+                            const unsigned char kid[PINT_SIG_KID_LEN])
+{
+    keyring_entry *e;
+    unsigned r = 0;
+    if (ring == NULL || kid == NULL)
+    {
+        return 0;
+    }
+    keyring_mutex_lock(&ring->lock);
+    e = find(ring, kid);
+    if (e && e->key)
+    {
+        r = e->roles;
+    }
+    keyring_mutex_unlock(&ring->lock);
+    return r;
 }
 
 int PINT_keyring_count(PINT_keyring *ring)

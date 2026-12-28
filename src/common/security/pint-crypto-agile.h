@@ -168,7 +168,11 @@ int PINT_sig_parse(const unsigned char *sig, uint32_t sig_len,
 
 /* verify.
  *   keyring     - kid-indexed trust store (may be NULL)
- *   issuer      - issuer name the key must be bound to (may be NULL)
+ *   issuer      - issuer name the key must be bound to.  Required (non-NULL,
+ *                 non-empty) when bound_key is NULL: the key ring entry must
+ *                 be bound to its alias and carry the role its "S:" / "C:"
+ *                 prefix implies (see pint-keyring.h).  An empty string is
+ *                 always rejected.
  *   bound_key   - key the signature must come from (cert mode: the key in
  *                 the already-verified certificate); NULL to use keyring
  * returns PINT_SIG_OK on success, negative error otherwise; if alg_out is
