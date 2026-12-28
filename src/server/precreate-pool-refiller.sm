@@ -187,6 +187,21 @@ static PINT_sm_action setup_batch_create_fn(
                 s_op->u.precreate_pool_refiller.type,
                 llu(s_op->u.precreate_pool_refiller.pool_handle));
 
+    /* refresh the capability when less than half its lifetime is left */
+    if (s_op->u.precreate_pool_refiller.capability.timeout <
+        PINT_util_get_current_time() + user_opts->capability_timeout / 2)
+    {
+        if (PINT_sign_capability(&s_op->u.precreate_pool_refiller.capability,
+                                 NULL) < 0)
+        {
+            gossip_err("Error: precreate_pool_refiller for %s could not "
+                       "refresh its capability\n",
+                       s_op->u.precreate_pool_refiller.host);
+            js_p->error_code = -PVFS_ESECURITY;
+            return SM_ACTION_COMPLETE;
+        }
+    }
+
     PINT_msgpair_init(&s_op->msgarray_op);
     msg_p = &s_op->msgarray_op.msgpair;
 
@@ -238,7 +253,6 @@ static PINT_sm_action setup_fn(
     PVFS_capability *cap = &s_op->u.precreate_pool_refiller.capability;
     int index = 0;
     int ret;
-    PVFS_time force_timeout = PVFS2_SECURITY_TIMEOUT_MAX;
 
     PVFS_ds_type_to_int(s_op->u.precreate_pool_refiller.type, &index);
 
@@ -264,7 +278,10 @@ static PINT_sm_action setup_fn(
     strcpy(cap->issuer, "S:");
     strcat(cap->issuer, user_opts->server_alias);
 
-    ret = PINT_sign_capability(cap, &force_timeout);
+    /* normal capability lifetime; setup_batch_create_fn re-signs it
+     * before it gets close to expiring (servers reject capabilities that
+     * live longer than CapabilityTimeoutSecs) */
+    ret = PINT_sign_capability(cap, NULL);
     if (ret < 0)
     {
         PINT_cleanup_capability(cap);

@@ -446,6 +446,30 @@ static int signing_legacy(void)
     return PINT_security_signing_alg() == PINT_SIG_ALG_LEGACY_RSA_SHA1;
 }
 
+/* is issuer "S:<alias>" for a server of this file system configuration
+ * (the local trust domain)? */
+static int is_local_server_issuer(const struct server_configuration_s *config,
+                                  const char *issuer)
+{
+    PINT_llist *l;
+    host_alias_s *ha;
+
+    if (config == NULL || issuer == NULL || strncmp(issuer, "S:", 2) != 0 ||
+        issuer[2] == '\0')
+    {
+        return 0;
+    }
+    for (l = config->host_aliases; l != NULL; l = PINT_llist_next(l))
+    {
+        ha = PINT_llist_head(l);
+        if (ha && ha->host_alias && strcmp(ha->host_alias, issuer + 2) == 0)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /*  PINT_init_capability
  *
  *  Function to call after creating an initial capability
@@ -622,17 +646,39 @@ int PINT_verify_capability(const PVFS_capability *cap)
 
     PINT_debug_capability(cap, "Verifying");
 
+    /* only servers issue capabilities: the issuer must be "S:<alias>" and
+     * (below) the verifying key must carry the server role; a client key,
+     * even one in the KeyStore, can never mint a capability */
+    if (strncmp(cap->issuer, "S:", 2) != 0 || cap->issuer[2] == '\0')
+    {
+        gossip_debug(GOSSIP_SECURITY_DEBUG, "Capability rejected: issuer "
+                     "'%s' is not a server\n", cap->issuer);
+        return 0;
+    }
+
     /* Are we suppose to check for timeouts? */
     if ( !config->bypass_timeout_check )
     {
+       PVFS_time now = PINT_util_get_current_time();
        /* Check capability timeout */
-       if (PINT_util_get_current_time() > cap->timeout)
+       if (now > cap->timeout)
        {
            char buf[16];
            gossip_debug(GOSSIP_SECURITY_DEBUG, "Capability (%s) expired "
                                                "(timeout %llu)\n"
                       ,PINT_util_bytes2str(cap->signature, buf, 4)
                       ,llu(cap->timeout));
+           return 0;
+       }
+       /* lifetime ceiling: no issuer may grant more than
+        * CapabilityTimeoutSecs (plus clock skew) */
+       if (cap->timeout > now + (PVFS_time) config->capability_timeout +
+                          PINT_SECURITY_CLOCK_SKEW)
+       {
+           gossip_debug(GOSSIP_SECURITY_DEBUG, "Capability from %s rejected: "
+                        "timeout %llu exceeds the %d s lifetime ceiling\n",
+                        cap->issuer, llu(cap->timeout),
+                        config->capability_timeout + PINT_SECURITY_CLOCK_SKEW);
            return 0;
        }
     }
@@ -786,7 +832,7 @@ int PINT_verify_credential(const PVFS_credential *cred)
     unsigned char *canon = NULL;
     EVP_PKEY *bound_key = NULL;
     char sigbuf[16];
-    int nsegs, ret;
+    int nsegs, ret, server_issued;
 #ifdef ENABLE_SECURITY_CERT
     X509 *cert;
     int certcache_hit;
@@ -818,6 +864,25 @@ int PINT_verify_credential(const PVFS_credential *cred)
         return 0;
     }
 
+    /* fail closed: a signed credential names its issuer */
+    if (cred->issuer == NULL || cred->issuer[0] == '\0')
+    {
+        gossip_debug(GOSSIP_SECURITY_DEBUG, "Credential rejected: no "
+                     "issuer\n");
+        return 0;
+    }
+
+    /* "S:" credentials are produced by servers (e.g. the root squash
+     * re-sign path); they are only accepted from servers of this file
+     * system and only with a server-role key */
+    server_issued = (strncmp(cred->issuer, "S:", 2) == 0);
+    if (server_issued && !is_local_server_issuer(config, cred->issuer))
+    {
+        gossip_debug(GOSSIP_SECURITY_DEBUG, "Credential rejected: %s is not "
+                     "a server of this file system\n", cred->issuer);
+        return 0;
+    }
+
     gossip_debug(GOSSIP_SECURITY_DEBUG, "Verifying credential: %s\n",
                  PINT_util_bytes2str(cred->signature, sigbuf, 4));
 
@@ -836,6 +901,15 @@ int PINT_verify_credential(const PVFS_credential *cred)
     }
 
 #ifdef ENABLE_SECURITY_CERT
+    if (server_issued)
+    {
+        /* server credential: signed by a server key (KeyStore "S:" entry,
+         * or the CA key when servers share it), never by a user cert */
+        cert = NULL;
+        bound_key = cert_mode_server_keys ? NULL : security_pubkey;
+        goto verify_sig;
+    }
+
     /* get X509 cert from certificate buffer */
     ret = PINT_cert_to_X509(&cred->certificate, &cert);
     if (ret != 0)
@@ -874,6 +948,7 @@ int PINT_verify_credential(const PVFS_credential *cred)
         X509_free(cert);
         return 0;
     }
+verify_sig:
 #endif /* ENABLE_SECURITY_CERT */
 
     /* key mode: the key ring entry must be bound to cred->issuer */
@@ -899,7 +974,10 @@ int PINT_verify_credential(const PVFS_credential *cred)
     PINT_sig_payload_free(canon);
 
 #ifdef ENABLE_SECURITY_CERT
-    X509_free(cert);
+    if (cert)
+    {
+        X509_free(cert);
+    }
 #endif
 
     return ret;

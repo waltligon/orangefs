@@ -30,6 +30,14 @@
 /* permission to remove multiple objects */
 #define PINT_CAP_BATCH_REMOVE (1 << 8)
 
+/* Clock skew tolerated between servers (seconds).  A capability whose
+ * timeout lies further in the future than CapabilityTimeoutSecs plus this
+ * allowance is rejected, so even a stolen server key cannot mint a
+ * long-lived capability. */
+#ifndef PINT_SECURITY_CLOCK_SKEW
+#define PINT_SECURITY_CLOCK_SKEW 300
+#endif
+
 #ifdef WIN32
 #define PINT_SECURITY_CHECK(rc, label, format, ...) \
     do { \
