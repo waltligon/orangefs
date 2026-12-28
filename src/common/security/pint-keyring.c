@@ -45,6 +45,7 @@ typedef struct
 struct PINT_keyring
 {
     keyring_mutex_t lock;
+    int refs;
     keyring_entry *entries;
     int count;
     int alloc;
@@ -89,14 +90,33 @@ PINT_keyring *PINT_keyring_new(void)
     if (ring)
     {
         keyring_mutex_init(&ring->lock);
+        ring->refs = 1;
+    }
+    return ring;
+}
+
+PINT_keyring *PINT_keyring_ref(PINT_keyring *ring)
+{
+    if (ring)
+    {
+        keyring_mutex_lock(&ring->lock);
+        ring->refs++;
+        keyring_mutex_unlock(&ring->lock);
     }
     return ring;
 }
 
 void PINT_keyring_free(PINT_keyring *ring)
 {
-    int i;
+    int i, refs;
     if (ring == NULL)
+    {
+        return;
+    }
+    keyring_mutex_lock(&ring->lock);
+    refs = --ring->refs;
+    keyring_mutex_unlock(&ring->lock);
+    if (refs > 0)
     {
         return;
     }
@@ -444,6 +464,52 @@ int PINT_keyring_count(PINT_keyring *ring)
     }
     keyring_mutex_unlock(&ring->lock);
     return n;
+}
+
+typedef struct
+{
+    unsigned char kid[PINT_SIG_KID_LEN];
+    int has_key;
+    int revoked;
+} keyring_snap;
+
+int PINT_keyring_foreach(PINT_keyring *ring, PINT_keyring_foreach_fn fn,
+                         void *arg)
+{
+    keyring_snap *snap = NULL;
+    int i, n;
+    if (ring == NULL || fn == NULL)
+    {
+        return 0;
+    }
+    keyring_mutex_lock(&ring->lock);
+    n = ring->count;
+    if (n > 0)
+    {
+        snap = malloc((size_t) n * sizeof(*snap));
+        if (snap == NULL)
+        {
+            keyring_mutex_unlock(&ring->lock);
+            return PINT_SIG_ENOMEM;
+        }
+        for (i = 0; i < n; i++)
+        {
+            memcpy(snap[i].kid, ring->entries[i].kid, PINT_SIG_KID_LEN);
+            snap[i].has_key = ring->entries[i].key != NULL;
+            snap[i].revoked = ring->entries[i].revoked;
+        }
+    }
+    keyring_mutex_unlock(&ring->lock);
+    for (i = 0; i < n; i++)
+    {
+        if (fn(snap[i].kid, snap[i].has_key, snap[i].revoked, arg) != 0)
+        {
+            i++;
+            break;
+        }
+    }
+    free(snap);
+    return i;
 }
 
 /*

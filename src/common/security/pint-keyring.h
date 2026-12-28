@@ -41,7 +41,13 @@
 
 typedef struct PINT_keyring PINT_keyring;
 
+/* A ring is reference counted.  PINT_keyring_new returns a ring holding
+ * one reference; PINT_keyring_ref takes another and PINT_keyring_free
+ * drops one, freeing the ring when the last reference goes.  This lets a
+ * trust store reload build a new ring and swap it in while verifications
+ * that took a reference on the old ring finish against it. */
 PINT_keyring *PINT_keyring_new(void);
+PINT_keyring *PINT_keyring_ref(PINT_keyring *ring);
 void PINT_keyring_free(PINT_keyring *ring);
 
 /* role implied by an issuer name ("S:x" server, "C:x" client, other
@@ -87,5 +93,15 @@ unsigned PINT_keyring_roles(PINT_keyring *ring,
                             const unsigned char kid[PINT_SIG_KID_LEN]);
 
 int PINT_keyring_count(PINT_keyring *ring);
+
+/* call fn once per entry (keys and revocation-only entries) with the
+ * entry's kid, whether it holds a key, and whether it is revoked.  The
+ * entries are copied first, so fn runs without the ring lock held and may
+ * use this or other rings.  A nonzero return from fn stops the walk.
+ * Returns the number of entries visited or PINT_SIG_ENOMEM. */
+typedef int (*PINT_keyring_foreach_fn)(const unsigned char *kid,
+                                       int has_key, int revoked, void *arg);
+int PINT_keyring_foreach(PINT_keyring *ring, PINT_keyring_foreach_fn fn,
+                         void *arg);
 
 #endif /* PINT_KEYRING_H */

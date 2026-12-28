@@ -20,6 +20,13 @@
  *   RevokedKeyIDs      comma separated hex key ids that are rejected
  *   CAKeyFile          certificate mode: CA private key used to issue user
  *                      certificates when ServerKey is not the CA key
+ *   CryptoProfile      modern (default), strict or compat; the preset that
+ *                      AllowedAlgorithms / LegacyCryptoCompat override
+ *
+ * The key ring and the verification policy can be replaced at run time
+ * (SIGHUP, see PINT_security_policy_reload).  Readers take a reference on
+ * the ring and copy the policy, so a verification that started before a
+ * reload finishes against the ring it started with.
  */
 #ifndef PINT_SECURITY_POLICY_H
 #define PINT_SECURITY_POLICY_H
@@ -36,7 +43,17 @@ int PINT_security_policy_init(const struct server_configuration_s *config,
                               EVP_PKEY *signing_key);
 void PINT_security_policy_finalize(void);
 
+/* the current ring, borrowed: only for single-threaded start-up code.
+ * Everything else uses PINT_security_keyring_get/_put. */
 PINT_keyring *PINT_security_keyring(void);
+/* the current ring with a reference taken (NULL if not initialized);
+ * release with PINT_security_keyring_put */
+PINT_keyring *PINT_security_keyring_get(void);
+void PINT_security_keyring_put(PINT_keyring *ring);
+/* copy of the current verification policy */
+void PINT_security_sig_policy_copy(PINT_sig_policy *out);
+/* incremented on every successful reload */
+unsigned long PINT_security_trust_generation(void);
 /* nonzero if kid is revoked in the server key ring (security cache hook) */
 int PINT_security_kid_revoked(const unsigned char *kid);
 const PINT_sig_policy *PINT_security_sig_policy(void);
@@ -49,8 +66,39 @@ int PINT_security_signing_alg(void);
 #define PINT_SECURITY_LOG_PER_MINUTE 20
 int PINT_security_log_ratelimit(void);
 
-/* add a trust store entry (issuer "S:host" / "C:host") */
+/* add a trust store entry (issuer "S:host" / "C:host") to the current
+ * ring (start-up) or to ring (a ring being built for a reload) */
 int PINT_security_policy_add_key(const char *issuer, EVP_PKEY *key);
+int PINT_security_ring_add_key(PINT_keyring *ring, const char *issuer,
+                               EVP_PKEY *key);
+
+/* live reload.  Builds a new policy and ring from config (CryptoProfile,
+ * AllowedAlgorithms, LegacyCryptoCompat, RevokedKeyIDs), lets load() add
+ * the trust store keys to the new ring, checks it, and only then swaps it
+ * in.  On any failure nothing changes (the previous ring and policy stay
+ * active).  After the swap, purge(kid) is called for every kid whose
+ * cached credentials/capabilities must go: kids newly revoked, and kids
+ * the old ring held a key for that the new ring no longer trusts.  The
+ * old ring is released; in-flight holders keep it alive until they put
+ * it.  SigningAlgorithm and ServerKey are not reloaded; the new policy
+ * must still allow this server's own signing algorithm. */
+typedef int (*PINT_security_trust_loader_fn)(PINT_keyring *ring, void *arg);
+typedef int (*PINT_security_purge_fn)(const unsigned char *kid, void *arg);
+typedef struct
+{
+    int keys;            /* keys in the new ring */
+    int revoked;         /* revoked kids in the new ring */
+    int newly_revoked;   /* revoked now, not revoked before */
+    int removed;         /* keys trusted before, gone (or revoked) now */
+    int purged_kids;     /* kids passed to purge */
+    int purged_entries;  /* sum of purge() results */
+} PINT_security_reload_stats;
+int PINT_security_policy_reload(const struct server_configuration_s *config,
+                                EVP_PKEY *signing_key,
+                                PINT_security_trust_loader_fn load,
+                                void *load_arg,
+                                PINT_security_purge_fn purge, void *purge_arg,
+                                PINT_security_reload_stats *stats);
 
 /* sign with the server key into out (out_max bytes) */
 int PINT_security_sign_segs(int context, EVP_PKEY *key,

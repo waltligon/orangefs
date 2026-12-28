@@ -21,8 +21,12 @@
 
 #include "pint-security-policy.h"
 
+/* keyring and policy are replaced as a pair under trust_mutex on reload;
+ * readers take a ring reference / policy copy under the same mutex */
+static gen_mutex_t trust_mutex = GEN_MUTEX_INITIALIZER;
 static PINT_keyring *keyring = NULL;
 static PINT_sig_policy policy;
+static unsigned long trust_generation = 0;
 static int signing_alg = PINT_SIG_ALG_NONE;
 
 /* security error log rate limiting (per one-minute window, so later
@@ -69,9 +73,42 @@ PINT_keyring *PINT_security_keyring(void)
     return keyring;
 }
 
+PINT_keyring *PINT_security_keyring_get(void)
+{
+    PINT_keyring *ring;
+    gen_mutex_lock(&trust_mutex);
+    ring = PINT_keyring_ref(keyring);
+    gen_mutex_unlock(&trust_mutex);
+    return ring;
+}
+
+void PINT_security_keyring_put(PINT_keyring *ring)
+{
+    PINT_keyring_free(ring);
+}
+
+void PINT_security_sig_policy_copy(PINT_sig_policy *out)
+{
+    gen_mutex_lock(&trust_mutex);
+    *out = policy;
+    gen_mutex_unlock(&trust_mutex);
+}
+
+unsigned long PINT_security_trust_generation(void)
+{
+    unsigned long g;
+    gen_mutex_lock(&trust_mutex);
+    g = trust_generation;
+    gen_mutex_unlock(&trust_mutex);
+    return g;
+}
+
 int PINT_security_kid_revoked(const unsigned char *kid)
 {
-    return keyring != NULL && PINT_keyring_is_revoked(keyring, kid);
+    PINT_keyring *ring = PINT_security_keyring_get();
+    int r = ring != NULL && PINT_keyring_is_revoked(ring, kid);
+    PINT_security_keyring_put(ring);
+    return r;
 }
 
 const PINT_sig_policy *PINT_security_sig_policy(void)
@@ -84,41 +121,96 @@ int PINT_security_signing_alg(void)
     return signing_alg;
 }
 
-static int yes(const char *s)
+/* CryptoProfile preset plus the AllowedAlgorithms / LegacyCryptoCompat
+ * overrides */
+static int build_policy(const struct server_configuration_s *config,
+                        PINT_sig_policy *out)
 {
-    return s && (strcasecmp(s, "yes") == 0 || strcasecmp(s, "true") == 0 ||
-                 strcmp(s, "1") == 0);
+    char badname[64] = "";
+    int ret = PINT_sig_policy_from_config(out, config->crypto_profile,
+                                          config->allowed_algorithms,
+                                          config->legacy_crypto_compat,
+                                          badname, sizeof(badname));
+    if (ret == PINT_SIG_EINVAL)
+    {
+        gossip_err("Security: CryptoProfile: unknown profile '%s' (use "
+                   "modern, strict or compat)\n", badname);
+        return -PVFS_EINVAL;
+    }
+    if (ret != PINT_SIG_OK)
+    {
+        gossip_err("Security: AllowedAlgorithms: unknown algorithm "
+                   "'%s'\n", badname);
+        return -PVFS_EINVAL;
+    }
+    if (out->legacy_compat && config->crypto_profile &&
+        strcasecmp(config->crypto_profile, "strict") == 0)
+    {
+        gossip_err("Security: CryptoProfile strict with LegacyCryptoCompat "
+                   "or legacy-rsa-sha1 in AllowedAlgorithms: the explicit "
+                   "setting wins\n");
+    }
+    return 0;
+}
+
+static const char *profile_name(const struct server_configuration_s *config)
+{
+    return config->crypto_profile ? config->crypto_profile : "modern";
+}
+
+/* new ring with config's revocations; rejects a revoked own key */
+static int new_ring(const struct server_configuration_s *config,
+                    EVP_PKEY *signing_key, PINT_keyring **out)
+{
+    char kidhex[2 * PINT_SIG_KID_LEN + 1];
+    unsigned char kid[PINT_SIG_KID_LEN];
+    PINT_keyring *ring = PINT_keyring_new();
+
+    *out = NULL;
+    if (ring == NULL)
+    {
+        return -PVFS_ENOMEM;
+    }
+    if (config->revoked_key_ids &&
+        PINT_keyring_revoke_list(ring, config->revoked_key_ids) !=
+        PINT_SIG_OK)
+    {
+        gossip_err("Security: RevokedKeyIDs: expected comma separated "
+                   "%d-digit hex key ids\n", 2 * PINT_SIG_KID_LEN);
+        PINT_keyring_free(ring);
+        return -PVFS_EINVAL;
+    }
+    if (signing_key && PINT_sig_key_id(signing_key, kid) == PINT_SIG_OK &&
+        PINT_keyring_is_revoked(ring, kid))
+    {
+        gossip_err("Security: ServerKey (kid %s) is listed in "
+                   "RevokedKeyIDs\n", PINT_sig_kid_to_hex(kid, kidhex));
+        PINT_keyring_free(ring);
+        return -PVFS_EINVAL;
+    }
+    *out = ring;
+    return 0;
 }
 
 int PINT_security_policy_init(const struct server_configuration_s *config,
                               EVP_PKEY *signing_key)
 {
-    char badname[64] = "";
     char kidhex[2 * PINT_SIG_KID_LEN + 1];
     unsigned char kid[PINT_SIG_KID_LEN];
+    PINT_sig_policy newpol;
+    PINT_keyring *ring = NULL;
     int preferred = 0, ret;
 
     PINT_security_policy_finalize();
 
-    PINT_sig_policy_default(&policy);
-    policy.legacy_compat = yes(config->legacy_crypto_compat);
-    if (config->allowed_algorithms)
+    ret = build_policy(config, &newpol);
+    if (ret < 0)
     {
-        ret = PINT_sig_policy_set_allowed(&policy, config->allowed_algorithms,
-                                          badname, sizeof(badname));
-        if (ret != PINT_SIG_OK)
-        {
-            gossip_err("Security: AllowedAlgorithms: unknown algorithm "
-                       "'%s'\n", badname);
-            return -PVFS_EINVAL;
-        }
-        if (policy.allowed & PINT_sig_alg_bit(PINT_SIG_ALG_LEGACY_RSA_SHA1))
-        {
-            /* naming legacy in the list is the same as enabling compat */
-            policy.allowed &= ~PINT_sig_alg_bit(PINT_SIG_ALG_LEGACY_RSA_SHA1);
-            policy.legacy_compat = 1;
-        }
+        return ret;
     }
+    gen_mutex_lock(&trust_mutex);
+    policy = newpol;
+    gen_mutex_unlock(&trust_mutex);
 
     if (config->signing_algorithm &&
         strcasecmp(config->signing_algorithm, "auto") != 0)
@@ -165,33 +257,23 @@ int PINT_security_policy_init(const struct server_configuration_s *config,
         }
     }
 
-    keyring = PINT_keyring_new();
-    if (keyring == NULL)
+    ret = new_ring(config, signing_key, &ring);
+    if (ret < 0)
     {
-        return -PVFS_ENOMEM;
+        signing_alg = PINT_SIG_ALG_NONE;
+        return ret;
     }
-    if (config->revoked_key_ids &&
-        PINT_keyring_revoke_list(keyring, config->revoked_key_ids) !=
-        PINT_SIG_OK)
-    {
-        gossip_err("Security: RevokedKeyIDs: expected comma separated "
-                   "%d-digit hex key ids\n", 2 * PINT_SIG_KID_LEN);
-        PINT_security_policy_finalize();
-        return -PVFS_EINVAL;
-    }
+    gen_mutex_lock(&trust_mutex);
+    keyring = ring;
+    gen_mutex_unlock(&trust_mutex);
 
     if (signing_key && PINT_sig_key_id(signing_key, kid) == PINT_SIG_OK)
     {
         PINT_sig_kid_to_hex(kid, kidhex);
-        if (PINT_keyring_is_revoked(keyring, kid))
-        {
-            gossip_err("Security: ServerKey (kid %s) is listed in "
-                       "RevokedKeyIDs\n", kidhex);
-            PINT_security_policy_finalize();
-            return -PVFS_EINVAL;
-        }
         gossip_debug(GOSSIP_SECURITY_DEBUG, "Security: signing with %s, "
-                     "kid %s%s\n", PINT_sig_alg_name(signing_alg), kidhex,
+                     "kid %s, CryptoProfile %s%s\n",
+                     PINT_sig_alg_name(signing_alg), kidhex,
+                     profile_name(config),
                      policy.legacy_compat ? " (legacy compat enabled)" : "");
     }
     if (policy.legacy_compat)
@@ -205,15 +287,25 @@ int PINT_security_policy_init(const struct server_configuration_s *config,
 
 void PINT_security_policy_finalize(void)
 {
-    if (keyring)
-    {
-        PINT_keyring_free(keyring);
-        keyring = NULL;
-    }
+    PINT_keyring *old;
+    gen_mutex_lock(&trust_mutex);
+    old = keyring;
+    keyring = NULL;
+    gen_mutex_unlock(&trust_mutex);
+    PINT_keyring_free(old);
     signing_alg = PINT_SIG_ALG_NONE;
 }
 
 int PINT_security_policy_add_key(const char *issuer, EVP_PKEY *key)
+{
+    PINT_keyring *ring = PINT_security_keyring_get();
+    int ret = PINT_security_ring_add_key(ring, issuer, key);
+    PINT_security_keyring_put(ring);
+    return ret;
+}
+
+int PINT_security_ring_add_key(PINT_keyring *keyring, const char *issuer,
+                               EVP_PKEY *key)
 {
     char kidhex[2 * PINT_SIG_KID_LEN + 1];
     unsigned char kid[PINT_SIG_KID_LEN];
@@ -263,8 +355,19 @@ int PINT_security_verify_segs(int context, const char *issuer,
                               const char *what)
 {
     int alg = PINT_SIG_ALG_NONE;
-    int ret = PINT_sig_verify(context, &policy, keyring, issuer, bound_key,
-                              segs, nsegs, sig, sig_len, &alg);
+    PINT_sig_policy pol;
+    PINT_keyring *ring;
+    int ret;
+
+    /* hold the ring for the whole verification so a concurrent reload
+     * cannot free a key out from under it */
+    gen_mutex_lock(&trust_mutex);
+    pol = policy;
+    ring = PINT_keyring_ref(keyring);
+    gen_mutex_unlock(&trust_mutex);
+    ret = PINT_sig_verify(context, &pol, ring, issuer, bound_key,
+                          segs, nsegs, sig, sig_len, &alg);
+    PINT_keyring_free(ring);
     if (ret != PINT_SIG_OK)
     {
         gossip_debug(GOSSIP_SECURITY_DEBUG, "%s from %s rejected (%s): %s\n",
@@ -281,6 +384,188 @@ int PINT_security_verify_segs(int context, const char *issuer,
         return 0;
     }
     return 1;
+}
+
+/* ---- live reload ---- */
+
+typedef struct
+{
+    PINT_keyring *other;   /* the ring not being walked */
+    unsigned char (*kids)[PINT_SIG_KID_LEN];
+    int n, alloc;
+    int newly_revoked, removed, revoked;
+    int failed;
+} reload_walk;
+
+static int walk_add(reload_walk *w, const unsigned char *kid)
+{
+    int i;
+    for (i = 0; i < w->n; i++)
+    {
+        if (memcmp(w->kids[i], kid, PINT_SIG_KID_LEN) == 0)
+        {
+            return 0;
+        }
+    }
+    if (w->n == w->alloc)
+    {
+        int na = w->alloc ? 2 * w->alloc : 16;
+        void *nk = realloc(w->kids, (size_t) na * PINT_SIG_KID_LEN);
+        if (nk == NULL)
+        {
+            w->failed = 1;
+            return 0;
+        }
+        w->kids = nk;
+        w->alloc = na;
+    }
+    memcpy(w->kids[w->n++], kid, PINT_SIG_KID_LEN);
+    return 0;
+}
+
+/* walking the old ring: a key that is revoked or gone in the new ring */
+static int walk_old(const unsigned char *kid, int has_key, int revoked,
+                    void *arg)
+{
+    reload_walk *w = arg;
+    if (has_key && !revoked &&
+        (PINT_keyring_is_revoked(w->other, kid) ||
+         PINT_keyring_roles(w->other, kid) == 0))
+    {
+        if (!PINT_keyring_is_revoked(w->other, kid))
+        {
+            w->removed++;
+        }
+        walk_add(w, kid);
+    }
+    return 0;
+}
+
+/* walking the new ring: kids revoked now but not before */
+static int walk_new(const unsigned char *kid, int has_key, int revoked,
+                    void *arg)
+{
+    reload_walk *w = arg;
+    if (revoked)
+    {
+        w->revoked++;
+        if (!PINT_keyring_is_revoked(w->other, kid))
+        {
+            w->newly_revoked++;
+            walk_add(w, kid);
+        }
+    }
+    return 0;
+}
+
+int PINT_security_policy_reload(const struct server_configuration_s *config,
+                                EVP_PKEY *signing_key,
+                                PINT_security_trust_loader_fn load,
+                                void *load_arg,
+                                PINT_security_purge_fn purge, void *purge_arg,
+                                PINT_security_reload_stats *stats)
+{
+    PINT_security_reload_stats st;
+    PINT_sig_policy newpol;
+    PINT_keyring *ring = NULL, *old;
+    reload_walk w;
+    int ret, i;
+
+    memset(&st, 0, sizeof(st));
+    memset(&w, 0, sizeof(w));
+    if (stats)
+    {
+        *stats = st;
+    }
+    if (config == NULL)
+    {
+        return -PVFS_EINVAL;
+    }
+    old = PINT_security_keyring_get();
+    if (old == NULL)
+    {
+        gossip_err("Security: reload: security is not initialized\n");
+        return -PVFS_EINVAL;
+    }
+
+    ret = build_policy(config, &newpol);
+    if (ret < 0)
+    {
+        goto fail;
+    }
+    if (signing_key && signing_alg != PINT_SIG_ALG_NONE &&
+        !PINT_sig_policy_allows(&newpol, signing_alg))
+    {
+        gossip_err("Security: reload: CryptoProfile %s / AllowedAlgorithms "
+                   "would reject this server's own %s signatures (changing "
+                   "ServerKey or SigningAlgorithm needs a restart)\n",
+                   profile_name(config), PINT_sig_alg_name(signing_alg));
+        ret = -PVFS_EINVAL;
+        goto fail;
+    }
+    ret = new_ring(config, signing_key, &ring);
+    if (ret < 0)
+    {
+        goto fail;
+    }
+    if (load)
+    {
+        ret = load(ring, load_arg);
+        if (ret < 0)
+        {
+            goto fail;
+        }
+    }
+    st.keys = PINT_keyring_count(ring);
+
+    /* everything checked: swap */
+    gen_mutex_lock(&trust_mutex);
+    PINT_keyring_free(keyring);       /* the global reference to old */
+    keyring = PINT_keyring_ref(ring); /* the global reference to new */
+    policy = newpol;
+    trust_generation++;
+    gen_mutex_unlock(&trust_mutex);
+
+    /* which cached entries must go */
+    w.other = ring;
+    PINT_keyring_foreach(old, walk_old, &w);
+    w.other = old;
+    PINT_keyring_foreach(ring, walk_new, &w);
+    st.revoked = w.revoked;
+    st.newly_revoked = w.newly_revoked;
+    st.removed = w.removed;
+    for (i = 0; i < w.n; i++)
+    {
+        st.purged_kids++;
+        if (purge)
+        {
+            int n = purge(w.kids[i], purge_arg);
+            if (n > 0)
+            {
+                st.purged_entries += n;
+            }
+        }
+    }
+    if (w.failed)
+    {
+        /* out of memory while listing kids: the cache hit path still
+         * re-checks revocation, so revoked kids are rejected anyway */
+        gossip_err("Security: reload: could not list every kid to purge "
+                   "from the security caches\n");
+    }
+    free(w.kids);
+    PINT_keyring_free(ring);   /* our local reference */
+    PINT_security_keyring_put(old);
+    if (stats)
+    {
+        *stats = st;
+    }
+    return 0;
+
+fail:
+    PINT_keyring_free(ring);
+    PINT_security_keyring_put(old);
+    return ret < 0 ? ret : -PVFS_EINVAL;
 }
 
 /*
