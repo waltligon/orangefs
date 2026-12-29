@@ -36,7 +36,42 @@ pub struct Config {
     pub replica_key: Option<PathBuf>,
     #[serde(default)]
     pub admin_ids: Vec<String>,
+    #[serde(default)]
+    pub audit_strict: bool,
+    /// SHA-256 fingerprints of replica certificates, hex.  CN prefixes are not used.
+    #[serde(default)]
+    pub replica_pins: Vec<String>,
+    /// SHA-256 fingerprints of admin certificates, hex.
+    #[serde(default)]
+    pub admin_pins: Vec<String>,
+    #[serde(default = "default_cluster")]
+    pub cluster_id: String,
+    #[serde(default)]
+    pub bootstrap: bool,
+    pub ldap: Option<LdapConfig>,
 }
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct LdapConfig {
+    pub url: String,
+    pub bind_dn: Option<String>,
+    pub bind_password: Option<String>,
+    pub search_root: String,
+    #[serde(default = "default_class")]
+    pub search_class: String,
+    #[serde(default = "default_attr")]
+    pub search_attr: String,
+    #[serde(default = "default_uid")]
+    pub uid_attr: String,
+    #[serde(default = "default_gid")]
+    pub gid_attr: String,
+}
+
+fn default_cluster() -> String { "ofs-key".into() }
+fn default_class() -> String { "posixAccount".into() }
+fn default_attr() -> String { "cn".into() }
+fn default_uid() -> String { "uidNumber".into() }
+fn default_gid() -> String { "gidNumber".into() }
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct Peer {

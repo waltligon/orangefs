@@ -23,7 +23,8 @@ mkcert() {
   openssl x509 -req -in "$name.csr" -CA ca.pem -CAkey ca.key -CAcreateserial -out "$name.pem" -days 2 \
     -extfile <(printf "subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth,clientAuth\n") >/dev/null 2>&1
 }
-mkcert server replica-0
+mkcert server server-a
+mkcert replica replica-0
 # server cert CN is unused for identity; clients present user certs
 mkcert writer writer-a
 mkcert reader reader-a
@@ -65,10 +66,19 @@ rate_burst = 100000
 revocation_poll_ms = 200
 quorum = 1
 admin_ids = ["admin-a"]
+bootstrap = true
+replica_id = 0
+replica_cert = "$OUT/replica.pem"
+replica_key = "$OUT/replica.key"
+replica_pins = ["PIN_REPLICA"]
+admin_pins = ["PIN_ADMIN"]
 [storage]
 kind = "standalone"
 path = "$OUT/store"
 EOF
+PINR=$(openssl x509 -in "$OUT/replica.pem" -outform DER | sha256sum | awk '{print $1}')
+PINA=$(openssl x509 -in "$OUT/admin.pem" -outform DER | sha256sum | awk '{print $1}')
+sed -i "s/PIN_REPLICA/$PINR/; s/PIN_ADMIN/$PINA/" "$OUT/keyd.toml"
 
 client_toml() {
   local cert="$1"
@@ -269,6 +279,9 @@ policy_file = "$OUT/policy.txt"
 audit_log = "$OUT/audit/audit-trove.log"
 quorum = 1
 admin_ids = ["admin-a"]
+bootstrap = true
+replica_cert = "$OUT/replica.pem"
+replica_key = "$OUT/replica.key"
 [storage]
 kind = "trove"
 socket = "$OUT/trove/keydb.sock"

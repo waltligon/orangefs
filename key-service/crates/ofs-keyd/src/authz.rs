@@ -167,6 +167,7 @@ pub struct Revocation {
     set: RwLock<HashSet<String>>,
     pub poll: Duration,
     last: RwLock<Instant>,
+    failed: std::sync::atomic::AtomicBool,
 }
 
 impl Revocation {
@@ -176,6 +177,7 @@ impl Revocation {
             set: RwLock::new(HashSet::new()),
             poll: Duration::from_millis(poll_ms.max(100)),
             last: RwLock::new(Instant::now() - Duration::from_secs(3600)),
+            failed: std::sync::atomic::AtomicBool::new(false),
         };
         let _ = r.reload();
         r
@@ -187,8 +189,14 @@ impl Revocation {
         };
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.failed.store(true, std::sync::atomic::Ordering::Release);
+                return Err("revocation file missing".into());
+            }
+            Err(e) => {
+                self.failed.store(true, std::sync::atomic::Ordering::Release);
+                return Err(e.to_string());
+            }
         };
         let mut set = HashSet::new();
         for line in text.lines() {
@@ -200,6 +208,7 @@ impl Revocation {
         }
         *self.set.write() = set;
         *self.last.write() = Instant::now();
+        self.failed.store(false, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
@@ -210,7 +219,11 @@ impl Revocation {
     }
 
     pub fn is_revoked(&self, id: &Identity) -> bool {
-        self.maybe_reload();
+        // Reload happens on a background task, never on the request path.
+        // A configured file that cannot be read fails closed.
+        if self.path.is_some() && self.failed.load(std::sync::atomic::Ordering::Acquire) {
+            return true;
+        }
         let set = self.set.read();
         if set.contains(&id.cn) {
             return true;

@@ -26,13 +26,13 @@ impl Reply {
 
 pub fn handle(svc: &Service, id: &Identity, op: Op, payload: &[u8]) -> Reply {
     if svc.revocation.is_revoked(id) {
-        let _ = svc.audit.emit(&id.cn, "revoked", 0, "-", "deny");
+        let _ = svc.audit.emit(&id.cn, "revoked", 0, "-", "-", "deny");
         return Reply::err(Status::Revoked);
     }
     if !matches!(op, Op::Health | Op::ReplicaPrepare | Op::ReplicaCommit | Op::ReplicaFetch | Op::ReplicaRepair)
         && !svc.allow_rate(&id.cn)
     {
-        let _ = svc.audit.emit(&id.cn, "rate", 0, "-", "deny");
+        let _ = svc.audit.emit(&id.cn, "rate", 0, "-", "-", "deny");
         return Reply::err(Status::RateLimited);
     }
     match op {
@@ -43,6 +43,8 @@ pub fn handle(svc: &Service, id: &Identity, op: Op, payload: &[u8]) -> Reply {
         Op::BatchUnwrap => batch_unwrap(svc, id, payload),
         Op::Rewrap => rewrap(svc, id, payload),
         Op::Rotate => rotate(svc, id, payload),
+        // Raft and policy writes are handled on the async connection path.
+        Op::SetPolicy | Op::SetRevoked => Reply::err(Status::Unavailable),
         Op::Export => export(svc, id, payload),
         Op::Restore => restore(svc, id, payload),
         Op::ReplicaPrepare => replica_prepare(svc, id, payload),
@@ -50,11 +52,12 @@ pub fn handle(svc: &Service, id: &Identity, op: Op, payload: &[u8]) -> Reply {
         Op::ReplicaFetch => replica_fetch(svc, id, payload),
         Op::ReplicaRepair => replica_repair(svc, id),
         Op::PurgeIdentity => Reply::err(Status::BadRequest),
+        Op::RaftRpc | Op::SetPolicy | Op::SetRevoked => Reply::err(Status::BadRequest),
     }
 }
 
 fn audit_or_fail(svc: &Service, id: &Identity, op: &str, fs: u32, kek: &str, result: &str) -> Option<Reply> {
-    if svc.audit.emit(&id.cn, op, fs, kek, result) {
+    if svc.audit.emit(&id.cn, op, fs, kek, "-", result) {
         None
     } else {
         Some(Reply::err(Status::AuditBackpressure))
@@ -66,10 +69,25 @@ fn parse_create(payload: &[u8]) -> Result<(u32, [u8; 16], &str), Status> {
     let fs = c.u32().map_err(|_| Status::BadRequest)?;
     let oid = c.oid().map_err(|_| Status::BadRequest)?;
     let kek = c.kek_id().map_err(|_| Status::BadRequest)?;
+    // cs and ps follow; they are bound into the wrap AAD
+    let _cs = c.u32().map_err(|_| Status::BadRequest)?;
+    let _ps = c.u32().map_err(|_| Status::BadRequest)?;
+    let _ps2 = c.u32().map_err(|_| Status::BadRequest)?;
     if c.rest() != 0 {
         return Err(Status::BadRequest);
     }
     Ok((fs, oid, kek))
+}
+
+fn parse_sizes(payload: &[u8]) -> (u32, u64) {
+    let mut c = Cursor::new(payload);
+    let _ = c.u32();
+    let _ = c.oid();
+    let _ = c.kek_id();
+    let cs = c.u32().unwrap_or(0);
+    let lo = c.u32().unwrap_or(0) as u64;
+    let hi = c.u32().unwrap_or(0) as u64;
+    (cs, lo | (hi << 32))
 }
 
 fn create_one(svc: &Service, id: &Identity, payload: &[u8]) -> Reply {
@@ -86,7 +104,8 @@ fn create_one(svc: &Service, id: &Identity, payload: &[u8]) -> Reply {
     };
     let mut dek = [0u8; 32];
     rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut dek);
-    let wrapped = match wrap_dek(&cur.kek, &dek, fs, &oid, kek_id, cur.version) {
+    let (cs, ps) = parse_sizes(payload);
+    let wrapped = match wrap_dek(&cur.kek, &dek, fs, &oid, kek_id, cur.version, cs, ps) {
         Ok(w) => w,
         Err(_) => {
             dek.zeroize();
@@ -106,7 +125,7 @@ fn create_one(svc: &Service, id: &Identity, payload: &[u8]) -> Reply {
     Reply::ok(out)
 }
 
-fn parse_unwrap(payload: &[u8]) -> Result<(u32, [u8; 16], &str, u32, &[u8]), Status> {
+fn parse_unwrap(payload: &[u8]) -> Result<(u32, [u8; 16], &str, u32, &[u8], u32, u64), Status> {
     let mut c = Cursor::new(payload);
     let fs = c.u32().map_err(|_| Status::BadRequest)?;
     let oid = c.oid().map_err(|_| Status::BadRequest)?;
@@ -114,14 +133,17 @@ fn parse_unwrap(payload: &[u8]) -> Result<(u32, [u8; 16], &str, u32, &[u8]), Sta
     let ver = c.u32().map_err(|_| Status::BadRequest)?;
     let n = c.u8().map_err(|_| Status::BadRequest)? as usize;
     let wrapped = c.take(n).map_err(|_| Status::BadRequest)?;
+    let cs = c.u32().map_err(|_| Status::BadRequest)?;
+    let lo = c.u32().map_err(|_| Status::BadRequest)? as u64;
+    let hi = c.u32().map_err(|_| Status::BadRequest)? as u64;
     if c.rest() != 0 {
         return Err(Status::BadRequest);
     }
-    Ok((fs, oid, kek, ver, wrapped))
+    Ok((fs, oid, kek, ver, wrapped, cs, lo | (hi << 32)))
 }
 
 fn unwrap_one(svc: &Service, id: &Identity, payload: &[u8]) -> Reply {
-    let (fs, oid, kek_id, ver, wrapped) = match parse_unwrap(payload) {
+    let (fs, oid, kek_id, ver, wrapped, cs, ps) = match parse_unwrap(payload) {
         Ok(v) => v,
         Err(s) => return Reply::err(s),
     };
@@ -132,7 +154,7 @@ fn unwrap_one(svc: &Service, id: &Identity, payload: &[u8]) -> Reply {
     let Some(kek) = svc.kek_at(fs, kek_id, ver) else {
         return Reply::err(Status::NotFound);
     };
-    match unwrap_dek(&kek, wrapped, fs, &oid, kek_id, ver) {
+    match unwrap_dek(&kek, wrapped, fs, &oid, kek_id, ver, cs, ps) {
         Ok(mut dek) => {
             if let Some(r) = audit_or_fail(svc, id, "unwrap", fs, kek_id, "ok") {
                 dek.zeroize();
@@ -212,7 +234,7 @@ fn batch_unwrap(svc: &Service, id: &Identity, payload: &[u8]) -> Reply {
 }
 
 fn rewrap(svc: &Service, id: &Identity, payload: &[u8]) -> Reply {
-    let (fs, oid, kek_id, ver, wrapped) = match parse_unwrap(payload) {
+    let (fs, oid, kek_id, ver, wrapped, cs, ps) = match parse_unwrap(payload) {
         Ok(v) => v,
         Err(s) => return Reply::err(s),
     };
@@ -225,11 +247,11 @@ fn rewrap(svc: &Service, id: &Identity, payload: &[u8]) -> Reply {
     let Some(cur) = svc.current_kek(fs, kek_id) else {
         return Reply::err(Status::NotFound);
     };
-    let mut dek = match unwrap_dek(&old, wrapped, fs, &oid, kek_id, ver) {
+    let mut dek = match unwrap_dek(&old, wrapped, fs, &oid, kek_id, ver, cs, ps) {
         Ok(d) => d,
         Err(_) => return Reply::err(Status::Crypto),
     };
-    let wrapped_new = match wrap_dek(&cur.kek, &dek, fs, &oid, kek_id, cur.version) {
+    let wrapped_new = match wrap_dek(&cur.kek, &dek, fs, &oid, kek_id, cur.version, cs, ps) {
         Ok(w) => w,
         Err(_) => {
             dek.zeroize();
@@ -245,6 +267,23 @@ fn rewrap(svc: &Service, id: &Identity, payload: &[u8]) -> Reply {
     out.push(WRAP_KS_LEN as u8);
     out.extend_from_slice(&wrapped_new);
     Reply::ok(out)
+}
+
+pub fn rotate_prepare(svc: &Service, id: &Identity, payload: &[u8]) -> Result<(u32, String, u32, Vec<u8>), Status> {
+    let mut c = Cursor::new(payload);
+    let fs = c.u32().map_err(|_| Status::BadRequest)?;
+    let kek_id = c.kek_id().map_err(|_| Status::BadRequest)?.to_string();
+    if !svc.admin_pins.iter().any(|p| p == &hex::encode(id.fingerprint))
+        && !svc.admin_ids.iter().any(|a| a == &id.cn)
+    {
+        return Err(Status::Denied);
+    }
+    let next = svc.current_kek(fs, &kek_id).map(|k| k.version + 1).unwrap_or(1);
+    let mut kek = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut kek);
+    let sealed = seal_record(&svc.root, KIND_KEK, fs, &kek_id, next, &kek).map_err(|_| Status::Crypto)?;
+    kek.iter_mut().for_each(|b| *b = 0);
+    Ok((fs, kek_id, next, sealed))
 }
 
 fn rotate(svc: &Service, id: &Identity, payload: &[u8]) -> Reply {

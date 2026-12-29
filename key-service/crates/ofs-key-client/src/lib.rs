@@ -126,6 +126,9 @@ impl Client {
             payload.extend_from_slice(&fs_id.to_le_bytes());
             payload.extend_from_slice(oid);
             put_kek_id(&mut payload, kek_id);
+            payload.extend_from_slice(&0u32.to_le_bytes());
+            payload.extend_from_slice(&0u32.to_le_bytes());
+            payload.extend_from_slice(&0u32.to_le_bytes());
             let body = self.rpc(Op::CreateDek, &payload)?;
             if body.len() != 4 + 32 + 1 + WRAP_KS_LEN {
                 return Err("short create response".into());
@@ -155,6 +158,9 @@ impl Client {
         payload.extend_from_slice(&version_in.to_le_bytes());
         payload.push(wrapped_in.len() as u8);
         payload.extend_from_slice(wrapped_in);
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
         let body = self.rpc(Op::Unwrap, &payload)?;
         if body.len() != 32 {
             return Err("short unwrap response".into());
@@ -183,6 +189,9 @@ impl Client {
             one.extend_from_slice(&ver.to_le_bytes());
             one.push(wrapped.len() as u8);
             one.extend_from_slice(wrapped);
+            one.extend_from_slice(&0u32.to_le_bytes());
+            one.extend_from_slice(&0u32.to_le_bytes());
+            one.extend_from_slice(&0u32.to_le_bytes());
             payload.extend_from_slice(&(one.len() as u16).to_le_bytes());
             payload.extend_from_slice(&one);
         }

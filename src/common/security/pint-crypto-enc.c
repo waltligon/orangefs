@@ -744,7 +744,8 @@ int PINT_enc_header_encode(const PINT_enc_header *hdr, char *buf,
     }
     if (hdr->wrap_kind == OFS_ENC_WRAP_KS1)
     {
-        EVP_EncodeBlock(wd, hdr->ks_wrapped, OFS_ENC_KS_WRAPPED_LEN); /* 80 */
+        /* 76 bytes is not a multiple of 3, so the encoding carries '=' padding. */
+        EVP_EncodeBlock(wd, hdr->ks_wrapped, OFS_ENC_KS_WRAPPED_LEN);
         r = snprintf(buf, buf_len, "%s;wd=%s", f, (char *) wd);
     }
     else
@@ -813,16 +814,26 @@ static char *next_field(char **pp)
 static int b64_exact(const char *s, size_t sl, unsigned char *out,
                      size_t want)
 {
-    unsigned char tmp[96];
+    unsigned char tmp[128];
     int n;
+    size_t expect = ((want + 2) / 3) * 4;
 
-    /* both fields are multiples of 3 bytes, so no '=' padding */
-    if (sl != (want / 3) * 4 || sl > 128 || want > sizeof(tmp))
+    if (sl != expect || sl > 160 || want > sizeof(tmp))
+    {
+        return -1;
+    }
+    /* Local wrap fields are multiples of 3 and have no '='.  KS wraps may pad. */
+    if (want % 3 == 0 && memchr(s, '=', sl) != NULL)
     {
         return -1;
     }
     n = EVP_DecodeBlock(tmp, (const unsigned char *) s, (int) sl);
-    if (n != (int) want)
+    if (n < (int) want)
+    {
+        return -1;
+    }
+    /* DecodeBlock counts padding bytes in its return value. */
+    if (want % 3 == 0 && n != (int) want)
     {
         return -1;
     }

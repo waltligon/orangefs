@@ -416,6 +416,52 @@ static void *conn_thread(void *arg)
         {
             do_list(fd, key, klen);
         }
+        else if (op == 4)
+        {
+            /* overwrite, used by the Raft log */
+            unsigned char packed[KEYSLOT];
+            unsigned char slot[SLOT];
+            struct dbpf_data k, v;
+            if (vlen > SLOT - 4 || pack_key(key, klen, packed) != 0)
+            {
+                reply(fd, 3, NULL, 0);
+            }
+            else
+            {
+                memset(slot, 0, sizeof(slot));
+                slot[0] = (unsigned char)vlen;
+                slot[1] = (unsigned char)(vlen >> 8);
+                slot[2] = (unsigned char)(vlen >> 16);
+                slot[3] = (unsigned char)(vlen >> 24);
+                memcpy(slot + 4, val, vlen);
+                k.data = packed;
+                k.len = KEYSLOT;
+                v.data = slot;
+                v.len = SLOT;
+                rc = dbpf_db_put(g_db, &k, &v);
+                if (rc == 0)
+                {
+                    rc = dbpf_db_sync(g_db);
+                }
+                reply(fd, rc == 0 ? 0 : 3, NULL, 0);
+            }
+        }
+        else if (op == 5)
+        {
+            unsigned char packed[KEYSLOT];
+            struct dbpf_data k;
+            if (pack_key(key, klen, packed) != 0)
+            {
+                reply(fd, 3, NULL, 0);
+            }
+            else
+            {
+                k.data = packed;
+                k.len = KEYSLOT;
+                rc = dbpf_db_del(g_db, &k);
+                reply(fd, (rc == 0 || rc == 1) ? 0 : 0, NULL, 0);
+            }
+        }
         else
         {
             reply(fd, 3, NULL, 0);

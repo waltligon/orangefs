@@ -29,6 +29,10 @@ pub trait Store: Send + Sync {
     /// different bytes, returns Exists.
     fn put_if_absent(&self, key: &[u8], value: &[u8]) -> Result<(), StoreError>;
     fn list_prefix(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StoreError>;
+    /// Overwrite.  Used for Raft log, vote and snapshots.  KEK records stay
+    /// write-if-absent.
+    fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StoreError>;
+    fn delete(&self, key: &[u8]) -> Result<(), StoreError>;
 }
 
 /* ---------------------------------------------------------- standalone */
@@ -49,6 +53,34 @@ impl DirStore {
 
     fn path_for(&self, key: &[u8]) -> PathBuf {
         self.root.join(hex::encode(key))
+    }
+
+    fn write_atomic(&self, path: &Path, value: &[u8], exclusive: bool) -> Result<(), StoreError> {
+        let mut nonce = [0u8; 8];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut nonce);
+        let tmp = self.root.join(format!(".{}.tmp", hex::encode(nonce)));
+        {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .map_err(|e| StoreError::Io(e.to_string()))?;
+            f.write_all(value)
+                .map_err(|e| StoreError::Io(e.to_string()))?;
+            f.sync_all().map_err(|e| StoreError::Io(e.to_string()))?;
+        }
+        if exclusive && path.exists() {
+            let _ = fs::remove_file(&tmp);
+            let cur = fs::read(path).map_err(|e| StoreError::Io(e.to_string()))?;
+            if cur == value {
+                return Ok(());
+            }
+            return Err(StoreError::Exists);
+        }
+        fs::rename(&tmp, path).map_err(|e| StoreError::Io(e.to_string()))?;
+        let dir = File::open(&self.root).map_err(|e| StoreError::Io(e.to_string()))?;
+        dir.sync_all().map_err(|e| StoreError::Io(e.to_string()))?;
+        Ok(())
     }
 }
 
@@ -71,23 +103,25 @@ impl Store for DirStore {
             }
             return Err(StoreError::Exists);
         }
-        let tmp = path.with_extension("tmp");
-        {
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)
-                .map_err(|e| StoreError::Io(e.to_string()))?;
-            f.write_all(value)
-                .map_err(|e| StoreError::Io(e.to_string()))?;
-            f.sync_all().map_err(|e| StoreError::Io(e.to_string()))?;
+        self.write_atomic(&path, value, true)
+    }
+
+    fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
+        let _g = self.lock.lock().unwrap();
+        self.write_atomic(&self.path_for(key), value, false)
+    }
+
+    fn delete(&self, key: &[u8]) -> Result<(), StoreError> {
+        let _g = self.lock.lock().unwrap();
+        match fs::remove_file(self.path_for(key)) {
+            Ok(()) => {
+                let dir = File::open(&self.root).map_err(|e| StoreError::Io(e.to_string()))?;
+                dir.sync_all().map_err(|e| StoreError::Io(e.to_string()))?;
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(StoreError::Io(e.to_string())),
         }
-        fs::rename(&tmp, &path).map_err(|e| StoreError::Io(e.to_string()))?;
-        // directory fsync so the rename is durable
-        if let Ok(dir) = File::open(&self.root) {
-            let _ = dir.sync_all();
-        }
-        Ok(())
     }
 
     fn list_prefix(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StoreError> {
@@ -145,7 +179,7 @@ impl TroveStore {
             .map_err(|e| StoreError::Io(e.to_string()))?;
         let status = hdr[0];
         let n = u32::from_le_bytes(hdr[1..5].try_into().unwrap()) as usize;
-        if n > 1 << 20 {
+        if n > 256 * 1024 {
             return Err(StoreError::Corrupt);
         }
         let mut val = vec![0u8; n];
@@ -183,32 +217,60 @@ impl Store for TroveStore {
         }
     }
 
-    fn list_prefix(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StoreError> {
-        let (st, val) = self.rpc(3, prefix, &[])?;
-        if st != 0 {
-            return Err(StoreError::Io(format!("keydb list status {st}")));
-        }
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i + 2 <= val.len() {
-            let klen = u16::from_le_bytes(val[i..i + 2].try_into().unwrap()) as usize;
-            i += 2;
-            if i + klen + 4 > val.len() {
-                return Err(StoreError::Corrupt);
-            }
-            let key = val[i..i + klen].to_vec();
-            i += klen;
-            let vlen = u32::from_le_bytes(val[i..i + 4].try_into().unwrap()) as usize;
-            i += 4;
-            if i + vlen > val.len() {
-                return Err(StoreError::Corrupt);
-            }
-            let value = val[i..i + vlen].to_vec();
-            i += vlen;
-            out.push((key, value));
-        }
-        Ok(out)
+    fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
+        let (st, _) = self.rpc(4, key, value)?;
+        if st == 0 { Ok(()) } else { Err(StoreError::Io(format!("keydb put {st}"))) }
     }
+    fn delete(&self, key: &[u8]) -> Result<(), StoreError> {
+        let (st, _) = self.rpc(5, key, &[])?;
+        if st == 0 { Ok(()) } else { Err(StoreError::Io(format!("keydb del {st}"))) }
+    }
+    fn list_prefix(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StoreError> {
+        let mut all = Vec::new();
+        let mut cursor = Vec::new();
+        loop {
+            let (st, val) = self.rpc(3, prefix, &cursor)?;
+            if st != 0 {
+                return Err(StoreError::Io(format!("keydb list status {st}")));
+            }
+            let (page, next) = decode_list_page(&val)?;
+            let done = next.is_empty() || page.is_empty();
+            all.extend(page);
+            if done {
+                return Ok(all);
+            }
+            cursor = next;
+        }
+    }
+}
+
+fn decode_list_page(val: &[u8]) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>), StoreError> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut last = Vec::new();
+    while i + 2 <= val.len() {
+        let klen = u16::from_le_bytes(val[i..i + 2].try_into().unwrap()) as usize;
+        i += 2;
+        if i + klen + 4 > val.len() {
+            return Err(StoreError::Corrupt);
+        }
+        let key = val[i..i + klen].to_vec();
+        i += klen;
+        let vlen = u32::from_le_bytes(val[i..i + 4].try_into().unwrap()) as usize;
+        i += 4;
+        if i + vlen > val.len() {
+            return Err(StoreError::Corrupt);
+        }
+        let value = val[i..i + vlen].to_vec();
+        i += vlen;
+        last = key.clone();
+        out.push((key, value));
+    }
+    // A short page means the helper has no more records.
+    if out.len() < 64 {
+        last.clear();
+    }
+    Ok((out, last))
 }
 
 /// In-memory store for unit tests.
@@ -253,5 +315,13 @@ impl Store for MemStore {
             .filter(|(k, _)| k.starts_with(prefix))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect())
+    }
+    fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
+        self.map.lock().unwrap().insert(key.to_vec(), value.to_vec());
+        Ok(())
+    }
+    fn delete(&self, key: &[u8]) -> Result<(), StoreError> {
+        self.map.lock().unwrap().remove(key);
+        Ok(())
     }
 }

@@ -1,6 +1,21 @@
 # OrangeFS key service (v1 prototype)
 
-Status: working prototype on branch `cursor/key-service-prototype-2963`, targeting `2.11-staging`. This document separates what is built from what is planned.
+Status: revised prototype on branch `cursor/key-service-prototype-2963`, targeting `2.11-staging`. An independent review of `024d6eb` found the quorum and audit paths incorrect. This revision replaces those paths. Built and planned work are marked separately.
+
+## Review fixes in this revision
+
+Verified and changed:
+
+- Rotation no longer installs a KEK before a quorum commit. Control-plane changes go through openraft 0.9.21. A version is published to the in-memory table only when Raft applies a committed entry. Peer RPCs time out after 2 seconds and do not run on the unwrap path.
+- A three-node test rotated with all nodes up, unwrapped on a second replica, rotated with one node down, and failed the rotate when two nodes were down. Concurrent rotates produced one success and one failure.
+- Audit default mode writes and flushes to the OS before the response. A create and unwrap were present in the audit file immediately after the calls returned. Strict mode, which waits for `fdatasync`, is configurable with `audit_strict = true` and was not separately benchmarked.
+- Replica Raft RPCs require a pinned certificate fingerprint. A CN prefix is not enough.
+- Accept errors no longer stop the process. Connections have a 30 s idle timeout and a 1 hour lifetime. The frame limit is 64 KiB.
+- Wrap format is now salt plus nonce, with a per-wrap HKDF subkey, length-prefixed AAD, and chunk size plus plaintext size in the AAD. This breaks the previous prototype wrap format.
+- DirStore uses a unique temporary name and checks directory fsync errors.
+- The dbpf helper gained overwrite and delete for the Raft log. It is still a helper, not a database inside pvfs2-server.
+
+Still not done in this revision: LDAP lookup, client pipelining and coalescing, TLS resumption measurement, paginated LIST in the helper, KS1-required client policy, C ABI size binding (the C path currently binds cs=0 and ps=0), kill-the-proposer fault injection, slapd test, and the expanded benchmark matrix.
 
 ## 1. Goals
 
@@ -166,6 +181,8 @@ VM: 4 vCPU Intel Xeon, x86_64, 16 GiB RAM reported, Ubuntu 24.04, KVM. Server an
 
 | Workload | Rate | p50 | p99 | p99.9 |
 | --- | --- | --- | --- | --- |
+The numbers below are from the first prototype and are superseded for the audit path. After audit writes before the response, a 10 s run on this 4-core VM measured single unwrap concurrency 1 at 16219/s, p99 88 us, and batch-32 concurrency 4 at 142573 DEK/s, p99 1501 us. The 20000/s unwrap target is no longer met once each response waits for the audit write. The earlier table is retained as the pre-durability measurement.
+
 | Single unwrap, concurrency 1 | 23232/s | 44 us | 70 us | 109 us |
 | Single unwrap, concurrency 8 | 77504/s | 99 us | 238 us | 2573 us |
 | Batch unwrap, concurrency 4, batch 32 | 554336 DEK/s | 207 us | 588 us | 917 us |

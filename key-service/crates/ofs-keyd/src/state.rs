@@ -38,7 +38,7 @@ pub struct Service {
     pub store: Arc<dyn Store>,
     pub unseal: Arc<dyn Unseal>,
     pub root: [u8; 32],
-    pub keys: ArcSwap<KeyTable>,
+    pub keys: Arc<ArcSwap<KeyTable>>,
     pub authz: Arc<dyn Authorizer>,
     pub ids: Arc<IdentityMap>,
     pub revocation: Arc<Revocation>,
@@ -54,6 +54,12 @@ pub struct Service {
     pub fs_hint: u32,
     pub inflight: AtomicU64,
     pub unwraps: AtomicU64,
+    pub raft: tokio::sync::OnceCell<openraft::Raft<crate::consensus::TypeConfig>>,
+    pub replica_pins: Vec<String>,
+    pub admin_pins: Vec<String>,
+    pub cluster_id: String,
+    pub policy_text: Arc<arc_swap::ArcSwap<String>>,
+    pub revoked_set: Arc<arc_swap::ArcSwap<std::collections::BTreeSet<String>>>,
 }
 
 impl Service {

@@ -9,7 +9,8 @@ use std::fmt;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub const PROTO_VERSION: u8 = 1;
-pub const MAX_FRAME: usize = 1 << 20;
+/// A 256-item batch is well under 64 KiB.  Larger frames are rejected.
+pub const MAX_FRAME: usize = 64 * 1024;
 pub const DEK_LEN: usize = 32;
 pub const KEK_LEN: usize = 32;
 pub const NONCE_LEN: usize = 12;
@@ -17,7 +18,9 @@ pub const TAG_LEN: usize = 16;
 pub const OID_LEN: usize = 16;
 pub const KEK_ID_MAX: usize = 64;
 pub const WRAP_LOCAL_LEN: usize = DEK_LEN + TAG_LEN; // 48
-pub const WRAP_KS_LEN: usize = NONCE_LEN + DEK_LEN + TAG_LEN; // 60
+/// salt[16] || nonce[12] || ciphertext[32] || tag[16]
+pub const WRAP_SALT_LEN: usize = 16;
+pub const WRAP_KS_LEN: usize = WRAP_SALT_LEN + NONCE_LEN + DEK_LEN + TAG_LEN; // 76
 pub const HDR_MAX: usize = 512;
 
 pub const WRAP_LABEL: &[u8] = b"OFS-KEY-WRAP-v1";
@@ -41,6 +44,9 @@ pub enum Op {
     ReplicaFetch = 22,
     ReplicaRepair = 23,
     PurgeIdentity = 24,
+    RaftRpc = 30,
+    SetPolicy = 31,
+    SetRevoked = 32,
 }
 
 impl Op {
@@ -60,6 +66,9 @@ impl Op {
             22 => Self::ReplicaFetch,
             23 => Self::ReplicaRepair,
             24 => Self::PurgeIdentity,
+            30 => Self::RaftRpc,
+            31 => Self::SetPolicy,
+            32 => Self::SetRevoked,
             _ => return None,
         })
     }
@@ -142,18 +151,42 @@ pub fn oid_from_handle(fs_id: u32, handle: u64) -> [u8; OID_LEN] {
     oid
 }
 
-/// AAD for a service-wrapped DEK: label || fs_id_le || oid || kek_id || version_le
-pub fn wrap_aad(fs_id: u32, oid: &[u8; OID_LEN], kek_id: &str, version: u32) -> Vec<u8> {
-    let mut a = Vec::with_capacity(WRAP_LABEL.len() + 4 + OID_LEN + kek_id.len() + 4);
-    a.extend_from_slice(WRAP_LABEL);
+fn put_lp(a: &mut Vec<u8>, field: &[u8]) {
+    a.push(field.len() as u8);
+    a.extend_from_slice(field);
+}
+
+/// Length-prefixed AAD.  Every variable field carries its length so the
+/// encoding stays unambiguous if another field is added later.
+pub fn wrap_aad(
+    fs_id: u32,
+    oid: &[u8; OID_LEN],
+    kek_id: &str,
+    version: u32,
+    chunk_size: u32,
+    plaintext_size: u64,
+) -> Vec<u8> {
+    let mut a = Vec::with_capacity(64 + kek_id.len());
+    put_lp(&mut a, WRAP_LABEL);
     a.extend_from_slice(&fs_id.to_le_bytes());
     a.extend_from_slice(oid);
-    a.extend_from_slice(kek_id.as_bytes());
+    put_lp(&mut a, kek_id.as_bytes());
     a.extend_from_slice(&version.to_le_bytes());
+    a.extend_from_slice(&chunk_size.to_le_bytes());
+    a.extend_from_slice(&plaintext_size.to_le_bytes());
     a
 }
 
-/// Wrap a DEK.  Output is nonce || ciphertext || tag (60 bytes).
+fn wrap_subkey(kek: &[u8; KEK_LEN], salt: &[u8; WRAP_SALT_LEN]) -> Result<[u8; 32], ProtoError> {
+    let hk = hkdf::Hkdf::<Sha256>::new(Some(salt), kek);
+    let mut out = [0u8; 32];
+    hk.expand(b"OFS-KEY-WRAP-v2", &mut out)
+        .map_err(|_| ProtoError::Crypto)?;
+    Ok(out)
+}
+
+/// Wrap a DEK under a per-wrap subkey derived from the KEK and a fresh salt.
+/// The random salt removes the 2^32 birthday bound on a shared KEK.
 pub fn wrap_dek(
     kek: &[u8; KEK_LEN],
     dek: &[u8; DEK_LEN],
@@ -161,11 +194,17 @@ pub fn wrap_dek(
     oid: &[u8; OID_LEN],
     kek_id: &str,
     version: u32,
+    chunk_size: u32,
+    plaintext_size: u64,
 ) -> Result<[u8; WRAP_KS_LEN], ProtoError> {
-    let cipher = Aes256Gcm::new_from_slice(kek).map_err(|_| ProtoError::Crypto)?;
+    let mut salt = [0u8; WRAP_SALT_LEN];
+    rand::thread_rng().fill_bytes(&mut salt);
+    let mut sub = wrap_subkey(kek, &salt)?;
+    let cipher = Aes256Gcm::new_from_slice(&sub).map_err(|_| ProtoError::Crypto)?;
+    sub.zeroize();
     let mut nonce = [0u8; NONCE_LEN];
     rand::thread_rng().fill_bytes(&mut nonce);
-    let aad = wrap_aad(fs_id, oid, kek_id, version);
+    let aad = wrap_aad(fs_id, oid, kek_id, version, chunk_size, plaintext_size);
     let ct = cipher
         .encrypt(
             Nonce::from_slice(&nonce),
@@ -179,8 +218,9 @@ pub fn wrap_dek(
         return Err(ProtoError::Crypto);
     }
     let mut out = [0u8; WRAP_KS_LEN];
-    out[..NONCE_LEN].copy_from_slice(&nonce);
-    out[NONCE_LEN..].copy_from_slice(&ct);
+    out[..WRAP_SALT_LEN].copy_from_slice(&salt);
+    out[WRAP_SALT_LEN..WRAP_SALT_LEN + NONCE_LEN].copy_from_slice(&nonce);
+    out[WRAP_SALT_LEN + NONCE_LEN..].copy_from_slice(&ct);
     Ok(out)
 }
 
@@ -191,17 +231,24 @@ pub fn unwrap_dek(
     oid: &[u8; OID_LEN],
     kek_id: &str,
     version: u32,
+    chunk_size: u32,
+    plaintext_size: u64,
 ) -> Result<[u8; DEK_LEN], ProtoError> {
     if wrapped.len() != WRAP_KS_LEN {
         return Err(ProtoError::Crypto);
     }
-    let cipher = Aes256Gcm::new_from_slice(kek).map_err(|_| ProtoError::Crypto)?;
-    let aad = wrap_aad(fs_id, oid, kek_id, version);
+    let mut salt = [0u8; WRAP_SALT_LEN];
+    salt.copy_from_slice(&wrapped[..WRAP_SALT_LEN]);
+    let mut sub = wrap_subkey(kek, &salt)?;
+    let cipher = Aes256Gcm::new_from_slice(&sub).map_err(|_| ProtoError::Crypto)?;
+    sub.zeroize();
+    let aad = wrap_aad(fs_id, oid, kek_id, version, chunk_size, plaintext_size);
+    let nonce_at = WRAP_SALT_LEN;
     let pt = cipher
         .decrypt(
-            Nonce::from_slice(&wrapped[..NONCE_LEN]),
+            Nonce::from_slice(&wrapped[nonce_at..nonce_at + NONCE_LEN]),
             Payload {
-                msg: &wrapped[NONCE_LEN..],
+                msg: &wrapped[nonce_at + NONCE_LEN..],
                 aad: &aad,
             },
         )
@@ -268,11 +315,11 @@ pub fn unseal_record(
 }
 
 fn seal_aad(kind: u8, fs_id: u32, key_id: &str, version: u32) -> Vec<u8> {
-    let mut a = Vec::with_capacity(SEAL_LABEL.len() + 1 + 4 + key_id.len() + 4);
-    a.extend_from_slice(SEAL_LABEL);
+    let mut a = Vec::with_capacity(SEAL_LABEL.len() + 16 + key_id.len());
+    put_lp(&mut a, SEAL_LABEL);
     a.push(kind);
     a.extend_from_slice(&fs_id.to_le_bytes());
-    a.extend_from_slice(key_id.as_bytes());
+    put_lp(&mut a, key_id.as_bytes());
     a.extend_from_slice(&version.to_le_bytes());
     a
 }
@@ -432,12 +479,32 @@ pub fn b64_encode(data: &[u8]) -> String {
         out.push(B64[(n & 63) as usize] as char);
         i += 3;
     }
+    let rem = data.len() - i;
+    if rem == 1 {
+        let n = (data[i] as u32) << 16;
+        out.push(B64[((n >> 18) & 63) as usize] as char);
+        out.push(B64[((n >> 12) & 63) as usize] as char);
+        out.push('=');
+        out.push('=');
+    } else if rem == 2 {
+        let n = ((data[i] as u32) << 16) | ((data[i + 1] as u32) << 8);
+        out.push(B64[((n >> 18) & 63) as usize] as char);
+        out.push(B64[((n >> 12) & 63) as usize] as char);
+        out.push(B64[((n >> 6) & 63) as usize] as char);
+        out.push('=');
+    }
     out
 }
 
 pub fn b64_decode_exact(s: &str, want: usize) -> Option<Vec<u8>> {
-    if want % 3 != 0 || s.len() != (want / 3) * 4 {
+    let expect = (want + 2) / 3 * 4;
+    if s.len() != expect {
         return None;
+    }
+    if want % 3 == 0 {
+        // fall through to the unpadded decoder below after stripping nothing
+    } else {
+        return b64_decode_padded(s, want);
     }
     let mut out = Vec::with_capacity(want);
     let bytes = s.as_bytes();
@@ -458,6 +525,46 @@ pub fn b64_decode_exact(s: &str, want: usize) -> Option<Vec<u8>> {
         out.push((n >> 16) as u8);
         out.push((n >> 8) as u8);
         out.push(n as u8);
+        i += 4;
+    }
+    if out.len() != want {
+        return None;
+    }
+    Some(out)
+}
+
+fn b64_val(c: u8) -> Option<u32> {
+    Some(match c {
+        b'A'..=b'Z' => (c - b'A') as u32,
+        b'a'..=b'z' => (c - b'a' + 26) as u32,
+        b'0'..=b'9' => (c - b'0' + 52) as u32,
+        b'+' => 62,
+        b'/' => 63,
+        _ => return None,
+    })
+}
+
+fn b64_decode_padded(s: &str, want: usize) -> Option<Vec<u8>> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(want);
+    let mut i = 0;
+    while i < bytes.len() {
+        let pad = bytes[i + 2] == b'=' || bytes[i + 3] == b'=';
+        let a = b64_val(bytes[i])?;
+        let b = b64_val(bytes[i + 1])?;
+        let c = if bytes[i + 2] == b'=' { 0 } else { b64_val(bytes[i + 2])? };
+        let d = if bytes[i + 3] == b'=' { 0 } else { b64_val(bytes[i + 3])? };
+        let n = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push((n >> 16) as u8);
+        if bytes[i + 2] != b'=' {
+            out.push((n >> 8) as u8);
+        }
+        if bytes[i + 3] != b'=' {
+            out.push(n as u8);
+        }
+        if pad && i + 4 != bytes.len() {
+            return None;
+        }
         i += 4;
     }
     if out.len() != want {
@@ -560,18 +667,20 @@ mod tests {
         let kek = [7u8; 32];
         let dek = [9u8; 32];
         let oid = oid_from_handle(1, 42);
-        let w = wrap_dek(&kek, &dek, 1, &oid, "org/a", 3).unwrap();
-        let got = unwrap_dek(&kek, &w, 1, &oid, "org/a", 3).unwrap();
+        let w = wrap_dek(&kek, &dek, 1, &oid, "org/a", 3, 65520, 100).unwrap();
+        let got = unwrap_dek(&kek, &w, 1, &oid, "org/a", 3, 65520, 100).unwrap();
         assert_eq!(got, dek);
-        assert!(unwrap_dek(&kek, &w, 2, &oid, "org/a", 3).is_err());
+        assert!(unwrap_dek(&kek, &w, 2, &oid, "org/a", 3, 65520, 100).is_err());
         let mut oid2 = oid;
         oid2[0] ^= 1;
-        assert!(unwrap_dek(&kek, &w, 1, &oid2, "org/a", 3).is_err());
-        assert!(unwrap_dek(&kek, &w, 1, &oid, "org/b", 3).is_err());
-        assert!(unwrap_dek(&kek, &w, 1, &oid, "org/a", 4).is_err());
+        assert!(unwrap_dek(&kek, &w, 1, &oid2, "org/a", 3, 65520, 100).is_err());
+        assert!(unwrap_dek(&kek, &w, 1, &oid, "org/b", 3, 65520, 100).is_err());
+        assert!(unwrap_dek(&kek, &w, 1, &oid, "org/a", 4, 65520, 100).is_err());
+        assert!(unwrap_dek(&kek, &w, 1, &oid, "org/a", 3, 65521, 100).is_err());
+        assert!(unwrap_dek(&kek, &w, 1, &oid, "org/a", 3, 65520, 101).is_err());
         let mut tampered = w;
         tampered[20] ^= 1;
-        assert!(unwrap_dek(&kek, &tampered, 1, &oid, "org/a", 3).is_err());
+        assert!(unwrap_dek(&kek, &tampered, 1, &oid, "org/a", 3, 65520, 100).is_err());
     }
 
     #[test]

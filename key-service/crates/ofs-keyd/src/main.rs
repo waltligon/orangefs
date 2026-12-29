@@ -1,3 +1,4 @@
+mod consensus;
 mod audit;
 mod authz;
 mod config;
@@ -10,7 +11,7 @@ mod unseal;
 use authz::{GroupAuthorizer, IdentityMap, Revocation};
 use clap::Parser;
 use config::{Config, StorageConfig};
-use handler::handle;
+use handler::{handle, Reply};
 use ofs_key_proto::*;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
@@ -79,8 +80,8 @@ fn build_server_tls(cfg: &Config) -> Result<Arc<ServerConfig>, String> {
 
 fn build_replica_tls(cfg: &Config) -> Result<Arc<rustls::ClientConfig>, String> {
     let roots = roots_from(&cfg.client_ca)?;
-    let cert = cfg.replica_cert.as_ref().unwrap_or(&cfg.cert);
-    let key = cfg.replica_key.as_ref().unwrap_or(&cfg.key);
+    let cert = cfg.replica_cert.as_ref().ok_or("replica_cert is required")?;
+    let key = cfg.replica_key.as_ref().ok_or("replica_key is required")?;
     let mut cc = rustls::ClientConfig::builder()
         .with_root_certificates(roots)
         .with_client_auth_cert(load_certs(cert)?, load_key(key)?)
@@ -129,11 +130,19 @@ async fn run(args: Args) -> Result<(), String> {
         cfg.revocation_file.clone(),
         cfg.revocation_poll_ms,
     ));
-    let audit = audit::Audit::start(&cfg.audit_log, cfg.audit_queue)?;
-    let replica_tls = if cfg.peers.is_empty() {
-        None
+    if cfg.revocation_file.is_some() {
+        revocation.reload().map_err(|e| format!("revocation: {e}"))?;
+    }
+    let mode = if cfg.audit_strict {
+        audit::AuditMode::Strict
     } else {
+        audit::AuditMode::Default
+    };
+    let audit = audit::Audit::start(&cfg.audit_log, cfg.audit_queue, mode)?;
+    let replica_tls = if cfg.replica_cert.is_some() {
         Some(build_replica_tls(&cfg)?)
+    } else {
+        None
     };
     let nshards = 64;
     let mut rates = Vec::with_capacity(nshards);
@@ -144,7 +153,7 @@ async fn run(args: Args) -> Result<(), String> {
         store,
         unseal: Arc::new(unseal),
         root,
-        keys: arc_swap::ArcSwap::from_pointee(KeyTable::default()),
+        keys: Arc::new(arc_swap::ArcSwap::from_pointee(KeyTable::default())),
         authz,
         ids,
         revocation,
@@ -160,8 +169,53 @@ async fn run(args: Args) -> Result<(), String> {
         fs_hint,
         inflight: std::sync::atomic::AtomicU64::new(0),
         unwraps: std::sync::atomic::AtomicU64::new(0),
+        raft: tokio::sync::OnceCell::new(),
+        replica_pins: cfg.replica_pins.clone(),
+        admin_pins: cfg.admin_pins.clone(),
+        cluster_id: cfg.cluster_id.clone(),
+        policy_text: Arc::new(arc_swap::ArcSwap::from_pointee(
+            std::fs::read_to_string(&cfg.policy_file).unwrap_or_default(),
+        )),
+        revoked_set: Arc::new(arc_swap::ArcSwap::from_pointee(std::collections::BTreeSet::new())),
     });
-    svc.load_keys_from_store()?;
+
+    let mut peers = std::collections::BTreeMap::new();
+    peers.insert(cfg.replica_id as u64, cfg.listen.clone());
+    for p in &cfg.peers {
+        peers.insert(p.id as u64, p.addr.clone());
+    }
+    let net = consensus::Network {
+        peers: peers.clone(),
+        tls: build_replica_tls(&cfg)?,
+        server_name: "localhost".into(),
+    };
+    let log = consensus::StoreLog::new(
+        svc.store.clone(),
+        svc.root,
+        // keys ArcSwap is inside Service; StoreLog needs its own handle.
+        // publish() writes through the ArcSwap we pass here, so share it.
+        svc.keys.clone(),
+        svc.policy_text.clone(),
+        svc.revoked_set.clone(),
+    );
+    log.verify_records()?;
+    if let Ok(rows) = svc.store.list_prefix(&[ofs_key_proto::KIND_KEK]) {
+        for (k, sealed) in rows {
+            if let Ok((fs, kek, ver)) = state::parse_record_key(&k) {
+                ofs_key_proto::unseal_record(&svc.root, ofs_key_proto::KIND_KEK, fs, &kek, ver, &sealed)
+                    .map_err(|_| format!("tampered record {kek} v{ver}"))?;
+            }
+        }
+    }
+    let raft = consensus::start_raft(cfg.replica_id as u64, log, net).await?;
+    if cfg.bootstrap {
+        let mut members = std::collections::BTreeMap::new();
+        for (id, addr) in &peers {
+            members.insert(*id, openraft::BasicNode { addr: addr.clone() });
+        }
+        let _ = raft.initialize(members).await;
+    }
+    svc.raft.set(raft).map_err(|_| "raft already set".to_string())?;
 
     let tls = build_server_tls(&cfg)?;
     let acceptor = TlsAcceptor::from(tls);
@@ -169,6 +223,14 @@ async fn run(args: Args) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     eprintln!("ofs-keyd: listening on {}", cfg.listen);
+    let rev = svc.revocation.clone();
+    let poll = cfg.revocation_poll_ms;
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(poll.max(100))).await;
+            let _ = rev.reload();
+        }
+    });
 
     // SIGHUP reloads identity map, policy is re-read only on restart in v1
     // except revocation which is polled.
@@ -180,11 +242,19 @@ async fn run(args: Args) -> Result<(), String> {
             hup.recv().await;
             let _ = svc_hup.ids.reload();
             let _ = svc_hup.revocation.reload();
+            let _ = svc_hup.authz;
         }
     });
 
     loop {
-        let (tcp, _) = listener.accept().await.map_err(|e| e.to_string())?;
+        let (tcp, _) = match listener.accept().await {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("ofs-keyd: accept: {e}");
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                continue;
+            }
+        };
         let _ = tcp.set_nodelay(true);
         let acceptor = acceptor.clone();
         let svc = svc.clone();
@@ -212,21 +282,42 @@ async fn serve_conn(
     let der = certs
         .first()
         .ok_or_else(|| "empty cert chain".to_string())?;
-    let cn = cn_from_cert(der.as_ref()).ok_or_else(|| "cert has no CN".to_string())?;
+    let cn = cn_from_cert(der.as_ref()).unwrap_or_default();
     let fp = fingerprint(der.as_ref());
-    let identity = svc
-        .identity_from_cn(&cn, fp)
-        .ok_or_else(|| format!("unmapped identity {cn}"))?;
+    let fp_hex = hex::encode(fp);
+    let is_replica = svc.replica_pins.iter().any(|p| p == &fp_hex);
+    let identity = if is_replica {
+        authz::Identity {
+            cn: cn.clone(),
+            uid: 0,
+            groups: vec![],
+            fingerprint: fp,
+        }
+    } else {
+        svc.identity_from_cn(&cn, fp)
+            .ok_or_else(|| format!("unmapped identity {cn}"))?
+    };
 
     let (mut rd, mut wr) = tokio::io::split(tls);
     let mut buf = Vec::with_capacity(8192);
     let mut tmp = [0u8; 8192];
+    let started = std::time::Instant::now();
     loop {
-        let n = rd.read(&mut tmp).await.map_err(|e| e.to_string())?;
+        if started.elapsed() > std::time::Duration::from_secs(3600) {
+            return Err("connection lifetime exceeded".into());
+        }
+        let n = match tokio::time::timeout(std::time::Duration::from_secs(30), rd.read(&mut tmp)).await {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => return Err(e.to_string()),
+            Err(_) => return Err("idle timeout".into()),
+        };
         if n == 0 {
             return Ok(());
         }
         buf.extend_from_slice(&tmp[..n]);
+        if buf.len() > MAX_FRAME + 4 {
+            return Err("frame too large".into());
+        }
         loop {
             match parse_frame(&buf) {
                 Ok(None) => break,
@@ -235,7 +326,15 @@ async fn serve_conn(
                     let req_id = frame.req_id;
                     let payload = frame.payload.to_vec();
                     buf.drain(..used);
-                    let reply = handle(&svc, &identity, op, &payload);
+                    let reply = if is_replica && op == Op::RaftRpc {
+                        raft_reply(&svc, &payload).await
+                    } else if is_replica {
+                        handler::Reply { status: Status::Denied, payload: vec![] }
+                    } else if op == Op::Rotate {
+                        rotate_reply(&svc, &identity, &payload).await
+                    } else {
+                        handle(&svc, &identity, op, &payload)
+                    };
                     let out = encode_response(req_id, reply.status, &reply.payload);
                     wr.write_all(&out).await.map_err(|e| e.to_string())?;
                 }
@@ -243,4 +342,67 @@ async fn serve_conn(
             }
         }
     }
+}
+
+async fn rotate_reply(svc: &Service, id: &authz::Identity, payload: &[u8]) -> handler::Reply {
+    let (fs, kek, ver, sealed) = match handler::rotate_prepare(svc, id, payload) {
+        Ok(v) => v,
+        Err(s) => return handler::Reply { status: s, payload: vec![] },
+    };
+    let Some(raft) = svc.raft.get() else {
+        return handler::Reply { status: Status::Unavailable, payload: vec![] };
+    };
+    let req = consensus::Request::Rotate { fs, kek_id: kek, version: ver, sealed };
+    match consensus::propose(raft, req).await {
+        Ok(()) => handler::Reply { status: Status::Ok, payload: ver.to_le_bytes().to_vec() },
+        Err(_) => handler::Reply { status: Status::Unavailable, payload: vec![] },
+    }
+}
+
+async fn raft_reply(svc: &Service, payload: &[u8]) -> handler::Reply {
+    if payload.is_empty() {
+        return handler::Reply { status: Status::BadRequest, payload: vec![] };
+    }
+    let n = payload[0] as usize;
+    if payload.len() < 1 + n {
+        return handler::Reply { status: Status::BadRequest, payload: vec![] };
+    }
+    let kind = std::str::from_utf8(&payload[1..1 + n]).unwrap_or("");
+    let body = &payload[1 + n..];
+    let Some(raft) = svc.raft.get() else {
+        return handler::Reply { status: Status::Unavailable, payload: vec![] };
+    };
+    let out = match kind {
+        "append" => {
+            let req = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(_) => return handler::Reply { status: Status::BadRequest, payload: vec![] },
+            };
+            serde_json::to_vec(&raft.append_entries(req).await.unwrap_or_else(|_| {
+                openraft::raft::AppendEntriesResponse::Conflict
+            })).unwrap_or_default()
+        }
+        "vote" => {
+            let req = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(_) => return handler::Reply { status: Status::BadRequest, payload: vec![] },
+            };
+            match raft.vote(req).await {
+                Ok(r) => serde_json::to_vec(&r).unwrap_or_default(),
+                Err(_) => return handler::Reply { status: Status::Unavailable, payload: vec![] },
+            }
+        }
+        "snap" => {
+            let req = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(_) => return handler::Reply { status: Status::BadRequest, payload: vec![] },
+            };
+            match raft.install_snapshot(req).await {
+                Ok(r) => serde_json::to_vec(&r).unwrap_or_default(),
+                Err(_) => return handler::Reply { status: Status::Unavailable, payload: vec![] },
+            }
+        }
+        _ => return handler::Reply { status: Status::BadRequest, payload: vec![] },
+    };
+    handler::Reply { status: Status::Ok, payload: out }
 }

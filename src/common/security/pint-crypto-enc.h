@@ -79,7 +79,7 @@ extern "C" {
 #define OFS_ENC_KEK_ID_MAX      64u
 #define OFS_ENC_WRAPPED_LEN     (OFS_ENC_DEK_LEN + OFS_ENC_TAG_LEN)
 /* KS1 service wrap: 12-byte nonce || 32-byte ciphertext || 16-byte tag */
-#define OFS_ENC_KS_WRAPPED_LEN  (OFS_ENC_NONCE_LEN + OFS_ENC_DEK_LEN + OFS_ENC_TAG_LEN)
+#define OFS_ENC_KS_WRAPPED_LEN  (16u + OFS_ENC_NONCE_LEN + OFS_ENC_DEK_LEN + OFS_ENC_TAG_LEN)
 #define OFS_ENC_WRAP_LOCAL      0
 #define OFS_ENC_WRAP_KS1        1
 /* largest encoded header (well under the 8192-byte xattr limit) */

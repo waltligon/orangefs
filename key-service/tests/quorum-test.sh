@@ -18,6 +18,7 @@ mkcert() {
 }
 mkcert admin admin-a
 mkcert writer writer-a
+# pins filled after all replica certs exist
 head -c 32 /dev/urandom > root.key; chmod 600 root.key
 cat > ids.map << EOF
 admin-a 1 1
@@ -30,6 +31,14 @@ echo "7 org/data readers=2 writers=2" > policy.txt
 
 for i in 0 1 2; do
   mkcert "replica-$i" "replica-$i"
+done
+PINS=""
+for i in 0 1 2; do
+  h=$(openssl x509 -in "replica-$i.pem" -outform DER | sha256sum | awk '{print $1}')
+  PINS="$PINS\"$h\","
+done
+PINS="[${PINS%,}]"
+for i in 0 1 2; do
   mkdir -p "store$i"
   port=$((19500+i))
   peers=""
@@ -54,6 +63,8 @@ replica_id = $i
 admin_ids = ["admin-a"]
 replica_cert = "$OUT/replica-$i.pem"
 replica_key = "$OUT/replica-$i.key"
+replica_pins = $PINS
+bootstrap = $([ "$i" = 0 ] && echo true || echo false)
 $peers
 [storage]
 kind = "standalone"
@@ -62,7 +73,7 @@ EOF
   "$BIN/ofs-keyd" --config "$OUT/keyd$i.toml" >"log$i" 2>&1 &
   echo $! > "pid$i"
 done
-sleep 0.5
+sleep 2
 
 client() {
   local cert=$1 port=$2
@@ -79,6 +90,7 @@ client admin 19500
 client writer 19500
 client writer 19501
 client writer 19502
+sleep 2
 
 if "$BIN/ofs-key-cli" --config admin.19500.toml rotate --fs 7 --kek org/data | grep -q version; then
   ok "quorum rotate with 3 up"

@@ -9,5 +9,7 @@ publish.workspace = true
 aes-gcm.workspace = true
 rand.workspace = true
 sha2.workspace = true
+hkdf = "=0.12.4"
+hmac = "=0.12.1"
 zeroize.workspace = true
 thiserror.workspace = true

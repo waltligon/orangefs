@@ -96,6 +96,9 @@ async fn main() {
             p.extend_from_slice(&fs.to_le_bytes());
             p.extend_from_slice(&oid);
             put_kek_id(&mut p, &kek);
+            p.extend_from_slice(&0u32.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes());
             let body = match rpc(&cfg, Op::CreateDek, &p).await {
                 Ok(b) => b,
                 Err(e) => { eprintln!("create: {e}"); std::process::exit(1); }
@@ -113,6 +116,9 @@ async fn main() {
             p.extend_from_slice(&version.to_le_bytes());
             p.push(wrapped.len() as u8);
             p.extend_from_slice(&wrapped);
+            p.extend_from_slice(&0u32.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes());
             match rpc(&cfg, Op::Unwrap, &p).await {
                 Ok(_) => println!("unwrap ok"),
                 Err(e) => {
@@ -131,6 +137,9 @@ async fn main() {
             p.extend_from_slice(&version.to_le_bytes());
             p.push(wrapped.len() as u8);
             p.extend_from_slice(&wrapped);
+            p.extend_from_slice(&0u32.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes());
             let b = match rpc(&cfg, Op::Rewrap, &p).await {
                 Ok(b) => b,
                 Err(e) => { eprintln!("rewrap: {e}"); std::process::exit(1); }
