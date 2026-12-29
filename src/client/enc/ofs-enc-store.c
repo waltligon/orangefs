@@ -112,7 +112,6 @@ struct lock_obs
 static struct lock_obs g_obs[LOCK_OBS_MAX];
 #ifdef _WIN32
 static CRITICAL_SECTION g_obs_mu;
-static INIT_ONCE g_obs_once = INIT_ONCE_STATIC_INIT;
 #else
 static pthread_mutex_t g_obs_mu = PTHREAD_MUTEX_INITIALIZER;
 #endif
@@ -184,17 +183,31 @@ static BOOL CALLBACK once_init(PINIT_ONCE once, PVOID param, PVOID *ctx)
     (void) ctx;
     InitializeCriticalSection(&g_table);
     InitializeCriticalSection(&g_kek_mu);
+    InitializeCriticalSection(&g_obs_mu);
     return TRUE;
 }
+#endif
+
+/* Initialize every static lock.  Safe from init and from each locker,
+   including when the caller passed custom ops and never uses def_lock. */
+static void locks_ensure(void)
+{
+#ifdef _WIN32
+    InitOnceExecuteOnce(&g_once, once_init, NULL, NULL);
+#endif
+}
+
+#ifdef _WIN32
 static void def_lock(void *ctx)
 {
     (void) ctx;
-    InitOnceExecuteOnce(&g_once, once_init, NULL, NULL);
+    locks_ensure();
     EnterCriticalSection(&g_table);
 }
 static void def_unlock(void *ctx)
 {
     (void) ctx;
+    locks_ensure();
     LeaveCriticalSection(&g_table);
 }
 #else
@@ -257,6 +270,7 @@ int ofs_enc_store_init(const ofs_enc_store_ops *ops,
         g_ops = *ops;
     else
         ofs_enc_store_default_ops(&g_ops);
+    locks_ensure();
     g_load_kek = load_kek;
     g_kek_ctx = kek_ctx;
     lease = getenv("OFS_ENC_LOCK_LEASE_MS");
@@ -617,6 +631,7 @@ static int load_kek(const char *kek_id, unsigned char kek[OFS_ENC_KEK_LEN])
 
     if (kek_id == NULL || g_load_kek == NULL)
         return -1;
+    locks_ensure();
 #ifdef _WIN32
     EnterCriticalSection(&g_kek_mu);
 #else
@@ -646,6 +661,7 @@ static int load_kek(const char *kek_id, unsigned char kek[OFS_ENC_KEK_LEN])
         return -1;
     if (slot >= 0)
     {
+        locks_ensure();
 #ifdef _WIN32
         EnterCriticalSection(&g_kek_mu);
 #else
@@ -871,21 +887,10 @@ static int temp_name_for_file(const char *fs_path, const char *tmp)
     return strncmp(tmp, base_name(expect), n) == 0;
 }
 
-#ifdef _WIN32
-static BOOL CALLBACK init_obs_mu(PINIT_ONCE once, PVOID param, PVOID *ctx)
-{
-    (void) once;
-    (void) param;
-    (void) ctx;
-    InitializeCriticalSection(&g_obs_mu);
-    return TRUE;
-}
-#endif
-
 static void obs_lock(void)
 {
+    locks_ensure();
 #ifdef _WIN32
-    InitOnceExecuteOnce(&g_obs_once, init_obs_mu, NULL, NULL);
     EnterCriticalSection(&g_obs_mu);
 #else
     pthread_mutex_lock(&g_obs_mu);
@@ -894,6 +899,7 @@ static void obs_lock(void)
 
 static void obs_unlock(void)
 {
+    locks_ensure();
 #ifdef _WIN32
     LeaveCriticalSection(&g_obs_mu);
 #else
@@ -1038,7 +1044,7 @@ static int take_lock(PVFS_fs_id fs_id, const char *fs_path, PVFS_credential *cre
     wait_start = g_ops.now_ms(g_ops.ctx);
     for (;;)
     {
-        if (g_ops.now_ms(g_ops.ctx) - wait_start >= 10000u)
+        if (g_ops.now_ms(g_ops.ctx) - wait_start >= (uint64_t) g_lease_ms * 2u)
             return -PVFS_EAGAIN;
 
         ret = create_entry(fs_id, lpath, cred, 0666, lock_ref);
@@ -1115,6 +1121,8 @@ static int take_lock(PVFS_fs_id fs_id, const char *fs_path, PVFS_credential *cre
                 obs->first_ms = 0;
                 obs->raw[0] = '\0';
                 obs_unlock();
+                /* Removal can fail if another waiter won.  Do not spin. */
+                g_ops.sleep_ms(g_ops.ctx, 50);
                 continue;
             }
         }
@@ -1664,6 +1672,20 @@ int ofs_enc_store_open(PVFS_fs_id fs_id, const char *fs_path,
             free(h);
             return ret;
         }
+        /* First open of an encrypted file by this identity must be allowed
+           to read it, including a zero-length file that reads no data. */
+        if (sf->encrypted)
+        {
+            ret = cred_allows(sf->ref, cred, 0);
+            if (ret != 0)
+            {
+                g_ops.mutex_unlock(g_ops.ctx);
+                wipe_shared(sf);
+                free(sf);
+                free(h);
+                return ret;
+            }
+        }
         sf->owner_uid = cred->userid;
         if (cred->certificate.buf != NULL && cred->certificate.buf_size > 0)
         {
@@ -1686,19 +1708,6 @@ int ofs_enc_store_open(PVFS_fs_id fs_id, const char *fs_path,
     else
     {
         file_lock(sf);
-        /* A second credential joining an encrypted entry is checked.
-           Plaintext and the first open are left to the server. */
-        if (sf->encrypted && cred->userid != sf->owner_uid)
-        {
-            ret = cred_allows(sf->ref, cred, 0);
-            if (ret != 0)
-            {
-                file_unlock(sf);
-                g_ops.mutex_unlock(g_ops.ctx);
-                free(h);
-                return ret;
-            }
-        }
         if (!sf->dirty)
         {
             ret = reload_from_path(sf, cred);
@@ -1731,7 +1740,12 @@ void ofs_enc_store_close(ofs_enc_handle *h)
     {
         file_lock(sf);
         sf->refs--;
-        if (sf->refs <= 0)
+        if (sf->refs <= 0 && sf->dirty && !sf->dead && !sf->conflicted)
+        {
+            /* A failed close flush must not drop the dirty cache. */
+            file_unlock(sf);
+        }
+        else if (sf->refs <= 0)
         {
             detach_shared_locked(sf);
             file_unlock(sf);

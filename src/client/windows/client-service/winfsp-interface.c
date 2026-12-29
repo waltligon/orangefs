@@ -715,7 +715,7 @@ static VOID ofs_Cleanup(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext,
         {
             client_debug("winfsp: encrypted flush %s failed (%d)\n",
                          f->fs_path, ret);
-            fprintf(stderr, "winfsp: encrypted flush %s failed (%d)\n",
+            fprintf(stderr, "winfsp: encrypted flush %s failed (%d); dirty data kept\n",
                     f->fs_path, ret);
         }
     }

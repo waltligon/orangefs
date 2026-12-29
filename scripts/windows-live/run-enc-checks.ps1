@@ -10,8 +10,8 @@ param(
     [string]$ClientExe = "C:\ofs-live\orangefs-client-service.exe"
 )
 $ErrorActionPreference = "Continue"
-if (-not $KekA) { $KekA = (Get-Content $KekFile -Raw).Trim() }
-if (-not $KekB -and (Test-Path $KekFileB)) { $KekB = (Get-Content $KekFileB -Raw).Trim() }
+if (-not $KekA) { $KekA = ([IO.File]::ReadAllText($KekFile)).Trim() }
+if (-not $KekB -and (Test-Path $KekFileB)) { $KekB = ([IO.File]::ReadAllText($KekFileB)).Trim() }
 $pass = 0; $fail = 0
 $lines = New-Object System.Collections.Generic.List[string]
 function Record($name, $ok, $detail = "") {

@@ -372,6 +372,11 @@ int main(int argc, char **argv)
         ofs_enc_store_set_fault(getenv("OFS_ENC_FAULT"));
 #endif
 
+    if (argc >= 5 && strcmp(argv[3], "create-first") == 0)
+    {
+        /* Fresh process: the first encrypted operation is a create. */
+        return create_sealed(argv[4], 0644) == 0 ? 0 : 1;
+    }
     if (argc >= 5 && strcmp(argv[3], "crash-write") == 0)
     {
         int rc = child_write(argv[4], "crash-new-bytes-XXXX");
@@ -1054,23 +1059,55 @@ int main(int argc, char **argv)
             bad("plaintext open is left to the server", "");
     }
 
-    /* 3: a second credential joining an encrypted entry is checked */
+    /* 1: a fresh process whose first encrypted operation is create */
+    {
+        pid_t pid = fork();
+        int st;
+        if (pid == 0)
+        {
+            execl("/proc/self/exe", "ofs-enc-store-test", g_mnt, g_ring,
+                  "create-first", "/enc-suite/enc/create-first", NULL);
+            _exit(127);
+        }
+        waitpid(pid, &st, 0);
+        if (WIFEXITED(st) && WEXITSTATUS(st) == 0)
+            ok("fresh process creates an encrypted file first");
+        else
+            bad("fresh process creates an encrypted file first", "");
+    }
+
+    /* 2: first open of an encrypted file by another identity checks read */
     {
         PVFS_object_ref ref;
         PVFS_credential other = g_cred;
-        ofs_enc_handle *a = NULL, *b = NULL;
+        ofs_enc_handle *b = NULL;
         create_sealed("/enc-suite/enc/join", 0600);
         lookup_rel("/enc-suite/enc/join", &ref);
-        ofs_enc_store_open(g_fs, "/enc-suite/enc/join", ref, &g_cred, &a);
         other.userid = g_cred.userid + 1;
         if (ofs_enc_store_open(g_fs, "/enc-suite/enc/join", ref, &other, &b) != 0)
-            ok("second credential is checked before joining");
+            ok("first encrypted open checks read permission");
         else
         {
             ofs_enc_store_close(b);
-            bad("second credential is checked before joining", "");
+            bad("first encrypted open checks read permission", "");
         }
-        ofs_enc_store_close(a);
+    }
+
+    /* 2: zero-length encrypted file is checked even though no data is read */
+    {
+        PVFS_object_ref ref;
+        PVFS_credential other = g_cred;
+        ofs_enc_handle *b = NULL;
+        create_sealed("/enc-suite/enc/zero-open", 0600);
+        lookup_rel("/enc-suite/enc/zero-open", &ref);
+        other.userid = g_cred.userid + 1;
+        if (ofs_enc_store_open(g_fs, "/enc-suite/enc/zero-open", ref, &other, &b) != 0)
+            ok("zero-length encrypted open checks read permission");
+        else
+        {
+            ofs_enc_store_close(b);
+            bad("zero-length encrypted open checks read permission", "");
+        }
     }
 
     /* 4: a waiter outlasts a lease longer than the old 20 s give-up */

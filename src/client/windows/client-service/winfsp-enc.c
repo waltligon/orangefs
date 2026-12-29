@@ -17,6 +17,8 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <pthread.h>
 #endif
 
 extern PORANGEFS_OPTIONS goptions;
@@ -41,12 +43,10 @@ static void store_log(void *ctx, const char *msg)
     client_debug("%s\n", msg);
 }
 
-static int ensure_store(void)
+static int store_init_once(void)
 {
     ofs_enc_store_ops ops;
 
-    if (g_store_ready)
-        return 0;
     ofs_enc_store_default_ops(&ops);
     if (ofs_enc_store_init(&ops, kek_loader, NULL) != 0)
         return -1;
@@ -55,6 +55,33 @@ static int ensure_store(void)
        with a fresh lookup when the cached handle is gone. */
     g_store_ready = 1;
     return 0;
+}
+
+#ifdef _WIN32
+static BOOL CALLBACK store_once_cb(PINIT_ONCE once, PVOID param, PVOID *ctx)
+{
+    (void) once;
+    (void) param;
+    (void) ctx;
+    return store_init_once() == 0;
+}
+#else
+static pthread_once_t g_store_once_posix = PTHREAD_ONCE_INIT;
+static void store_once_posix(void)
+{
+    (void) store_init_once();
+}
+#endif
+
+static int ensure_store(void)
+{
+#ifdef _WIN32
+    if (!InitOnceExecuteOnce(&g_store_once, store_once_cb, NULL, NULL))
+        return -1;
+#else
+    pthread_once(&g_store_once_posix, store_once_posix);
+#endif
+    return g_store_ready ? 0 : -1;
 }
 
 int ofs_enc_load_kek(const char *kek_id, unsigned char kek[OFS_ENC_KEK_LEN])

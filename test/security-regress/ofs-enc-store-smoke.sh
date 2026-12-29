@@ -13,6 +13,9 @@ export LD_LIBRARY_PATH=$LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 export PVFS2TAB_FILE=$TAB
 CC=${CC:-gcc}
 TEST=/tmp/ofs-enc-store-test.$$
+# Prefixes from build-modes.sh stage pvfs2-config.h and libpvfs2 here.
+test -f "$INST/include/pvfs2-config.h"
+test -e "$LIBDIR/libpvfs2.so"
 
 $CC -std=gnu99 -O2 -Wall -DOFS_ENC_STORE_FAULTS \
   -I"$INST/include" -I"$ROOT/include" -I"$ROOT/src/common/misc" \
