@@ -26,6 +26,8 @@ enum Cmd {
     Export { #[arg(long)] out: PathBuf },
     Restore { #[arg(long)] input: PathBuf },
     Health,
+    SetRevoked { #[arg(long)] ids: String },
+    SetPolicy { #[arg(long)] text: String },
 }
 
 fn load_cfg(path: &PathBuf) -> ofs_key_client::ClientConfigFile {
@@ -72,6 +74,14 @@ async fn main() {
     let args = Args::parse();
     let cfg = load_cfg(&args.config);
     match args.cmd {
+        Cmd::SetRevoked { ids } => {
+            rpc(&cfg, Op::SetRevoked, ids.as_bytes()).await.expect("set revoked");
+            println!("revoked");
+        }
+        Cmd::SetPolicy { text } => {
+            rpc(&cfg, Op::SetPolicy, text.as_bytes()).await.expect("set policy");
+            println!("policy");
+        }
         Cmd::Health => {
             if let Err(e) = rpc(&cfg, Op::Health, &[]).await {
                 eprintln!("health: {e}");
@@ -117,7 +127,11 @@ async fn main() {
             p.extend_from_slice(&wrapped);
             p.extend_from_slice(&65520u32.to_le_bytes());
             p.push(1);
-            match rpc(&cfg, Op::Unwrap, &p).await {
+            let cfg_path = args.config.clone();
+            let unwrap_result = std::thread::spawn(move || {
+                Client::open(&cfg_path).and_then(|c| c.get_dek(fs, &oid, &kek, &wrapped, version).map(|_| ()))
+            }).join().unwrap_or_else(|_| Err("thread".into()));
+            match unwrap_result {
                 Ok(_) => println!("unwrap ok"),
                 Err(e) => {
                     eprintln!("unwrap failed: {e}");

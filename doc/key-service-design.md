@@ -2,6 +2,20 @@
 
 Status: revised prototype on branch `cursor/key-service-prototype-2963`, targeting `2.11-staging`. An independent review of `024d6eb` found the quorum and audit paths incorrect. This revision replaces those paths. Built and planned work are marked separately.
 
+## Measurements after the performance pass
+
+VM: 4 cores, shared by keyd and the load generator. Runs of 10 s unless noted. Default audit mode waits for the record to be written to the OS before the response. Rate limits in the test config were raised to 100000/s so they would not cap the benchmark. keyd CPU from `ps` after the run was about 2.1 cores; that figure is an average since process start, not a pinned sample.
+
+| Workload | Rate | p99 |
+| --- | --- | --- |
+| Unwrap, concurrency 8, default audit | 43390/s | 404 us |
+| Pipeline depth 16, concurrency 4 | 34340/s | 3225 us |
+| Batch unwrap 32, concurrency 4 | 627102/s | 348 us |
+| Unwrap, concurrency 8, strict audit | 39290/s | 459 us |
+| Batch unwrap 32, strict audit | 654961/s | 330 us |
+
+Wrap construction microbenchmark on this VM: direct AES-GCM 2.64M/s, HKDF plus AES-GCM 1.03M/s, XChaCha20-Poly1305 0.44M/s. The service uses AES derivation of a per-wrap subkey because it was the faster of the two extended constructions measured. The earlier batch drop came from waiting for one audit flush per item inside a batch. A batch now writes one audit record.
+
 ## Review fixes in this revision
 
 Verified and changed:

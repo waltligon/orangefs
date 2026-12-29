@@ -1,4 +1,5 @@
 mod consensus;
+mod ldap;
 mod audit;
 mod authz;
 mod config;
@@ -177,6 +178,11 @@ async fn run(args: Args) -> Result<(), String> {
             std::fs::read_to_string(&cfg.policy_file).unwrap_or_default(),
         )),
         revoked_set: Arc::new(arc_swap::ArcSwap::from_pointee(std::collections::BTreeSet::new())),
+        ldap: cfg.ldap.clone().map(|c| {
+            let cache = Arc::new(ldap::LdapCache::new(c));
+            ldap::spawn_refresh(cache.clone());
+            cache
+        }),
     });
 
     let mut peers = std::collections::BTreeMap::new();
@@ -213,7 +219,9 @@ async fn run(args: Args) -> Result<(), String> {
         for (id, addr) in &peers {
             members.insert(*id, openraft::BasicNode { addr: addr.clone() });
         }
-        let _ = raft.initialize(members).await;
+        if !raft.is_initialized().await.unwrap_or(false) {
+            let _ = raft.initialize(members).await;
+        }
     }
     svc.raft.set(raft).map_err(|_| "raft already set".to_string())?;
 
@@ -294,8 +302,17 @@ async fn serve_conn(
             fingerprint: fp,
         }
     } else {
-        svc.identity_from_cn(&cn, fp)
-            .ok_or_else(|| format!("unmapped identity {cn}"))?
+        {
+            if let Some(ldap) = &svc.ldap {
+                if ldap.lookup(&cn).is_none() {
+                    let ldap = ldap.clone();
+                    let cn2 = cn.clone();
+                    let _ = std::thread::spawn(move || ldap.refresh_cn(&cn2)).join();
+                }
+            }
+            svc.identity_from_cn(&cn, fp)
+                .ok_or_else(|| format!("unmapped identity {cn}"))?
+        }
     };
 
     let (mut rd, wr) = tokio::io::split(tls);
@@ -341,13 +358,19 @@ async fn serve_conn(
                             handler::Reply { status: Status::Denied, payload: vec![] }
                         } else if op == Op::Rotate {
                             rotate_reply(&svc, &identity, &payload).await
+                        } else if op == Op::SetRevoked || op == Op::SetPolicy {
+                            control_reply(&svc, &identity, op, &payload).await
                         } else {
-                            // Audit waits must not stall the reader.  The writer
-                            // still groups records across connections.
+                            // Re-read groups and revocation on every request so a
+                            // change reaches an already open connection.
+                            let mut ident = (*identity).clone();
+                            if let Some((uid, groups)) = svc.identity_from_cn(&ident.cn, ident.fingerprint).map(|i| (i.uid, i.groups)) {
+                                ident.uid = uid;
+                                ident.groups = groups;
+                            }
                             tokio::task::spawn_blocking({
                                 let svc = svc.clone();
-                                let identity = identity.clone();
-                                move || handle(&svc, &identity, op, &payload)
+                                move || handle(&svc, &ident, op, &payload)
                             })
                             .await
                             .unwrap_or(handler::Reply { status: Status::Unavailable, payload: vec![] })
@@ -360,6 +383,27 @@ async fn serve_conn(
                 Err(_) => return Err("bad frame".into()),
             }
         }
+    }
+}
+
+async fn control_reply(svc: &Service, id: &authz::Identity, op: Op, payload: &[u8]) -> handler::Reply {
+    if !svc.admin_ids.iter().any(|a| a == &id.cn) {
+        return handler::Reply { status: Status::Denied, payload: vec![] };
+    }
+    let Some(raft) = svc.raft.get() else {
+        return handler::Reply { status: Status::Unavailable, payload: vec![] };
+    };
+    let text = String::from_utf8_lossy(payload).to_string();
+    let req = if op == Op::SetPolicy {
+        consensus::Request::Policy { text }
+    } else {
+        consensus::Request::Revoked {
+            ids: text.lines().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+        }
+    };
+    match consensus::propose(raft, req).await {
+        Ok(()) => handler::Reply { status: Status::Ok, payload: vec![] },
+        Err(_) => handler::Reply { status: Status::Unavailable, payload: vec![] },
     }
 }
 

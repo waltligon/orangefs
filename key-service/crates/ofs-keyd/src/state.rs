@@ -60,6 +60,7 @@ pub struct Service {
     pub cluster_id: String,
     pub policy_text: Arc<arc_swap::ArcSwap<String>>,
     pub revoked_set: Arc<arc_swap::ArcSwap<std::collections::BTreeSet<String>>>,
+    pub ldap: Option<Arc<crate::ldap::LdapCache>>,
 }
 
 impl Service {
@@ -138,7 +139,11 @@ impl Service {
     }
 
     pub fn identity_from_cn(&self, cn: &str, fingerprint: [u8; 32]) -> Option<Identity> {
-        let (uid, groups) = self.ids.lookup(cn)?;
+        let (uid, groups) = if let Some(ldap) = &self.ldap {
+            ldap.lookup(cn).or_else(|| self.ids.lookup(cn))?
+        } else {
+            self.ids.lookup(cn)?
+        };
         Some(Identity {
             cn: cn.to_string(),
             uid,

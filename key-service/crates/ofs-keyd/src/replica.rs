@@ -236,6 +236,7 @@ pub fn restore_sealed(svc: &Service, blob: &[u8]) -> Result<(), String> {
     }
     let n = u32::from_le_bytes(plain[0..4].try_into().unwrap()) as usize;
     let mut i = 4;
+    let mut pending = Vec::new();
     for _ in 0..n {
         if i + 2 > plain.len() {
             return Err("trunc".into());
@@ -257,6 +258,10 @@ pub fn restore_sealed(svc: &Service, blob: &[u8]) -> Result<(), String> {
         // verify each record unseals before writing
         let (fs, kek, ver) = crate::state::parse_record_key(key)?;
         unseal_record(&svc.root, KIND_KEK, fs, &kek, ver, val).map_err(|_| "record unseal")?;
+        pending.push((key.to_vec(), val.to_vec()));
+    }
+    // Validate every record before writing any of them.
+    for (key, val) in &pending {
         match svc.store.put_if_absent(key, val) {
             Ok(()) => {}
             Err(crate::store::StoreError::Exists) => return Err("restore conflict".into()),

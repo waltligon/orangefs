@@ -578,6 +578,11 @@ int main(int argc, char **argv)
             }
             continue;
         }
+        if (!peer_ok(cfd))
+        {
+            close(cfd);
+            continue;
+        }
         if (pthread_create(&th, NULL, conn_thread, (void *)(intptr_t)cfd) != 0)
         {
             close(cfd);

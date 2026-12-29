@@ -25,7 +25,7 @@ impl Reply {
 }
 
 pub fn handle(svc: &Service, id: &Identity, op: Op, payload: &[u8]) -> Reply {
-    if svc.revocation.is_revoked(id) {
+    if svc.revoked_set.load().contains(&id.cn) || svc.revocation.is_revoked(id) {
         let _ = svc.audit.emit(&id.cn, "revoked", 0, "-", "-", "deny");
         return Reply::err(Status::Revoked);
     }
@@ -45,6 +45,7 @@ pub fn handle(svc: &Service, id: &Identity, op: Op, payload: &[u8]) -> Reply {
         Op::Rotate => rotate(svc, id, payload),
         // Raft and policy writes are handled on the async connection path.
         Op::SetPolicy | Op::SetRevoked => Reply::err(Status::Unavailable),
+        // handled asynchronously in main
         Op::Export => export(svc, id, payload),
         Op::Restore => restore(svc, id, payload),
         Op::ReplicaPrepare => replica_prepare(svc, id, payload),
@@ -54,6 +55,37 @@ pub fn handle(svc: &Service, id: &Identity, op: Op, payload: &[u8]) -> Reply {
         Op::PurgeIdentity => Reply::err(Status::BadRequest),
         Op::RaftRpc | Op::SetPolicy | Op::SetRevoked => Reply::err(Status::BadRequest),
     }
+}
+
+fn policy_allows(svc: &Service, id: &Identity, fs: u32, kek: &str, action: Action) -> bool {
+    let text = svc.policy_text.load();
+    if text.trim().is_empty() {
+        return svc.authz.allow(id, fs, kek, action);
+    }
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') { continue; }
+        let mut p = line.split_whitespace();
+        let Some(fs_s) = p.next() else { continue };
+        let Some(k) = p.next() else { continue };
+        if fs_s.parse::<u32>().ok() != Some(fs) || k != kek { continue; }
+        let mut readers = Vec::new();
+        let mut writers = Vec::new();
+        for f in p {
+            if let Some(r) = f.strip_prefix("readers=") {
+                readers.extend(r.split(',').filter_map(|g| g.parse::<u32>().ok()));
+            } else if let Some(w) = f.strip_prefix("writers=") {
+                writers.extend(w.split(',').filter_map(|g| g.parse::<u32>().ok()));
+            }
+        }
+        let writer = id.groups.iter().any(|g| writers.contains(g));
+        return match action {
+            Action::Write => writer,
+            Action::Read => writer || id.groups.iter().any(|g| readers.contains(g)),
+            Action::Admin => false,
+        };
+    }
+    false
 }
 
 fn audit_or_fail(svc: &Service, id: &Identity, op: &str, fs: u32, kek: &str, result: &str) -> Option<Reply> {
@@ -93,7 +125,7 @@ fn create_one(svc: &Service, id: &Identity, payload: &[u8]) -> Reply {
         Ok(v) => v,
         Err(s) => return Reply::err(s),
     };
-    if !svc.authz.allow(id, fs, kek_id, Action::Write) {
+    if !policy_allows(svc, id, fs, kek_id, Action::Write) {
         let _ = audit_or_fail(svc, id, "create", fs, kek_id, "deny");
         return Reply::err(Status::Denied);
     }
@@ -148,7 +180,7 @@ fn unwrap_one_ex(svc: &Service, id: &Identity, payload: &[u8], audit: bool) -> R
         Ok(v) => v,
         Err(s) => return Reply::err(s),
     };
-    if !svc.authz.allow(id, fs, kek_id, Action::Read) {
+    if !policy_allows(svc, id, fs, kek_id, Action::Read) {
         let _ = audit_or_fail(svc, id, "unwrap", fs, kek_id, "deny");
         return Reply::err(Status::Denied);
     }

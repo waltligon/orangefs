@@ -228,6 +228,7 @@ impl Revocation {
         if set.contains(&id.cn) {
             return true;
         }
+        let _ = id;
         let fp = hex::encode(id.fingerprint);
         set.contains(&fp)
     }

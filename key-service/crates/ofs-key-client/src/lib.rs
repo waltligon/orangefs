@@ -325,9 +325,9 @@ impl Client {
                 .map_err(|e| e.to_string())?;
         }
         let mut lenb = [0u8; 4];
-        conn.tls
-            .read_exact(&mut lenb)
+        tokio::time::timeout(Duration::from_secs(5), conn.tls.read_exact(&mut lenb))
             .await
+            .map_err(|_| "read timeout".to_string())?
             .map_err(|e| e.to_string())?;
         let n = u32::from_le_bytes(lenb) as usize;
         if n < 6 || n > MAX_FRAME {
@@ -354,13 +354,16 @@ impl Client {
 
     async fn connect(&self, idx: usize) -> Result<Conn, String> {
         let addr = &self.cfg.servers[idx];
-        let tcp = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+        let tcp = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr))
+            .await
+            .map_err(|_| "connect timeout".to_string())?
+            .map_err(|e| e.to_string())?;
         tcp.set_nodelay(true).ok();
         let name = ServerName::try_from(self.cfg.server_name.clone()).map_err(|e| e.to_string())?;
         let connector = tokio_rustls::TlsConnector::from(self.tls.clone());
-        let tls = connector
-            .connect(name, tcp)
+        let tls = tokio::time::timeout(Duration::from_secs(3), connector.connect(name, tcp))
             .await
+            .map_err(|_| "handshake timeout".to_string())?
             .map_err(|e| e.to_string())?;
         Ok(Conn { tls, next_id: 1 })
     }

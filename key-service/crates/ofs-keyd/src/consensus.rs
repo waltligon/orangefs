@@ -340,7 +340,25 @@ impl RaftStorage<TypeConfig> for StoreLog {
                             }
                             sm.keys.insert(key_name(*fs, kek_id, *version), sealed.clone());
                             let rk = ofs_key_proto::record_key(ofs_key_proto::KIND_KEK, *fs, kek_id, *version);
-                            self.store.put_if_absent(&rk, sealed).map_err(io_err)?;
+                            match self.store.put_if_absent(&rk, sealed) {
+                                Ok(()) => {}
+                                Err(crate::store::StoreError::Exists) => {
+                                    let cur = self.store.get(&rk).map_err(io_err)?;
+                                    if cur != *sealed {
+                                        // Replay must not replace an already sealed version.
+                                        ofs_key_proto::unseal_record(
+                                            &self.root,
+                                            ofs_key_proto::KIND_KEK,
+                                            *fs,
+                                            kek_id,
+                                            *version,
+                                            &cur,
+                                        )
+                                        .map_err(io_err)?;
+                                    }
+                                }
+                                Err(e) => return Err(io_err(e)),
+                            }
                         }
                         Request::Policy { text } => sm.policy = text.clone(),
                         Request::Revoked { ids } => {
