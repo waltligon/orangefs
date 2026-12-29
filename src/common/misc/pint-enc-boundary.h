@@ -19,6 +19,9 @@
 #define OFS_ENC_HDR_XATTR      "user.ofs.enc.hdr"
 #define OFS_ENC_BIND_XATTR     "user.ofs.enc.bind"
 #define OFS_ENC_BIND_UNLINKED  "!unlinked"
+/* Included in a server-to-server stamp capability and covered by its
+ * signature.  Client getattr never issues this handle. */
+#define OFS_ENC_STAMP_HANDLE   (~(PVFS_handle)0)
 #define OFS_ENC_POLICY_NONE    "OFSENCPOL1;v=1;alg=NONE"
 #define OFS_ENC_POLICY_MAX     160
 #define OFS_ENC_HDR_MAX        512

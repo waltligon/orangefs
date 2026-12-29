@@ -375,7 +375,7 @@ echo rewritten > $W/hdrnew.txt
 $ADM/pvfs2-enc put $W/hdrnew.txt $M/enc/.hdronly.new >/dev/null 2>&1
 check "staged rewrite can replace header-only encrypted file" "$W/rn $M/enc/.hdronly.new $M/enc/hdronly && $ADM/pvfs2-enc get $M/enc/hdronly $W/hdr.out >/dev/null 2>&1 && cmp -s $W/hdrnew.txt $W/hdr.out"
 
-if [ "$MODE" != none ]; then
+if true; then
   cat > $W/stamp.c <<'EOF'
 #include <stdio.h>
 #include <string.h>
@@ -388,7 +388,7 @@ int main(int argc, char **argv) {
     if (PVFS_util_resolve(argv[1], &fs, path, PVFS_NAME_MAX)) return 2;
     if (PVFS_sys_lookup(fs, path, &cred, &lk, PVFS2_LOOKUP_LINK_FOLLOW, NULL)) return 2;
     key.buffer = "user.ofs.enc.bind"; key.buffer_sz = strlen(key.buffer) + 1;
-    val.buffer = "none"; val.buffer_sz = 5;
+    val.buffer = "!unlinked"; val.buffer_sz = 10;
     PVFS_hint_add(&hint, "pvfs.hint.enc_stamp", sizeof(one), &one);
     rc = PVFS_sys_seteattr(lk.ref, &cred, &key, &val, 0, hint);
     PVFS_hint_free(&hint);
@@ -397,8 +397,26 @@ int main(int argc, char **argv) {
 }
 EOF
   gcc -o $W/stamp $W/stamp.c -I$INST/include -L$INST/lib -lpvfs2 -lpthread >$W/stamp.build 2>&1
-  check "client stamp hint cannot set the bind marker" "! $W/stamp $M/enc/final && $ADM/pvfs2-xattr -t -k user.ofs.enc.bind $M/enc/final | grep -vq 'Value : \"none\"'"
+  if [ "$MODE" = pki ]; then
+    check "uid 0 stamp hint cannot set the unlinked marker" "! PVFS2CERT_FILE=$W/pki/ofs-admin.pem PVFS2KEY_FILE=$W/pki/ofs-admin.key $W/stamp $M/plain && $ADM/pvfs2-xattr -t -k user.ofs.enc.bind $M/plain 2>/dev/null | grep -vq '!unlinked'"
+  else
+    check "uid 0 stamp hint cannot set the unlinked marker" "! sudo -n env PVFS2TAB_FILE=$W/tab LD_LIBRARY_PATH=$INST/lib PVFS2KEY_FILE=${PVFS2KEY_FILE:-} $W/stamp $M/plain && $ADM/pvfs2-xattr -t -k user.ofs.enc.bind $M/plain 2>/dev/null | grep -vq '!unlinked'"
+  fi
+  $ADM/pvfs2-mkdir $M/plain/stampdir >/dev/null 2>&1
+  check "plain dir stays outside encrypted dir after refused stamp" "! $W/rn $M/plain/stampdir $M/enc/plainmoved && $ADM/pvfs2-stat $M/plain/stampdir >/dev/null 2>&1"
 fi
+
+# Force a distributed-directory split, then replace names in that directory.
+$ADM/pvfs2-mkdir -i 1 -x 2 -s 2 $M/enc/split >/dev/null 2>&1
+for n in 1 2 3 4 5 6 7 8; do
+  echo split > $W/split.txt
+  $ADM/pvfs2-enc put $W/split.txt $M/enc/split/f$n >/dev/null 2>&1
+done
+$ADM/pvfs2-enc put $W/split.txt $M/enc/split/src >/dev/null 2>&1
+check "same-policy replace works in a split directory" "$W/rn $M/enc/split/src $M/enc/split/f1 && $ADM/pvfs2-enc get $M/enc/split/f1 $W/split.out >/dev/null 2>&1"
+echo plain-split > $W/plainsplit.txt
+$ADM/pvfs2-cp $W/plainsplit.txt $M/plain/splitplain >/dev/null 2>&1
+check "plaintext replace is refused in a split directory" "! $W/rn $M/plain/splitplain $M/enc/split/f2 && $ADM/pvfs2-enc get $M/enc/split/f2 $W/split.out >/dev/null 2>&1"
 
 # Unstuffing adds datafiles.  Those datafiles must carry the metafile bind
 # so an unaware read of the expanded file stays refused.

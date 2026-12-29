@@ -27,8 +27,13 @@ These branches were not modified. Each aware client must:
   directory.
 * Do not strip or rewrite `user.ofs.enc.hdr` unless the client is the
   aware writer performing a rewrite. Do not set `user.ofs.enc.bind`.
-  The server writes `!unlinked` there until the first link. Clients
-  cannot set or clear that marker. A rename of an object with no
+  The server writes `!unlinked` there until the first link. An ordinary
+  client, including root, cannot set or clear that marker. In security
+  mode none a forged capability is outside that guarantee.
+* An unaware client cannot create a symlink inside an encrypted
+  directory. The first link of a new symlink is refused unless the
+  client declares encryption awareness. `pvfs2-ln` does not declare it.
+  An aware client may create the symlink. A rename of an object with no
   policy and no bind stamp is a move of an existing object, not a
   new directory.
 * Modifying an encrypted file must use a fresh DEK. Create a new object

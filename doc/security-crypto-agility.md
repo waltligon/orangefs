@@ -590,10 +590,15 @@ A directory can ask for every file written into it to be encrypted:
   A missing policy, header, or bind stamp does not mean the object is
   new.  `mkdir`, `create`, and symlink creation write the server-owned
   bind value `!unlinked`.  A client cannot set or clear it through a
-  normal request.  The server honors the internal stamp hint only when
-  the capability issuer is a server and the capability is a
-  server-to-server capability.  In security mode none signatures are not
-  checked, so a client can still present that hint.
+  normal request.  The server honors the internal stamp hint only when the signed
+  capability contains a stamp handle that getattr never issues.  A uid 0
+  directory capability has every operation bit set, so the operation mask
+  is not that marker.  An ordinary root client through libpvfs2 is
+  refused in every mode.  In security mode none signatures are not
+  checked, so a forged capability can still present the marker.
+  No request may write the `!unlinked` value.  A remote stamp may delete
+  that marker only while it is present, and may write a bind only on an
+  unlinked object or a datafile.
   Only the first link of an object that still carries that marker may inherit
   the parent policy.  The first link replaces the marker.  A directory
   or file that already existed, including one created before
