@@ -4,6 +4,11 @@
  * See COPYING in top-level directory.
  */
 
+#ifdef __APPLE__
+/* _XOPEN_SOURCE hides BSD errnos such as EREMOTE and EHOSTDOWN. */
+#define _DARWIN_C_SOURCE
+#endif
+
 /* for POSIX strerror_r */
 /* Save _XOPEN_SOURCE */
 #ifdef _XOPEN_SOURCE

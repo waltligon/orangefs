@@ -14,6 +14,11 @@ extern "C" {
 #endif
 
 #include <aio.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+/* Darwin ships fdatasync in libSystem, but recent SDKs omit the prototype. */
+int fdatasync(int);
+#endif
 #include "trove.h"
 #include "gen-locks.h"
 #include "pvfs2-internal.h"

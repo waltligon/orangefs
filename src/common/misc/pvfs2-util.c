@@ -258,6 +258,15 @@ void debug_gencred(char *args[])
 #define HOST_NAME_MAX 64
 #endif
 
+static struct timespec inproc_stat_mtime(const struct stat *st)
+{
+#if defined(__APPLE__)
+    return st->st_mtimespec;
+#else
+    return st->st_mtim;
+#endif
+}
+
 static gen_mutex_t inproc_key_mutex = GEN_MUTEX_INITIALIZER;
 static struct
 {
@@ -307,8 +316,8 @@ static EVP_PKEY *inproc_get_key(const char *keypath)
     if (inproc_key.key != NULL && strcmp(inproc_key.path, keypath) == 0 &&
         inproc_key.dev == st.st_dev && inproc_key.ino == st.st_ino &&
         inproc_key.size == st.st_size &&
-        inproc_key.mtime.tv_sec == st.st_mtim.tv_sec &&
-        inproc_key.mtime.tv_nsec == st.st_mtim.tv_nsec)
+        inproc_key.mtime.tv_sec == inproc_stat_mtime(&st).tv_sec &&
+        inproc_key.mtime.tv_nsec == inproc_stat_mtime(&st).tv_nsec)
     {
         key = inproc_key.key;
         EVP_PKEY_up_ref(key);
@@ -348,7 +357,7 @@ static EVP_PKEY *inproc_get_key(const char *keypath)
     inproc_key.dev = st.st_dev;
     inproc_key.ino = st.st_ino;
     inproc_key.size = st.st_size;
-    inproc_key.mtime = st.st_mtim;
+    inproc_key.mtime = inproc_stat_mtime(&st);
     inproc_key.key = key;
     EVP_PKEY_up_ref(key);
     gen_mutex_unlock(&inproc_key_mutex);

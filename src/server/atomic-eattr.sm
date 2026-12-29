@@ -17,7 +17,6 @@
 #include "pint-eattr.h"
 #include "pvfs2-mirror.h"
 #include "pint-security.h"
-#include "pvfs2-usrint.h"
 
 /*helper functions' prototypes*/
 static void init_keyval_structs(PINT_server_op *s_op, int free_val);

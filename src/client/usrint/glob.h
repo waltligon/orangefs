@@ -16,6 +16,14 @@
    License along with the GNU C Library; if not, see
    <http://www.gnu.org/licenses/>.  */
 
+/* The OrangeFS usrint directory sits on the global include path, so
+ * <glob.h> can resolve here instead of the system header.  Darwin's
+ * glob lives in the SDK; use that whenever this copy is pulled in
+ * outside a Linux usrint build. */
+#if defined(__APPLE__)
+#include_next <glob.h>
+#else
+
 #ifndef	_GLOB_H
 #define	_GLOB_H	1
 
@@ -180,3 +188,5 @@ extern int glob_pattern_p (const char *__pattern, int __quote) __THROW;
 __END_DECLS
 
 #endif /* glob.h  */
+
+#endif /* !__APPLE__ */

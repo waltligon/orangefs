@@ -25,6 +25,9 @@ fn main() {
         .unwrap_or_else(|_| manifest.join("../.."));
     let no_sec = env::var("OFS_NO_SECURITY").map(|v| v == "1").unwrap_or(false);
 
+    let ssl_include = openssl_include_dir();
+    let ssl_lib = openssl_lib_dir();
+
     let mut b = cc::Build::new();
     b.file("csrc/ofs_nfs_ffi.c")
         .include(prefix.join("include"))
@@ -32,6 +35,9 @@ fn main() {
         .include(&src)
         .flag_if_supported("-Wno-unused-parameter")
         .warnings(true);
+    if let Some(ref inc) = ssl_include {
+        b.include(inc);
+    }
     if no_sec {
         b.define("OFS_FFI_NO_SECURITY", None);
     }
@@ -47,9 +53,55 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/../lib");
         println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path");
-        if let Ok(ssl) = env::var("OPENSSL_LIB_DIR") {
-            println!("cargo:rustc-link-search=native={ssl}");
-            println!("cargo:rustc-link-arg=-Wl,-rpath,{ssl}");
+        if let Some(ssl) = ssl_lib {
+            println!("cargo:rustc-link-search=native={}", ssl.display());
+            println!("cargo:rustc-link-arg=-Wl,-rpath,{}", ssl.display());
         }
     }
+}
+
+fn openssl_lib_dir() -> Option<PathBuf> {
+    if let Ok(p) = env::var("OPENSSL_LIB_DIR") {
+        let p = PathBuf::from(p);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    for cand in [
+        "/opt/homebrew/opt/openssl@3/lib",
+        "/usr/local/opt/openssl@3/lib",
+    ] {
+        let p = PathBuf::from(cand);
+        if p.join("libcrypto.3.dylib").is_file() || p.join("libcrypto.dylib").is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn openssl_include_dir() -> Option<PathBuf> {
+    if let Ok(p) = env::var("OPENSSL_INCLUDE_DIR") {
+        let p = PathBuf::from(p);
+        if p.join("openssl/evp.h").is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(lib) = openssl_lib_dir() {
+        if let Some(parent) = lib.parent() {
+            let inc = parent.join("include");
+            if inc.join("openssl/evp.h").is_file() {
+                return Some(inc);
+            }
+        }
+    }
+    for cand in [
+        "/opt/homebrew/opt/openssl@3/include",
+        "/usr/local/opt/openssl@3/include",
+    ] {
+        let p = PathBuf::from(cand);
+        if p.join("openssl/evp.h").is_file() {
+            return Some(p);
+        }
+    }
+    None
 }

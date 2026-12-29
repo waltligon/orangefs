@@ -889,7 +889,13 @@ endif
 ifdef BUILD_BMI_ONLY
 all:: $(BMILIBRARIES)
 else
+ifdef TARGET_OS_DARWIN
+# The Linux kernel helper (pvfs2-client-core) is not built on Darwin.
+# The macOS client is the loopback NFSv3 bridge.
+all:: $(SERVER) $(KARMA) $(LIBRARIES) admintools usertools ucachedtools $(VISS) $(KARMA) $(FUSE)
+else
 all:: $(SERVER) $(KARMA) $(LIBRARIES) admintools usertools ucachedtools kernapps $(VISS) $(KARMA) $(FUSE) 
+endif
 endif
 
 # target for building admin tools
@@ -1008,7 +1014,7 @@ lib/libpvfs2.so: $(LIBPICOBJS)
 lib/libpvfs2.dylib: $(LIBPICOBJS)
 	$(Q) "  LDSO		$@"
 	$(E)$(INSTALL) -d lib
-	$(E)$(CC) -dynamiclib -Wl,-install_name,@rpath/libpvfs2.dylib -o $@ $(LIBPICOBJS) $(DEPLIBS)
+	$(E)$(CC) -dynamiclib -Wl,-install_name,@rpath/libpvfs2.dylib $(LDFLAGS) -o $@ $(LIBPICOBJS) $(DEPLIBS)
 
 # rule for building the shared pvfs2 _multithreaded_ library
 lib/libpvfs2-threaded.so: $(LIBTHREADEDPICOBJS)
@@ -1514,8 +1520,11 @@ endif
 endif
 
 ifdef TARGET_OS_DARWIN
-#       TOC needs to be regenerated in libs after they get moved
-	ranlib $(patsubst %,$(prefix)/%,$(LIBRARIES))
+# TOC needs to be regenerated in static libs after they get moved.
+# Never ranlib a Mach-O dylib: that rewrites it as an ar archive.
+	for i in $(LIBRARIES_STATIC); do \
+	    if [ -f $(prefix)/$$i ]; then ranlib $(prefix)/$$i; fi; \
+	done
 endif
 
 	install -d $(bindir)
@@ -1557,7 +1566,9 @@ endif
 
 ifdef BUILD_SERVER
 	install -m 755 $(ADMINTOOLS_SERVER) $(bindir)
+ifndef TARGET_OS_DARWIN
 	install -m 755 $(KERNAPPS) $(KERNAPPSTHR) $(sbindir)
+endif
     ifeq ($(NPTL_WORKAROUND),)
 	install -m 755 $(SERVER) $(sbindir)
     else

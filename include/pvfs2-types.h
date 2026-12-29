@@ -1428,6 +1428,18 @@ typedef PVFS_credential PVFS_credentials;
 #define PVFS_SYS_LIMIT_LISTATTR 60
 #define PVFS_SYS_LIMIT_DIRENT_COUNT_READDIRPLUS PVFS_SYS_LIMIT_LISTATTR
 
+/* Atomic extended-attribute opcodes.  Kept here so the server can use
+ * them without pulling in the Linux usrint interface. */
+#ifndef PVFS_ATOMIC_EATTR_OPS_DEFINED
+#define PVFS_ATOMIC_EATTR_OPS_DEFINED
+enum
+{
+    PVFS_TEST_AND_SET = 0x1,
+    PVFS_SWAP = 0x2,
+    PVFS_FETCH_AND_ADD = 0xADD
+};
+#endif
+
 
 #endif /* __PVFS2_TYPES_H */
 
