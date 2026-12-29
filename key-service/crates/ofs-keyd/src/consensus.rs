@@ -91,6 +91,51 @@ pub struct SmData {
     pub revoked: BTreeSet<String>,
 }
 
+/// Persisted state-machine metadata.  KEK versions are not part of it:
+/// each version is its own store record, written once at apply, and the
+/// key set is rebuilt from those records at startup.  A write therefore
+/// costs one record plus this small blob, not the whole state machine.
+#[derive(Serialize)]
+struct SmMetaRef<'a> {
+    last_applied: &'a Option<LogId<NodeId>>,
+    membership: &'a StoredMembership<NodeId, BasicNode>,
+    policy: &'a str,
+    revoked: &'a BTreeSet<String>,
+}
+
+#[derive(Deserialize)]
+struct SmMeta {
+    last_applied: Option<LogId<NodeId>>,
+    membership: StoredMembership<NodeId, BasicNode>,
+    policy: String,
+    revoked: BTreeSet<String>,
+}
+
+fn parse_name(name: &str) -> Option<(u32, &str, u32)> {
+    let (left, ver_s) = name.rsplit_once('/')?;
+    let (fs_s, kek) = left.split_once('/')?;
+    Some((fs_s.parse().ok()?, kek, ver_s.parse().ok()?))
+}
+
+/// The replicated KEK set as this node has applied it.  Every applied
+/// version and every version in an installed snapshot is written as its own
+/// record, so the records are the export source.  Older stores that keep the
+/// whole state machine in one blob are read from that blob.
+pub fn replicated_keys(store: &dyn crate::store::Store) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    if store.get(b"raft/smmeta").is_err() {
+        if let Ok(b) = store.get(b"raft/sm") {
+            let sm: SmData = postcard::from_bytes(&b).map_err(|e| e.to_string())?;
+            return Ok(sm.keys);
+        }
+    }
+    let mut keys = BTreeMap::new();
+    for (k, sealed) in store.list_prefix(&[ofs_key_proto::KIND_KEK]).map_err(|e| e.to_string())? {
+        let (fs, kek, ver) = crate::state::parse_record_key(&k)?;
+        keys.insert(key_name(fs, &kek, ver), sealed);
+    }
+    Ok(keys)
+}
+
 fn key_name(fs: u32, kek: &str, ver: u32) -> String {
     format!("{fs}/{kek}/{ver}")
 }
@@ -178,6 +223,33 @@ impl StoreLog {
     }
 
     fn load_sm_disk(&self) -> SmData {
+        if let Ok(b) = self.store.get(b"raft/smmeta") {
+            let m: SmMeta = match postcard::from_bytes(&b) {
+                Ok(m) => m,
+                Err(_) => {
+                    return SmData {
+                        policy: "__corrupt__".into(),
+                        ..SmData::default()
+                    }
+                }
+            };
+            let mut keys = BTreeMap::new();
+            if let Ok(rows) = self.store.list_prefix(&[ofs_key_proto::KIND_KEK]) {
+                for (k, sealed) in rows {
+                    if let Ok((fs, kek, ver)) = crate::state::parse_record_key(&k) {
+                        keys.insert(key_name(fs, &kek, ver), sealed);
+                    }
+                }
+            }
+            return SmData {
+                last_applied: m.last_applied,
+                membership: m.membership,
+                keys,
+                policy: m.policy,
+                revoked: m.revoked,
+            };
+        }
+        // Older layout: the whole state machine in one blob.
         match self.store.get(b"raft/sm") {
             Ok(b) => postcard::from_bytes(&b)
                 .or_else(|_| serde_json::from_slice(&b).map_err(|_| postcard::Error::WontImplement))
@@ -192,51 +264,85 @@ impl StoreLog {
         }
     }
 
+    fn save_meta(&self, sm: &SmData) -> Result<(), StorageError<NodeId>> {
+        let m = SmMetaRef {
+            last_applied: &sm.last_applied,
+            membership: &sm.membership,
+            policy: &sm.policy,
+            revoked: &sm.revoked,
+        };
+        let b = postcard::to_allocvec(&m).map_err(io_err)?;
+        self.store.put(b"raft/smmeta", &b).map_err(io_err)
+    }
+
     fn save_sm(&self, sm: &SmData) -> Result<(), StorageError<NodeId>> {
-        let b = postcard::to_allocvec(sm).map_err(io_err)?;
-        self.store.put(b"raft/sm", &b).map_err(io_err)?;
+        self.save_meta(sm)?;
         *self.cache.lock() = Some(sm.clone());
         Ok(())
     }
 
-    fn remember(&self, sm: &SmData) {
-        *self.cache.lock() = Some(sm.clone());
+    /// Publish only what one apply batch changed.  Unchanged KEK lists are
+    /// shared with the previous table, so a rotate unseals one record and
+    /// copies one list.
+    fn publish_changes(&self, sm: &SmData, changed: &[String], meta_changed: bool) {
+        if !changed.is_empty() {
+            let prev = self.keys.load_full();
+            let mut table = crate::state::KeyTable { keys: prev.keys.clone() };
+            for name in changed {
+                let Some((fs, kek, ver)) = parse_name(name) else { continue };
+                let Some(sealed) = sm.keys.get(name) else { continue };
+                if let Ok(mut pt) = ofs_key_proto::unseal_record(&self.root, ofs_key_proto::KIND_KEK, fs, kek, ver, sealed) {
+                    if pt.len() == 32 {
+                        let mut raw = [0u8; 32];
+                        raw.copy_from_slice(&pt);
+                        let v = Arc::make_mut(table.keys.entry((fs, kek.to_string())).or_default());
+                        if let Err(pos) = v.binary_search_by_key(&ver, |k| k.version) {
+                            v.insert(pos, crate::state::KekVersion { version: ver, kek: raw });
+                        }
+                        raw.zeroize();
+                    }
+                    pt.zeroize();
+                }
+            }
+            self.keys.store(Arc::new(table));
+        }
+        if meta_changed {
+            self.policy.store(Arc::new(sm.policy.clone()));
+            let parsed = crate::authz::parse_policy_text(&sm.policy).unwrap_or_default();
+            self.policy_map.store(Arc::new(parsed));
+            self.revoked.store(Arc::new(sm.revoked.clone()));
+        }
     }
 
     fn publish(&self, sm: &SmData) {
         let prev = self.keys.load();
-        let mut table = crate::state::KeyTable::default();
+        let mut tmp: HashMap<(u32, String), Vec<crate::state::KekVersion>> = HashMap::new();
         for (name, sealed) in &sm.keys {
-            let Some((left, ver_s)) = name.rsplit_once('/') else { continue };
-            let Some((fs_s, kek)) = left.split_once('/') else { continue };
-            let ver: u32 = ver_s.parse().unwrap_or(0);
-            let fs2: u32 = fs_s.parse().unwrap_or(0);
-            if let Some(existing) = prev.keys.get(&(fs2, kek.to_string())).and_then(|vs| vs.iter().find(|k| k.version == ver)) {
-                table
-                    .keys
-                    .entry((fs2, kek.to_string()))
-                    .or_default()
-                    .push(existing.clone());
+            let Some((fs2, kek, ver)) = parse_name(name) else { continue };
+            let existing = prev
+                .keys
+                .get(&(fs2, kek.to_string()))
+                .and_then(|vs| vs.binary_search_by_key(&ver, |k| k.version).ok().map(|i| vs[i].clone()));
+            if let Some(existing) = existing {
+                tmp.entry((fs2, kek.to_string())).or_default().push(existing);
                 continue;
             }
-            if let Ok(mut pt) = ofs_key_proto::unseal_record(&self.root, ofs_key_proto::KIND_KEK, fs2, kek, ver, sealed)
-            {
+            if let Ok(mut pt) = ofs_key_proto::unseal_record(&self.root, ofs_key_proto::KIND_KEK, fs2, kek, ver, sealed) {
                 if pt.len() == 32 {
                     let mut raw = [0u8; 32];
                     raw.copy_from_slice(&pt);
-                    pt.zeroize();
-                    table
-                        .keys
-                        .entry((fs2, kek.to_string()))
+                    tmp.entry((fs2, kek.to_string()))
                         .or_default()
                         .push(crate::state::KekVersion { version: ver, kek: raw });
-                } else {
-                    pt.zeroize();
+                    raw.zeroize();
                 }
+                pt.zeroize();
             }
         }
-        for vs in table.keys.values_mut() {
+        let mut table = crate::state::KeyTable::default();
+        for (k, mut vs) in tmp {
             vs.sort_by_key(|k| k.version);
+            table.keys.insert(k, Arc::new(vs));
         }
         self.keys.store(Arc::new(table));
         self.policy.store(Arc::new(sm.policy.clone()));
@@ -451,8 +557,16 @@ impl RaftStorage<TypeConfig> for StoreLog {
         &mut self,
         entries: &[Entry<TypeConfig>],
     ) -> Result<Vec<Response>, StorageError<NodeId>> {
-        let mut sm = self.load_sm();
-        let mut replies = Vec::new();
+        // Apply in place on the cached state machine: no clone of the key
+        // set, one record per new KEK version, and a small metadata write.
+        let mut guard = self.cache.lock();
+        if guard.is_none() {
+            *guard = Some(self.load_sm_disk());
+        }
+        let sm = guard.as_mut().expect("state machine loaded");
+        let mut replies = Vec::with_capacity(entries.len());
+        let mut changed = Vec::new();
+        let mut meta_changed = false;
         for e in entries {
             sm.last_applied = Some(e.log_id);
             match &e.payload {
@@ -462,13 +576,12 @@ impl RaftStorage<TypeConfig> for StoreLog {
                     replies.push(Response::ok(0));
                 }
                 EntryPayload::Normal(req) => {
-                    replies.push(apply_one(self, &mut sm, req)?);
+                    replies.push(apply_one(self, sm, req, &mut changed, &mut meta_changed)?);
                 }
             }
         }
-        self.save_sm(&sm)?;
-        self.publish(&sm);
-        self.remember(&sm);
+        self.save_meta(sm)?;
+        self.publish_changes(sm, &changed, meta_changed);
         Ok(replies)
     }
 
@@ -516,6 +629,11 @@ impl RaftStorage<TypeConfig> for StoreLog {
         };
         self.store.put(b"raft/snap_installs", &n.to_le_bytes()).map_err(io_err)?;
         self.publish(&sm);
+        eprintln!(
+            "ofs-keyd: installed snapshot {} ({} KEK versions, install #{n})",
+            meta.snapshot_id,
+            sm.keys.len()
+        );
         Ok(())
     }
 
@@ -530,7 +648,13 @@ impl RaftStorage<TypeConfig> for StoreLog {
     }
 }
 
-fn apply_one(log: &StoreLog, sm: &mut SmData, req: &Request) -> Result<Response, StorageError<NodeId>> {
+fn apply_one(
+    log: &StoreLog,
+    sm: &mut SmData,
+    req: &Request,
+    changed: &mut Vec<String>,
+    meta_changed: &mut bool,
+) -> Result<Response, StorageError<NodeId>> {
     match req {
         Request::Rotate { fs, kek_id, expected_current, version, sealed } => {
             let current = max_version(sm, *fs, kek_id);
@@ -573,7 +697,8 @@ fn apply_one(log: &StoreLog, sm: &mut SmData, req: &Request) -> Result<Response,
                 }
                 Err(e) => return Err(io_err(e)),
             }
-            sm.keys.insert(name, sealed.clone());
+            sm.keys.insert(name.clone(), sealed.clone());
+            changed.push(name);
             Ok(Response::ok(*version))
         }
         Request::Policy { text } => {
@@ -581,14 +706,19 @@ fn apply_one(log: &StoreLog, sm: &mut SmData, req: &Request) -> Result<Response,
                 return Ok(Response::fail(ofs_key_proto::Status::BadRequest as u8));
             }
             sm.policy = text.clone();
+            *meta_changed = true;
             Ok(Response::ok(0))
         }
         Request::Revoked { ids } => {
             sm.revoked = ids.iter().cloned().collect();
+            *meta_changed = true;
             Ok(Response::ok(0))
         }
         Request::Restore { records } => {
-            // Validate every record before writing any of them.
+            // Validate every record before writing any of them.  A record
+            // that conflicts with the state machine, the store, or another
+            // record in the same batch fails the whole restore.
+            let mut seen: HashMap<String, &Vec<u8>> = HashMap::new();
             for r in records {
                 let mut pt = match ofs_key_proto::unseal_record(
                     &log.root,
@@ -607,6 +737,11 @@ fn apply_one(log: &StoreLog, sm: &mut SmData, req: &Request) -> Result<Response,
                     return Err(io_err("restore KEK length"));
                 }
                 let name = key_name(r.fs, &r.kek_id, r.version);
+                if let Some(prev) = seen.insert(name.clone(), &r.sealed) {
+                    if prev != &r.sealed {
+                        return Ok(Response::fail(ofs_key_proto::Status::Conflict as u8));
+                    }
+                }
                 if let Some(existing) = sm.keys.get(&name) {
                     if existing != &r.sealed {
                         return Ok(Response::fail(ofs_key_proto::Status::Conflict as u8));
@@ -625,8 +760,12 @@ fn apply_one(log: &StoreLog, sm: &mut SmData, req: &Request) -> Result<Response,
                     continue;
                 }
                 let rk = ofs_key_proto::record_key(ofs_key_proto::KIND_KEK, r.fs, &r.kek_id, r.version);
-                log.store.put_if_absent(&rk, &r.sealed).map_err(io_err)?;
-                sm.keys.insert(name, r.sealed.clone());
+                match log.store.put_if_absent(&rk, &r.sealed) {
+                    Ok(()) | Err(crate::store::StoreError::Exists) => {}
+                    Err(e) => return Err(io_err(e)),
+                }
+                sm.keys.insert(name.clone(), r.sealed.clone());
+                changed.push(name);
             }
             Ok(Response::ok(0))
         }
@@ -914,7 +1053,6 @@ pub async fn forward_rpc(svc: &Service, raft_addr: &str, body: &[u8]) -> Result<
         .values()
         .find(|p| p.addr == raft_addr)
         .ok_or_else(|| "no peer target for leader".to_string())?;
-    let mut tls = connect_peer(target).await?;
     let mut payload = Vec::new();
     payload.push(svc.cluster_id.len() as u8);
     payload.extend_from_slice(svc.cluster_id.as_bytes());
@@ -924,7 +1062,9 @@ pub async fn forward_rpc(svc: &Service, raft_addr: &str, body: &[u8]) -> Result<
     payload.extend_from_slice(b"fwd");
     payload.extend_from_slice(body);
     let frame = ofs_key_proto::encode_frame(ofs_key_proto::Op::RaftRpc, 1, &payload);
+    // Connect, handshake, write and read all share one deadline.
     let io = async {
+        let mut tls = connect_peer(target).await?;
         tls.write_all(&frame).await.map_err(|e| e.to_string())?;
         let mut lenb = [0u8; 4];
         tls.read_exact(&mut lenb).await.map_err(|e| e.to_string())?;
@@ -936,7 +1076,7 @@ pub async fn forward_rpc(svc: &Service, raft_addr: &str, body: &[u8]) -> Result<
         tls.read_exact(&mut resp).await.map_err(|e| e.to_string())?;
         Ok((ofs_key_proto::Status::from_u8(resp[1]), resp[6..].to_vec()))
     };
-    tokio::time::timeout(std::time::Duration::from_secs(2), io)
+    tokio::time::timeout(std::time::Duration::from_secs(6), io)
         .await
         .map_err(|_| "forward timeout".to_string())?
 }

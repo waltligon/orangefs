@@ -51,6 +51,8 @@ pub struct AuditRec<'a> {
     pub result: &'a str,
     pub req_id: u32,
     pub fingerprint_hex: &'a str,
+    /// Committed KEK version for control-plane records; 0 prints as '-'.
+    pub ver: u32,
 }
 
 impl Audit {
@@ -84,11 +86,12 @@ impl Audit {
             .map(|d| d.as_millis())
             .unwrap_or(0);
         let line = format!(
-            "{ts} id={} op={} fs={} kek={} oid={} result={} req={} fp={}",
+            "{ts} id={} op={} fs={} kek={} ver={} oid={} result={} req={} fp={}",
             rec.identity,
             rec.op,
             rec.fs_id,
             rec.kek_id,
+            if rec.ver == 0 { "-".to_string() } else { rec.ver.to_string() },
             rec.oid_hex,
             rec.result,
             rec.req_id,
@@ -124,6 +127,7 @@ impl Audit {
             result,
             req_id: 0,
             fingerprint_hex: "-",
+            ver: 0,
         })
         .await
     }

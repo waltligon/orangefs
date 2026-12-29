@@ -95,6 +95,7 @@ async fn audit(svc: &Service, ctx: &ReqCtx<'_>, op: &str, fs: u32, kek: &str, oi
             result,
             req_id: ctx.req_id,
             fingerprint_hex: ctx.fp_hex,
+            ver: 0,
         })
         .await
 }

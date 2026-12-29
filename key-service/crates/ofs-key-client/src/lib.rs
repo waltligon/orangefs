@@ -65,7 +65,8 @@ impl Drop for CacheEnt {
 }
 
 struct Mux {
-    write: AsyncMutex<tokio::io::WriteHalf<TlsStream<TcpStream>>>,
+    /// Frames queue here; one writer task drains all ready frames per write.
+    write: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     pending: Mutex<HashMap<u32, oneshot::Sender<Result<Vec<u8>, String>>>>,
     next_id: AtomicU32,
     window: Semaphore,
@@ -73,7 +74,7 @@ struct Mux {
 }
 
 struct ServerPool {
-    conns: AsyncMutex<Vec<Arc<Mux>>>,
+    conns: Mutex<Vec<Arc<Mux>>>,
 }
 
 pub struct Client {
@@ -118,7 +119,7 @@ impl Client {
         let mut pools = Vec::with_capacity(n);
         let mut rr = Vec::with_capacity(n);
         for _ in 0..n {
-            pools.push(ServerPool { conns: AsyncMutex::new(Vec::new()) });
+            pools.push(ServerPool { conns: Mutex::new(Vec::new()) });
             rr.push(AtomicU32::new(0));
         }
         Ok(Self {
@@ -204,7 +205,7 @@ impl Client {
                 })
             }
             Err(e) => {
-                if e == "service status 1" || e == "service status 8" {
+                if is_denial(&e) {
                     self.purge_cache();
                 }
                 Err(e)
@@ -315,6 +316,31 @@ impl Client {
         })
     }
 
+    /// One `Op::Unwrap` request, no coalescing and no cache.
+    pub async fn unwrap_async(&self, fs: u32, oid: &[u8; 16], kek: &str, wrapped: &[u8], ver: u32) -> Result<[u8; 32], String> {
+        let payload = unwrap_payload(fs, oid, kek, ver, wrapped, self.chunk_size.load(Ordering::Relaxed));
+        let body = self.rpc_async(Op::Unwrap, &payload).await?;
+        if body.len() != 32 {
+            return Err("short unwrap".into());
+        }
+        let mut d = [0u8; 32];
+        d.copy_from_slice(&body);
+        Ok(d)
+    }
+
+    /// Blocking form of [`Client::unwrap_async`].
+    pub fn unwrap_direct(&self, fs: u32, oid: &[u8; 16], kek: &str, wrapped: &[u8], ver: u32) -> Result<[u8; 32], String> {
+        self.block_on(self.unwrap_async(fs, oid, kek, wrapped, ver))
+    }
+
+    /// Async batch unwrap for callers that run their own runtime.
+    pub async fn unwrap_batch_pub(
+        &self,
+        items: &[(u32, [u8; 16], String, u32, Vec<u8>)],
+    ) -> Result<Vec<[u8; 32]>, String> {
+        self.unwrap_batch_async(items).await
+    }
+
     pub fn unwrap_batch(
         &self,
         items: &[(u32, [u8; 16], String, u32, Vec<u8>)],
@@ -400,7 +426,7 @@ impl Client {
                     return Ok(v);
                 }
                 Err(e) => {
-                    if e == "service status 1" || e == "service status 8" {
+                    if is_denial(&e) {
                         return Err(e);
                     }
                     last = e;
@@ -434,8 +460,7 @@ impl Client {
         let (tx, rx) = oneshot::channel();
         mux.pending.lock().insert(id, tx);
         let frame = encode_frame(op, id, payload);
-        let mut w = mux.write.lock().await;
-        if w.write_all(&frame).await.is_err() {
+        if mux.write.send(frame).is_err() {
             mux.alive.store(0, Ordering::Relaxed);
             mux.window.add_permits(1);
             mux.pending.lock().remove(&id);
@@ -444,22 +469,21 @@ impl Client {
         Ok(rx)
     }
 
+    /// Round-robin over the live connections in this server's pool, opening
+    /// new ones until the pool holds `pool_size`.
     async fn take_mux(&self, idx: usize) -> Result<Arc<Mux>, String> {
+        let want = self.cfg.pool_size.max(1);
         {
-            let pool = self.pools[idx].conns.lock().await;
-            let live: Vec<Arc<Mux>> = pool.iter().filter(|c| c.alive.load(Ordering::Relaxed) != 0).cloned().collect();
-            if live.len() >= self.cfg.pool_size.max(1) {
-                let i = self.rr[idx].fetch_add(1, Ordering::Relaxed) as usize % live.len();
-                return Ok(live[i].clone());
-            }
-            if !live.is_empty() && pool.len() >= self.cfg.pool_size.max(1) {
-                let i = self.rr[idx].fetch_add(1, Ordering::Relaxed) as usize % live.len();
-                return Ok(live[i].clone());
+            let mut pool = self.pools[idx].conns.lock();
+            pool.retain(|c| c.alive.load(Ordering::Relaxed) != 0);
+            if pool.len() >= want {
+                let i = self.rr[idx].fetch_add(1, Ordering::Relaxed) as usize % pool.len();
+                return Ok(pool[i].clone());
             }
         }
         let mux = self.connect(idx).await?;
-        let mut pool = self.pools[idx].conns.lock().await;
-        if pool.len() < self.cfg.pool_size.max(1) {
+        let mut pool = self.pools[idx].conns.lock();
+        if pool.len() < want {
             pool.push(mux.clone());
         }
         Ok(mux)
@@ -484,9 +508,10 @@ impl Client {
         if resumed {
             self.resumed.fetch_add(1, Ordering::Relaxed);
         }
-        let (rd, wr) = tokio::io::split(tls);
+        let (rd, mut wr) = tokio::io::split(tls);
+        let (wtx, mut wrx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         let mux = Arc::new(Mux {
-            write: AsyncMutex::new(wr),
+            write: wtx,
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU32::new(1),
             window: Semaphore::new(WINDOW),
@@ -495,6 +520,26 @@ impl Client {
         let mux2 = mux.clone();
         tokio::spawn(async move {
             reader_loop(mux2, rd).await;
+        });
+        let mux3 = Arc::downgrade(&mux);
+        tokio::spawn(async move {
+            let mut out = Vec::with_capacity(16 * 1024);
+            while let Some(first) = wrx.recv().await {
+                out.clear();
+                out.extend_from_slice(&first);
+                while out.len() < 256 * 1024 {
+                    match wrx.try_recv() {
+                        Ok(more) => out.extend_from_slice(&more),
+                        Err(_) => break,
+                    }
+                }
+                if wr.write_all(&out).await.is_err() || wr.flush().await.is_err() {
+                    if let Some(m) = mux3.upgrade() {
+                        m.alive.store(0, Ordering::Relaxed);
+                    }
+                    break;
+                }
+            }
         });
         Ok(mux)
     }
@@ -531,6 +576,19 @@ async fn reader_loop(mux: Arc<Mux>, mut rd: tokio::io::ReadHalf<TlsStream<TcpStr
     for tx in pending {
         let _ = tx.send(Err("connection closed".into()));
     }
+}
+
+/// Typed status carried in a service error string.
+pub fn error_status(e: &str) -> Option<Status> {
+    e.strip_prefix("service status ")
+        .and_then(|n| n.parse::<u8>().ok())
+        .map(Status::from_u8)
+}
+
+/// Denied or Revoked: the caller lost access.  Such an error purges the
+/// DEK cache and is not retried on another server.
+pub fn is_denial(e: &str) -> bool {
+    matches!(error_status(e), Some(Status::Denied) | Some(Status::Revoked))
 }
 
 fn unwrap_payload(fs: u32, oid: &[u8; 16], kek: &str, ver: u32, wrapped: &[u8], cs: u32) -> Vec<u8> {

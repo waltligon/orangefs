@@ -10,10 +10,9 @@ use zeroize::Zeroize;
 pub fn export_sealed(svc: &Service) -> Result<Vec<u8>, String> {
     // sm.keys is the replicated source of truth.  A node that installed a
     // snapshot may not have replayed every per-version store write.
-    let sm_bytes = svc.store.get(b"raft/sm").map_err(|e| e.to_string())?;
-    let sm: crate::consensus::SmData = postcard::from_bytes(&sm_bytes).map_err(|e| e.to_string())?;
+    let keys = crate::consensus::replicated_keys(svc.store.as_ref())?;
     let mut rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    for (name, sealed) in &sm.keys {
+    for (name, sealed) in &keys {
         let Some((left, ver_s)) = name.rsplit_once('/') else { continue };
         let Some((fs_s, kek)) = left.split_once('/') else { continue };
         let fs: u32 = fs_s.parse().map_err(|_| "bad fs")?;

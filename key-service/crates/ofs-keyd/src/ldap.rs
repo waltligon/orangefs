@@ -23,6 +23,7 @@ struct Entry {
 pub struct LdapCache {
     cfg: LdapConfig,
     map: RwLock<HashMap<String, Entry>>,
+    gen: std::sync::atomic::AtomicU64,
 }
 
 impl LdapCache {
@@ -30,7 +31,17 @@ impl LdapCache {
         Self {
             cfg,
             map: RwLock::new(HashMap::new()),
+            gen: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Bumped whenever an entry is added, changed, or removed.
+    pub fn generation(&self) -> u64 {
+        self.gen.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn bump(&self) {
+        self.gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
     pub fn lookup(&self, cn: &str) -> Option<(u32, Vec<u32>)> {
@@ -65,6 +76,7 @@ impl LdapCache {
                         negative: false,
                     },
                 );
+                self.bump();
                 Ok(())
             }
             Ok(None) => {
@@ -77,6 +89,7 @@ impl LdapCache {
                         negative: true,
                     },
                 );
+                self.bump();
                 Ok(())
             }
             Err(e) => Err(e),
@@ -99,6 +112,10 @@ impl LdapCache {
         for cn in names {
             match search_on(&mut conn, &self.cfg, &cn) {
                 Ok(Some((uid, groups))) => {
+                    let changed = self.map.read().get(&cn).map(|e| e.negative || e.uid != uid || e.groups != groups).unwrap_or(true);
+                    if changed {
+                        self.bump();
+                    }
                     self.map.write().insert(
                         cn,
                         Entry {
@@ -112,6 +129,7 @@ impl LdapCache {
                 Ok(None) => {
                     // Deprovisioned: drop the positive entry.
                     self.map.write().remove(&cn);
+                    self.bump();
                 }
                 Err(_) => {}
             }

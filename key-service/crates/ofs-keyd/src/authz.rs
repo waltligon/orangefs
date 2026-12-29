@@ -122,6 +122,7 @@ fn parse_policy(path: &Path) -> Result<HashMap<(u32, String), KeyPolicy>, String
 pub struct IdentityMap {
     path: PathBuf,
     inner: RwLock<HashMap<String, (u32, Vec<u32>)>>,
+    gen: std::sync::atomic::AtomicU64,
 }
 
 impl IdentityMap {
@@ -129,12 +130,23 @@ impl IdentityMap {
         let m = Self {
             path: path.to_path_buf(),
             inner: RwLock::new(HashMap::new()),
+            gen: std::sync::atomic::AtomicU64::new(0),
         };
         m.reload()?;
         Ok(m)
     }
 
+    pub fn generation(&self) -> u64 {
+        self.gen.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn reload(&self) -> Result<(), String> {
+        let r = self.reload_inner();
+        self.gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        r
+    }
+
+    fn reload_inner(&self) -> Result<(), String> {
         let text = std::fs::read_to_string(&self.path).map_err(|e| e.to_string())?;
         let mut map = HashMap::new();
         for (n, line) in text.lines().enumerate() {

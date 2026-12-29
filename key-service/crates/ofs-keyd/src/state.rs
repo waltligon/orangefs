@@ -26,18 +26,10 @@ impl Drop for KekVersion {
 #[derive(Default)]
 pub struct KeyTable {
     /// (fs_id, kek_id) -> versions sorted by version, last is current
-    pub keys: HashMap<(u32, String), Vec<KekVersion>>,
-}
-
-impl Drop for KeyTable {
-    fn drop(&mut self) {
-        for vs in self.keys.values_mut() {
-            for k in vs.iter_mut() {
-                k.kek.zeroize();
-            }
-        }
-        self.keys.clear();
-    }
+    /// Each version list is shared between table generations, so publishing
+    /// one new version copies only that KEK's list, not the whole table.
+    /// KekVersion zeroizes itself on drop.
+    pub keys: HashMap<(u32, String), Arc<Vec<KekVersion>>>,
 }
 
 pub struct RateBucket {
@@ -92,26 +84,39 @@ impl Service {
     }
 
     /// Charge `n` tokens.  A batch of `n` items costs `n` tokens.
+    ///
+    /// A request is admitted when the bucket holds `min(n, burst)` tokens
+    /// and is then charged all `n`, so the balance can go negative.  A
+    /// batch larger than the burst therefore passes from a full bucket, and
+    /// the debt is repaid at `rate_per_sec` before the caller is admitted
+    /// again.  The long-run rate never exceeds `rate_per_sec`.
     pub fn allow_rate_n(&self, cn: &str, n: f64) -> bool {
         let shard = self.shard(cn);
         let mut map = shard.lock();
         let now = Instant::now();
-        let b = map.entry(cn.to_string()).or_insert(RateBucket {
-            tokens: self.rate_burst,
-            last: now,
-        });
+        if !map.contains_key(cn) {
+            map.insert(cn.to_string(), RateBucket { tokens: self.rate_burst, last: now });
+        }
+        let b = map.get_mut(cn).expect("bucket present");
         let dt = now.duration_since(b.last).as_secs_f64();
         b.last = now;
-        // A batch may be larger than the burst.  Capacity is at least one
-        // maximum batch so a full bucket can admit that batch once.
-        let cap = self.rate_burst.max(256.0);
-        b.tokens = (b.tokens + dt * self.rate_per_sec).min(cap);
-        if b.tokens >= n || (n > self.rate_burst && b.tokens >= self.rate_burst.min(cap) && b.tokens > 0.0 && n <= 256.0) {
-            b.tokens = (b.tokens - n).max(0.0);
+        b.tokens = (b.tokens + dt * self.rate_per_sec).min(self.rate_burst);
+        if b.tokens >= n.min(self.rate_burst) {
+            b.tokens -= n;
             true
         } else {
             false
         }
+    }
+
+    /// Changes whenever an identity source may have changed.  Connections
+    /// cache their resolved identity and re-resolve when this moves.
+    pub fn identity_gen(&self) -> u64 {
+        let mut g = self.ids.generation();
+        if let Some(l) = &self.ldap {
+            g = g.wrapping_add(l.generation().wrapping_mul(0x9e37_79b9));
+        }
+        g
     }
 
     pub fn current_kek(&self, fs_id: u32, kek_id: &str) -> Option<KekVersion> {
@@ -124,9 +129,9 @@ impl Service {
     pub fn kek_at(&self, fs_id: u32, kek_id: &str, version: u32) -> Option<[u8; 32]> {
         let t = self.keys.load();
         t.keys.get(&(fs_id, kek_id.to_string())).and_then(|vs| {
-            vs.iter()
-                .find(|k| k.version == version)
-                .map(|k| k.kek)
+            vs.binary_search_by_key(&version, |k| k.version)
+                .ok()
+                .map(|i| vs[i].kek)
         })
     }
 
@@ -150,14 +155,11 @@ impl Service {
             let mut kek = [0u8; 32];
             kek.copy_from_slice(&pt);
             pt.zeroize();
-            table
-                .keys
-                .entry((fs_id, kek_id))
-                .or_default()
+            Arc::make_mut(table.keys.entry((fs_id, kek_id)).or_default())
                 .push(KekVersion { version, kek });
         }
         for vs in table.keys.values_mut() {
-            vs.sort_by_key(|k| k.version);
+            Arc::make_mut(vs).sort_by_key(|k| k.version);
         }
         self.keys.store(Arc::new(table));
         Ok(())
