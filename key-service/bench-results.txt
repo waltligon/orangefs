@@ -1,0 +1,21 @@
+# Raw benchmark output, 2026-12-29, 4-core KVM VM, release build.
+# Headline runs: ofs-keyd and ofs-key-bench unpinned, audit and authorization on,
+# client dek_ttl_ms=0, loopback TLS.
+
+mode=unwrap conc=1 batch=1 secs=3.000 ops=69708 rate=23232.1/s p50_us=44.0 p99_us=69.9 p999_us=109.4
+mode=unwrap conc=8 batch=1 secs=3.001 ops=232618 rate=77504.0/s p50_us=99.2 p99_us=237.8 p999_us=2573.0
+mode=batch-unwrap conc=4 batch=32 secs=3.001 ops=1663392 rate=554336.3/s p50_us=206.7 p99_us=588.4 p999_us=917.1
+mode=batch-unwrap conc=4 batch=64 secs=3.001 ops=2028992 rate=676178.7/s p50_us=341.3 p99_us=892.6 p999_us=1203.6
+mode=batch-unwrap conc=8 batch=64 secs=3.001 ops=2466944 rate=821989.5/s p50_us=584.2 p99_us=1495.2 p999_us=2105.2
+mode=handshake n=800 rate=997.4/s
+ofs-keyd RSS_kb=17140
+e2e put local_avg_ms=50.98 service_avg_ms=50.44 n=15
+
+# Earlier pinned run, before audit batching. keyd on cores 0-1, bench on cores 2-3.
+mode=unwrap conc=1 batch=1 secs=3.001 ops=55918 rate=18636.0/s p50_us=51.3 p99_us=98.2 p999_us=191.2
+mode=unwrap conc=4 batch=1 secs=3.001 ops=161696 rate=53879.4/s p50_us=68.2 p99_us=163.0 p999_us=298.2
+mode=unwrap conc=8 batch=1 secs=3.001 ops=214631 rate=71512.2/s p50_us=99.8 p99_us=330.0 p999_us=1617.5
+mode=unwrap conc=16 batch=1 secs=3.002 ops=242945 rate=80928.8/s p50_us=162.0 p99_us=882.8 p999_us=4085.2
+mode=batch-unwrap conc=4 batch=8 secs=3.001 ops=918768 rate=306125.8/s p50_us=85.5 p99_us=283.2 p999_us=4034.4
+mode=batch-unwrap conc=4 batch=32 secs=3.001 ops=1511584 rate=503764.9/s p50_us=162.5 p99_us=3219.5 p999_us=4965.1
+# batch 64 on that run failed closed with audit status 9 (queue full).
