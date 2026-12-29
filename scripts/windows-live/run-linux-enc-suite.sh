@@ -18,6 +18,8 @@ run_one() {
     elif [ "$mode" = pki ]; then
         export PVFS2CERT_FILE=$WORKDIR/client-secrets/pki/ofs-admin.pem
         export PVFS2KEY_FILE=$WORKDIR/client-secrets/pki/ofs-admin.key
+        export OFS_IO_PERM_CERT=$WORKDIR/client-secrets/pki/docker.pem
+        export OFS_IO_PERM_KEY=$WORKDIR/client-secrets/pki/docker.key
     fi
     if ! bash "$ROOT/test/security-regress/ofs-enc-store-smoke.sh" \
         "$prefix" "$mnt" "$WORKDIR/$mode/tab" "$RING"; then

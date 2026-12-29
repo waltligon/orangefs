@@ -279,7 +279,7 @@ machine pvfs2_client_io_sm
     state io_renew_getattr
     {
         jump pvfs2_client_getattr_sm;
-        success => io_datafile_setup_msgpairs;
+        success => unstuff_needed_check;
         default => io_cleanup;
     }
 
@@ -1565,15 +1565,9 @@ static PINT_sm_action io_datafile_complete_operations(struct PINT_smcb *smcb,
                          __func__, buf, sm_p->u.io.msgpair_completion_count);
 
             js_p->error_code = ret;
-            /* A permission denial is not transient.  Leave the msgpair
-               completed so the error is returned instead of retried.
-               Capability renewal, if needed, happens once in cleanup. */
-            if (ret != -PVFS_EACCES && ret != -PVFS_EPERM)
-            {
-                /* if recv failed, probably have to do the send again too */
-                cur_ctx->msg_send_has_been_posted = 0;
-                cur_ctx->msg_recv_has_been_posted = 0;
-            }
+            /* if recv failed, probably have to do the send again too */
+            cur_ctx->msg_send_has_been_posted = 0;
+            cur_ctx->msg_recv_has_been_posted = 0;
             goto check_next_step;
         }
 
@@ -1733,12 +1727,8 @@ static PINT_sm_action io_datafile_complete_operations(struct PINT_smcb *smcb,
             gossip_debug(GOSSIP_IO_DEBUG,
                          "%s: write-ack failed, retrying from msgpair\n",
                          __func__);
-            if (js_p->error_code != -PVFS_EACCES &&
-                js_p->error_code != -PVFS_EPERM)
-            {
-                cur_ctx->msg_send_has_been_posted = 0;
-                cur_ctx->msg_recv_has_been_posted = 0;
-            }
+            cur_ctx->msg_send_has_been_posted = 0;
+            cur_ctx->msg_recv_has_been_posted = 0;
         }
         else
         {
@@ -1802,6 +1792,37 @@ check_next_step:
             break;
         }
     }
+    /* A permission denial on any datafile ends the I/O.  Do not retry it,
+       and do not let another datafile's repost hide the denial.  Mirrored
+       reads keep the existing retry path so a mirror can still be tried. */
+    if (!PINT_smcb_cancelled(smcb) &&
+        !((attr->mask & PVFS_ATTR_META_MIRROR_DFILES) &&
+          sm_p->u.io.io_type == PVFS_IO_READ))
+    {
+        int perm = 0;
+        for (i = 0; i < sm_p->u.io.datafile_count; i++)
+        {
+            PINT_client_io_ctx *ctx = &sm_p->u.io.contexts[i];
+            int err = 0;
+            if (ctx->msg.op_status == -PVFS_EACCES ||
+                ctx->msg.op_status == -PVFS_EPERM)
+                err = ctx->msg.op_status;
+            else if (ctx->msg.recv_status.error_code == -PVFS_EACCES ||
+                     ctx->msg.recv_status.error_code == -PVFS_EPERM)
+                err = ctx->msg.recv_status.error_code;
+            else if (ctx->write_ack.recv_status.error_code == -PVFS_EACCES ||
+                     ctx->write_ack.recv_status.error_code == -PVFS_EPERM)
+                err = ctx->write_ack.recv_status.error_code;
+            if (err)
+                perm = err;
+        }
+        if (perm)
+        {
+            js_p->error_code = IO_DATAFILE_TRANSFERS_COMPLETE;
+            return SM_ACTION_COMPLETE;
+        }
+    }
+
     if (i < sm_p->u.io.datafile_count && !PINT_smcb_cancelled(smcb))
     {
         gossip_debug(GOSSIP_IO_DEBUG,

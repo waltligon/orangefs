@@ -42,15 +42,6 @@ $CC -std=gnu99 -O2 -Wall \
 if ! "$PERM" "$MNT"; then
   rc=1
 fi
-# PKI admin may be root.  Time the denial as the mapped docker user.
-if [ -n "${PVFS2CERT_FILE:-}" ] && [ -f "$(dirname "$PVFS2CERT_FILE")/docker.pem" ]; then
-  "$BINDIR/pvfs2-chmod" 0600 "$MNT/enc-suite/io-perm-timing.bin" 2>/dev/null || true
-  if ! PVFS2CERT_FILE="$(dirname "$PVFS2CERT_FILE")/docker.pem" \
-       PVFS2KEY_FILE="$(dirname "$PVFS2CERT_FILE")/docker.key" \
-       "$PERM" "$MNT/enc-suite/io-perm-timing.bin" deny-only; then
-    rc=1
-  fi
-fi
 rm -f "$PERM"
 
 # Independent verification of one rewritten object.
