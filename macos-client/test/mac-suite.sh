@@ -106,6 +106,9 @@ echo "== encrypted fault, recovery, and two-bridge checks"
 )
 OFS_MAC_BIN="$ROOT/macos-client/ofs-mac-nfs/target/release/ofs-mac-nfs" bash "$HERE/enc-recovery.sh"
 
+echo "== encrypted write races, lock takeover, restart, dirty buffers"
+OFS_RACE_SKIP_SERVER=1 bash "$HERE/enc-race.sh"
+
 echo "== security modes, signing algorithms, and mixed encryption through mount_nfs"
 export OFS_PREFIX="$PREFIX"
 export OFS_LDAP_PREFIX="$LDAP"

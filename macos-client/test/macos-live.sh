@@ -265,7 +265,10 @@ PY
     race_b=$!
     wait "$race_a" "$race_b"
     raced="$(PVFS2TAB_FILE="$TAB" PVFS2KEY_FILE="$KEY" "$ENC" get --kek-ring "$WORKDIR/kek.ring" "$FS/mix/enc-a/secret.txt" -)"
-    if printf '%s' "$raced" | grep -q A && printf '%s' "$raced" | grep -q B; then
+    # The object already contains capital letters, so check the exact
+    # length (21 marker bytes plus both appends) and the two trailing bytes.
+    raced_tail="${raced: -2}"
+    if [ "${#raced}" -eq 23 ] && [ "${raced:0:20}" = "PLAINTEXT-MARKER-mac" ]         && { [ "$raced_tail" = "AB" ] || [ "$raced_tail" = "BA" ]; }; then
         pass "racing appends leave a decryptable OFSENC1 object"
     else
         fail "racing encrypted appends"

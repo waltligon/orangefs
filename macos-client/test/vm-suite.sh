@@ -19,6 +19,9 @@ echo "== key-mode OrangeFS NFSv3 RPC"
 export OFS_PREFIX="$PREFIX"
 bash "$HERE/linux-rpc.sh"
 
+echo "== encrypted write races, lock takeover, restart, dirty buffers"
+bash "$HERE/enc-race.sh"
+
 echo "== security modes, signing algorithms, mixed encryption"
 bash "$HERE/security-matrix.sh"
 

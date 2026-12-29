@@ -97,5 +97,23 @@ authenticated version in place. Encrypted files are limited to 256 MiB.
 - Encrypted objects larger than 256 MiB are refused with `EFBIG`.
 - `io_threads` must be 1.
 - NFSv3 only; no NLM locking (mount with `nolocks`).
+- Encrypted files are rewritten whole. A bridge buffers UNSTABLE writes per
+  file and publishes on COMMIT (or after a second idle) under a per-file lock
+  xattr: compare with the header the buffer was decrypted from, reload and
+  reapply this client's ranges if another bridge published, then stage and
+  publish, all in one lock hold. The lock is renewed while the rewrite runs and
+  checked right before the header is replaced. A lock whose token does not
+  change for 20 seconds is treated as left by a dead bridge and broken. While
+  another bridge holds the lock, requests wait up to 3 seconds and then return
+  NFS3ERR_JUKEBOX, so the client retries. Exclusive lock creation needs a
+  server with the XATTR_CREATE fix in the trove list write path.
+- File handles carry a 128-bit HMAC-SHA256 tag from a per-install key
+  (`handle_key`, default `~/Library/Application Support/OrangeFS/ofs-mac-nfs-handle.key`,
+  created mode 0600 on first start). Keep the file: a new key makes existing
+  handles stale. fileids are derived from the export and object, so they stay
+  the same across restarts.
+- Remaining gaps: the loopback listener does not check the caller's uid, so on
+  a Mac with several local accounts every account acts as the bridge owner;
+  and there is no age-based sweep of orphaned `.ofs-enc-stg-*` stage objects.
 - LOOKUP `..` inside an OrangeFS export relies on parents learned while
   walking the tree; an unknown parent resolves to the directory itself.
