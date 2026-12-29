@@ -190,6 +190,7 @@ probe_mount() {
     local log="/tmp/ofs-mac-sec-daemon.log"
     local marker="sec-$label-$$"
     local log_start=0
+    : > "$log"
     if ! start_daemon "$conf" "$log" "$bin"; then
         if [ "$expect" = "deny" ]; then
             if auth_denied "$log" 0; then
@@ -203,7 +204,7 @@ probe_mount() {
         fi
         return
     fi
-    log_start="$(wc -l < "$log" | tr -d ' ')"
+    log_start=0
     if mount_export; then
         if echo "$marker" > "$MNT/.sec-probe" 2>/dev/null && [ "$(cat "$MNT/.sec-probe" 2>/dev/null)" = "$marker" ]; then
             rm -f "$MNT/.sec-probe"
