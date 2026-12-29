@@ -61,6 +61,23 @@ bundle_dylibs() {
         cp "$crypto" "$dest/libcrypto.3.dylib"
         install_name_tool -id @rpath/libcrypto.3.dylib "$dest/libcrypto.3.dylib" 2>/dev/null || true
     fi
+    local ssl=""
+    if [ -n "${OPENSSL_LIB_DIR:-}" ] && [ -f "$OPENSSL_LIB_DIR/libssl.3.dylib" ]; then
+        ssl="$OPENSSL_LIB_DIR/libssl.3.dylib"
+    elif [ -f /opt/homebrew/opt/openssl@3/lib/libssl.3.dylib ]; then
+        ssl="/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib"
+    elif [ -f /usr/local/opt/openssl@3/lib/libssl.3.dylib ]; then
+        ssl="/usr/local/opt/openssl@3/lib/libssl.3.dylib"
+    fi
+    if [ -n "$ssl" ]; then
+        cp "$ssl" "$dest/libssl.3.dylib"
+        install_name_tool -id @rpath/libssl.3.dylib "$dest/libssl.3.dylib" 2>/dev/null || true
+        otool -L "$dest/libssl.3.dylib" | awk 'NR>1 {print $1}' | while read -r dep; do
+            case "$dep" in
+                *libcrypto*) install_name_tool -change "$dep" @rpath/libcrypto.3.dylib "$dest/libssl.3.dylib" ;;
+            esac
+        done
+    fi
 }
 
 retarget_binary() {
@@ -70,6 +87,7 @@ retarget_binary() {
             case "$dep" in
                 *libpvfs2*) install_name_tool -change "$dep" @rpath/libpvfs2.dylib "$bin" ;;
                 *libcrypto*) install_name_tool -change "$dep" @rpath/libcrypto.3.dylib "$bin" ;;
+                *libssl*) install_name_tool -change "$dep" @rpath/libssl.3.dylib "$bin" ;;
             esac
         done
         install_name_tool -add_rpath @executable_path/../lib "$bin" 2>/dev/null || true
@@ -77,6 +95,7 @@ retarget_binary() {
             otool -L "$libdir/libpvfs2.dylib" | awk 'NR>1 {print $1}' | while read -r dep; do
                 case "$dep" in
                     *libcrypto*) install_name_tool -change "$dep" @rpath/libcrypto.3.dylib "$libdir/libpvfs2.dylib" ;;
+                    *libssl*) install_name_tool -change "$dep" @rpath/libssl.3.dylib "$libdir/libpvfs2.dylib" ;;
                 esac
             done
         fi
@@ -130,7 +149,7 @@ bundle_mode() {
     install_name_tool -delete_rpath @executable_path/../lib "$bin" 2>/dev/null || true
     install_name_tool -add_rpath "@executable_path/../lib/$mode" "$bin" 2>/dev/null || true
     # Drop build and Homebrew paths left by the link step.
-    if otool -L "$bin" "$libdir/libpvfs2.dylib" | grep -E '/opt/homebrew|/usr/local/opt|opt-orangefs|/repos/'; then
+    if otool -L "$bin" "$libdir/libpvfs2.dylib" "$libdir/libssl.3.dylib" "$libdir/libcrypto.3.dylib" | awk '/^\t/ {print}' | grep -E '/opt/homebrew|/usr/local/opt|opt-orangefs|/repos/'; then
         echo "bundled $mode binary depends on a build or Homebrew path" >&2
         exit 1
     fi

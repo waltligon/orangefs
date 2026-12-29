@@ -35,7 +35,7 @@ fi
 [ -f /usr/local/orangefs/lib/key/libpvfs2.dylib ] && pass "pkg bundled key libpvfs2" || fail "key libpvfs2 missing from pkg"
 [ -f /usr/local/orangefs/lib/none/libpvfs2.dylib ] && pass "pkg bundled none libpvfs2" || fail "none libpvfs2 missing from pkg"
 [ -f /usr/local/orangefs/lib/pki/libpvfs2.dylib ] && pass "pkg bundled pki libpvfs2" || fail "pki libpvfs2 missing from pkg"
-if otool -L /usr/local/orangefs/bin/ofs-mac-nfs-key /usr/local/orangefs/lib/key/libpvfs2.dylib | grep -E '/opt/homebrew|/usr/local/opt|opt-orangefs'; then
+if otool -L /usr/local/orangefs/bin/ofs-mac-nfs-key /usr/local/orangefs/lib/key/libpvfs2.dylib /usr/local/orangefs/lib/key/libssl.3.dylib /usr/local/orangefs/lib/key/libcrypto.3.dylib | awk '/^\t/ {print}' | grep -E '/opt/homebrew|/usr/local/opt|opt-orangefs'; then
     fail "bundled binary depends on a build or Homebrew path"
 else
     pass "bundled binaries have no Homebrew or build-path dependencies"
@@ -87,6 +87,23 @@ if [ "$(cat "$MNTBASE/local/from-installer.txt")" = "installed" ]; then
 else
     fail "write through installed mount"
 fi
+
+# Each bundled mode must load without DYLD_LIBRARY_PATH.
+for mode in none key pki; do
+    conf="/tmp/ofs-install-$mode.conf"
+    cat > "$conf" <<EOF
+listen = 127.0.0.1:0
+security = $mode
+[export local]
+backend = local
+path = $LOCAL
+EOF
+    if env -u DYLD_LIBRARY_PATH /usr/local/orangefs/bin/ofs-mac-nfs --config "$conf" --print-exports | grep -q local; then
+        pass "installed package selects $mode"
+    else
+        fail "installed package $mode binary"
+    fi
+done
 
 sudo /usr/local/orangefs/bin/ofs-uninstall.sh
 if [ ! -e /usr/local/orangefs ]; then
