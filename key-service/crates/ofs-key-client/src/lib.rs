@@ -79,7 +79,7 @@ pub struct Client {
     cache: Mutex<HashMap<CacheKey, CacheEnt>>,
     rt: tokio::runtime::Runtime,
     prefer: Mutex<usize>,
-    chunk_size: u32,
+    chunk_size: std::sync::atomic::AtomicU32,
 }
 
 impl Client {
@@ -103,7 +103,7 @@ impl Client {
             cache: Mutex::new(HashMap::new()),
             rt,
             prefer: Mutex::new(0),
-            chunk_size: 65520,
+            chunk_size: std::sync::atomic::AtomicU32::new(65520),
         })
     }
 
@@ -128,7 +128,7 @@ impl Client {
             payload.extend_from_slice(&fs_id.to_le_bytes());
             payload.extend_from_slice(oid);
             put_kek_id(&mut payload, kek_id);
-            payload.extend_from_slice(&self.chunk_size.to_le_bytes());
+            payload.extend_from_slice(&self.chunk_size.load(std::sync::atomic::Ordering::Relaxed).to_le_bytes());
             payload.push(1); // alg A256GCM
             let body = self.rpc(Op::CreateDek, &payload)?;
             if body.len() != 4 + 32 + 1 + WRAP_KS_LEN {
@@ -159,7 +159,7 @@ impl Client {
         payload.extend_from_slice(&version_in.to_le_bytes());
         payload.push(wrapped_in.len() as u8);
         payload.extend_from_slice(wrapped_in);
-        payload.extend_from_slice(&self.chunk_size.to_le_bytes());
+        payload.extend_from_slice(&self.chunk_size.load(std::sync::atomic::Ordering::Relaxed).to_le_bytes());
         payload.push(1);
         let body = self.rpc(Op::Unwrap, &payload)?;
         if body.len() != 32 {
@@ -195,7 +195,7 @@ impl Client {
             payload.extend_from_slice(&version.to_le_bytes());
             payload.push(wrapped.len() as u8);
             payload.extend_from_slice(wrapped);
-            payload.extend_from_slice(&self.chunk_size.to_le_bytes());
+            payload.extend_from_slice(&self.chunk_size.load(std::sync::atomic::Ordering::Relaxed).to_le_bytes());
             payload.push(1);
             for i in 0..depth {
                 let frame = encode_frame(Op::Unwrap, i as u32 + 1, &payload);
@@ -230,7 +230,7 @@ impl Client {
             one.extend_from_slice(&ver.to_le_bytes());
             one.push(wrapped.len() as u8);
             one.extend_from_slice(wrapped);
-            one.extend_from_slice(&self.chunk_size.to_le_bytes());
+            one.extend_from_slice(&self.chunk_size.load(std::sync::atomic::Ordering::Relaxed).to_le_bytes());
             one.push(1);
             payload.extend_from_slice(&(one.len() as u16).to_le_bytes());
             payload.extend_from_slice(&one);
@@ -460,6 +460,7 @@ pub unsafe extern "C" fn ofs_key_get_dek(
     wrapped_in: *const u8,
     wrapped_in_len: u32,
     version_in: u32,
+    chunk_size: u32,
     dek_out: *mut u8,
     version_out: *mut u32,
     wrapped_out: *mut u8,
@@ -481,6 +482,9 @@ pub unsafe extern "C" fn ofs_key_get_dek(
     } else {
         std::slice::from_raw_parts(wrapped_in, wrapped_in_len as usize)
     };
+    if chunk_size != 0 {
+        (*cli).inner.chunk_size.store(chunk_size, std::sync::atomic::Ordering::Relaxed);
+    }
     match (*cli).inner.get_dek(fs_id, &oid_a, kek, wrapped, version_in) {
         Ok(out) => {
             std::ptr::copy_nonoverlapping(out.dek.as_ptr(), dek_out, 32);

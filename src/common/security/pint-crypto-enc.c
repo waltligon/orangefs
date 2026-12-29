@@ -729,7 +729,7 @@ int PINT_enc_header_encode(const PINT_enc_header *hdr, char *buf,
                            size_t buf_len, size_t *out_len)
 {
     char f[OFS_ENC_HDR_MAX];
-    unsigned char wn[24], wd[96];
+    unsigned char wn[24], wd[128];
     int fl, r;
 
     if (!hdr || !buf || !PINT_enc_kek_id_valid(hdr->kek_id) ||

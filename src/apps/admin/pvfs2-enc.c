@@ -642,7 +642,7 @@ static int do_put(const char *kekfile, const char *kek_id_arg,
             unsigned char wrapped[OFS_ENC_KS_WRAPPED_LEN];
             uint32_t wlen = sizeof(wrapped), ver = 0;
             if (ofs_key_get_dek(g_keysvc, (uint32_t) fs_id, oid, kek_id,
-                                NULL, 0, 0, dek, &ver, wrapped, &wlen) != 0 ||
+                                NULL, 0, 0, cs, dek, &ver, wrapped, &wlen) != 0 ||
                 wlen != OFS_ENC_KS_WRAPPED_LEN)
             {
                 fprintf(stderr, "pvfs2-enc: key service refused a DEK for "
@@ -1004,6 +1004,11 @@ static int do_get(const char *kekfile, const char *ring, uint64_t off,
         goto out;
     }
     oid_of(ref, oid);
+    if (g_keysvc_cfg != NULL && hdr.wrap_kind != OFS_ENC_WRAP_KS1)
+    {
+        fprintf(stderr, "pvfs2-enc: key-service policy requires wrap=KS1\n");
+        goto out;
+    }
     if (hdr.wrap_kind == OFS_ENC_WRAP_KS1)
     {
 #ifdef OFS_KEY_SERVICE
@@ -1011,7 +1016,7 @@ static int do_get(const char *kekfile, const char *ring, uint64_t off,
         if (g_keysvc == NULL ||
             ofs_key_get_dek(g_keysvc, (uint32_t) fs_id, oid, hdr.kek_id,
                             hdr.ks_wrapped, OFS_ENC_KS_WRAPPED_LEN,
-                            hdr.kek_version, dek, NULL, NULL, NULL) != 0)
+                            hdr.kek_version, hdr.chunk_size, dek, NULL, NULL, NULL) != 0)
         {
             fprintf(stderr, "pvfs2-enc: key service could not unwrap '%s'\n",
                     hdr.kek_id);
