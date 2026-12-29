@@ -27,33 +27,6 @@ if [ "$(uname -s)" != "Darwin" ]; then
     exit 2
 fi
 
-# A previous run can leave a loopback NFS mount whose daemon is gone.
-# mkdir and umount then wait in U state until that daemon is back.
-for mnt in /tmp/ofs-mac-mnt; do
-    if mount | grep -q " on $mnt "; then
-        port="$(nfsstat -m | awk -v m="$mnt" '$0 ~ m {getline; getline; getline; if (match($0, /port=[0-9]+/)) print substr($0, RSTART+5, RLENGTH-5)}')"
-        if [ -n "$port" ] && [ -x "$ROOT/macos-client/ofs-mac-nfs/target/release/ofs-mac-nfs" ] && [ -f /tmp/ofs-mac-ci/pvfs2tab ]; then
-            cat > /tmp/ofs-recover.conf <<EOF
-listen = 127.0.0.1:$port
-uid = $(id -u)
-gid = $(id -g)
-client_key = /tmp/ofs-mac-ci/keys/clientkey.pem
-issuer_host = $(hostname)
-io_threads = 1
-[export fs1]
-backend = orangefs
-tabfile = /tmp/ofs-mac-ci/pvfs2tab
-fs = /mnt/orangefs
-EOF
-            DYLD_LIBRARY_PATH="$ROOT/opt-orangefs/lib" "$ROOT/macos-client/ofs-mac-nfs/target/release/ofs-mac-nfs" --config /tmp/ofs-recover.conf >/tmp/ofs-recover.log 2>&1 &
-            recpid=$!
-            sleep 1
-            umount "$mnt" 2>/dev/null || true
-            kill "$recpid" 2>/dev/null || true
-        fi
-    fi
-done
-
 echo "== dependencies"
 if ! command -v brew >/dev/null 2>&1; then
     echo "Homebrew is required" >&2
@@ -99,6 +72,29 @@ export OFS_PREFIX="$PREFIX"
 export DYLD_LIBRARY_PATH="$PREFIX/lib:${OPENSSL_LIB_DIR}:${DYLD_LIBRARY_PATH:-}"
 export OFS_FS="${OFS_FS:-/mnt/orangefs}"
 export PVFS2TAB_FILE OFS_CLIENT_KEY OFS_ISSUER_HOST
+
+# A leftover mount from the previous run can only be removed after this
+# run's server and keys exist.
+if mount | grep -q " on /tmp/ofs-mac-mnt "; then
+    port="$(nfsstat -m | awk '/ofs-mac-mnt/ {p=1} p && /port=/ { if (match($0, /port=[0-9]+/)) { print substr($0, RSTART+5, RLENGTH-5); exit } }')"
+    cat > /tmp/ofs-recover.conf <<EOF
+listen = 127.0.0.1:${port:-20490}
+uid = $(id -u)
+gid = $(id -g)
+client_key = $OFS_CLIENT_KEY
+issuer_host = $OFS_ISSUER_HOST
+io_threads = 1
+[export fs1]
+backend = orangefs
+tabfile = $PVFS2TAB_FILE
+fs = /mnt/orangefs
+EOF
+    "$OFS_MAC_BIN" --config /tmp/ofs-recover.conf >/tmp/ofs-recover.log 2>&1 &
+    recpid=$!
+    sleep 1
+    umount /tmp/ofs-mac-mnt 2>/dev/null || true
+    kill "$recpid" 2>/dev/null || true
+fi
 
 echo "== live mount_nfs, POSIX, and mixed encryption"
 bash "$HERE/macos-live.sh"
