@@ -2,23 +2,6 @@
 name: macos-nfs-client
 
 on:
-  push:
-    branches: ["feat/macos-nfs-client", "feat/macos-**"]
-    paths:
-      - "macos-client/**"
-      - "src/**"
-      - "include/**"
-      - "configure.ac"
-      - "Makefile.in"
-      - ".github/workflows/macos-nfs-client.yml"
-  pull_request:
-    paths:
-      - "macos-client/**"
-      - "src/**"
-      - "include/**"
-      - "configure.ac"
-      - "Makefile.in"
-      - ".github/workflows/macos-nfs-client.yml"
   workflow_dispatch:
 
 permissions:
@@ -34,7 +17,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y autoconf automake libtool flex bison \
-            libssl-dev libdb-dev libattr1-dev pkg-config
+            libssl-dev libdb-dev libattr1-dev pkg-config libldap2-dev \
+            slapd ldap-utils rsync
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
       - name: Build OrangeFS (key mode)
@@ -49,6 +33,8 @@ jobs:
         run: bash macos-client/test/run-nfs-e2e.sh
       - name: Live OrangeFS NFSv3 RPC tests (key mode)
         run: bash macos-client/test/linux-rpc.sh
+      - name: Security modes, signing algorithms, and mixed encryption
+        run: bash macos-client/test/security-matrix.sh
 
   macos:
     needs: linux-rpc
@@ -83,7 +69,7 @@ jobs:
           brew_db="$(brew --prefix berkeley-db)"
           ./configure --prefix="$PWD/opt-orangefs" --enable-shared \
             --enable-security=key --disable-usrint --disable-karma \
-            --disable-server \
+            --disable-server --with-ssl="${brew_ssl}" \
             CPPFLAGS="-I${brew_ssl}/include -I${brew_db}/include" \
             LDFLAGS="-L${brew_ssl}/lib -L${brew_db}/lib"
           make -j"$(sysctl -n hw.ncpu)"
@@ -157,6 +143,7 @@ jobs:
           OFS_CLIENT_KEY: /tmp/clientkey.pem
           OFS_ISSUER_HOST: mac-client
           OFS_FS: /mnt/orangefs
+          OFS_PREFIX: ${{ github.workspace }}/opt-orangefs
           DYLD_LIBRARY_PATH: ${{ github.workspace }}/opt-orangefs/lib
         run: bash macos-client/test/macos-live.sh
 

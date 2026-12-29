@@ -39,6 +39,10 @@ pub async fn build_exports(cfg: &Config) -> Result<MultiExport, String> {
                     if let Some(t) = tabfile {
                         std::env::set_var("PVFS2TAB_FILE", t);
                     }
+                    ffi::enc_configure(
+                        cfg.kek_ring.as_ref().and_then(|p| p.to_str()),
+                        cfg.kek_file.as_ref().and_then(|p| p.to_str()),
+                    );
                     if creds.is_none() {
                         let key = cfg.client_key.as_ref().map(|p| p.to_string_lossy().into_owned());
                         let cert = cfg.client_cert.as_ref().map(|p| p.to_string_lossy().into_owned());

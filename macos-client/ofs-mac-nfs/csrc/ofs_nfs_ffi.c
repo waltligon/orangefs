@@ -20,6 +20,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <limits.h>
 
 #include <openssl/evp.h>
 #include <openssl/pem.h>
@@ -33,8 +34,19 @@
 #ifndef OFS_FFI_NO_SECURITY
 #include "pint-crypto-agile.h"
 #endif
+#include "pint-crypto-enc.h"
 
 #define OFS_NAME_MAX 256
+
+static int ofs_plain_size(const void *cred, int32_t fs, uint64_t h, uint64_t *out);
+static int ofs_rewrite(const void *cred, int32_t fs, uint64_t parent, uint64_t h,
+                       const unsigned char *plain, uint64_t len);
+static int ofs_inherit_policy(const void *cred, int32_t fs, uint64_t parent, uint64_t child);
+static int ofs_recode_to_policy(const void *cred, int32_t fs, uint64_t parent, const char *name);
+static int ofs_read_plain(const void *cred, int32_t fs, uint64_t h, uint64_t offset,
+                          void *buf, uint64_t len, uint64_t *done);
+static int ofs_write_plain(const void *cred, int32_t fs, uint64_t h, uint64_t offset,
+                           const void *buf, uint64_t len, uint64_t *done);
 
 /* Buffers libpvfs2 returns (readdir arrays etc.) come from its own
  * allocator (PINT_malloc, which adds a header) and must be released with
@@ -267,6 +279,16 @@ uint64_t ofs_cred_timeout(const void *p)
     return p ? (uint64_t) ((const PVFS_credential *) p)->timeout : 0;
 }
 
+/* Owner ids to stamp on new objects. PKI credentials carry UID_MAX so the
+ * server maps the certificate subject; key and none credentials carry the
+ * configured uid/gid. */
+void ofs_cred_ids(const void *p, uint32_t *uid, uint32_t *gid)
+{
+    const PVFS_credential *c = (const PVFS_credential *) p;
+    *uid = c ? (uint32_t) c->userid : 0;
+    *gid = (c && c->group_array) ? (uint32_t) c->group_array[0] : 0;
+}
+
 /* --------------------------------------------------------------------- */
 /* namespace                                                              */
 /* --------------------------------------------------------------------- */
@@ -297,6 +319,12 @@ int ofs_stat(const void *cred, int32_t fs, uint64_t h, int want_size, ofs_stat_t
     out->gid = resp.attr.group;
     out->perms = resp.attr.perms;
     out->size = (resp.attr.mask & PVFS_ATTR_SYS_SIZE) ? (uint64_t) resp.attr.size : 0;
+    /* Encrypted objects report plaintext size, not the on-disk ciphertext size. */
+    if (want_size && out->type == 1) {
+        uint64_t psz = 0;
+        if (ofs_plain_size(cred, fs, h, &psz) == 0)
+            out->size = psz;
+    }
     out->mtime = resp.attr.mtime;
     out->ctime = resp.attr.ctime;
     out->atime = resp.attr.atime;
@@ -345,7 +373,8 @@ int ofs_create(const void *cred, int32_t fs, uint64_t parent, const char *name,
                               (const PVFS_credential *) cred, NULL, &resp, NULL, NULL);
     if (ret < 0) return to_errno(ret);
     *out = resp.ref.handle;
-    return 0;
+    /* A directory policy encrypts every new file, including an empty one. */
+    return ofs_rewrite(cred, fs, parent, resp.ref.handle, NULL, 0);
 }
 
 int ofs_mkdir(const void *cred, int32_t fs, uint64_t parent, const char *name,
@@ -357,7 +386,7 @@ int ofs_mkdir(const void *cred, int32_t fs, uint64_t parent, const char *name,
                              (const PVFS_credential *) cred, &resp, NULL);
     if (ret < 0) return to_errno(ret);
     *out = resp.ref.handle;
-    return 0;
+    return ofs_inherit_policy(cred, fs, parent, resp.ref.handle);
 }
 
 int ofs_remove(const void *cred, int32_t fs, uint64_t parent, const char *name)
@@ -369,8 +398,10 @@ int ofs_remove(const void *cred, int32_t fs, uint64_t parent, const char *name)
 int ofs_rename(const void *cred, int32_t fs, uint64_t oldp, const char *oldname,
                uint64_t newp, const char *newname)
 {
-    return to_errno(PVFS_sys_rename((char *) oldname, mkref(fs, oldp), (char *) newname,
-                                    mkref(fs, newp), (const PVFS_credential *) cred, NULL));
+    int ret = PVFS_sys_rename((char *) oldname, mkref(fs, oldp), (char *) newname,
+                              mkref(fs, newp), (const PVFS_credential *) cred, NULL);
+    if (ret < 0) return to_errno(ret);
+    return ofs_recode_to_policy(cred, fs, newp, newname);
 }
 
 /* --------------------------------------------------------------------- */
@@ -380,22 +411,11 @@ int ofs_rename(const void *cred, int32_t fs, uint64_t oldp, const char *oldname,
 int ofs_io(const void *cred, int32_t fs, uint64_t h, int is_write, uint64_t offset,
            void *buf, uint64_t len, uint64_t *done)
 {
-    PVFS_Request mem_req;
-    PVFS_sysresp_io resp;
-    int ret;
     *done = 0;
     if (len == 0) return 0;
-    if (len > (uint64_t) INT32_MAX) return -EINVAL;
-    ret = PVFS_Request_contiguous((int32_t) len, PVFS_BYTE, &mem_req);
-    if (ret < 0) return to_errno(ret);
-    memset(&resp, 0, sizeof(resp));
-    ret = PVFS_sys_io(mkref(fs, h), PVFS_BYTE, (PVFS_offset) offset, buf, mem_req,
-                      (const PVFS_credential *) cred, &resp,
-                      is_write ? PVFS_IO_WRITE : PVFS_IO_READ, NULL);
-    PVFS_Request_free(&mem_req);
-    if (ret < 0) return to_errno(ret);
-    *done = (uint64_t) resp.total_completed;
-    return 0;
+    if (is_write)
+        return ofs_write_plain(cred, fs, h, offset, buf, len, done);
+    return ofs_read_plain(cred, fs, h, offset, buf, len, done);
 }
 
 /* Reads up to max entries (with type/size/mtime) starting at *token.
@@ -473,8 +493,32 @@ int ofs_setattr(const void *cred, int32_t fs, uint64_t h, uint32_t mask,
 
 int ofs_truncate(const void *cred, int32_t fs, uint64_t h, uint64_t size)
 {
-    return to_errno(PVFS_sys_truncate(mkref(fs, h), (PVFS_size) size,
-                                      (const PVFS_credential *) cred, NULL));
+    unsigned char *plain = NULL;
+    uint64_t cur = 0, keep;
+    int ret = ofs_plain_size(cred, fs, h, &cur);
+    if (ret == -ENOENT) {
+        ofs_stat_t st;
+        ret = ofs_stat(cred, fs, h, 1, &st);
+        if (ret < 0) return ret;
+        cur = st.size;
+    } else if (ret < 0) {
+        return ret;
+    }
+    keep = size < cur ? size : cur;
+    if (keep) {
+        uint64_t got = 0;
+        plain = malloc((size_t) size);
+        if (!plain) return -ENOMEM;
+        memset(plain, 0, (size_t) size);
+        ret = ofs_read_plain(cred, fs, h, 0, plain, keep, &got);
+        if (ret < 0) { free(plain); return ret; }
+    } else if (size) {
+        plain = calloc(1, (size_t) size);
+        if (!plain) return -ENOMEM;
+    }
+    ret = ofs_rewrite(cred, fs, 0, h, plain, size);
+    free(plain);
+    return ret;
 }
 
 int ofs_symlink(const void *cred, int32_t fs, uint64_t parent, const char *name,
@@ -537,3 +581,333 @@ uint32_t ofs_attr_uid_mask(void)   { return PVFS_ATTR_SYS_UID; }
 uint32_t ofs_attr_gid_mask(void)   { return PVFS_ATTR_SYS_GID; }
 uint32_t ofs_attr_atime_mask(void) { return PVFS_ATTR_SYS_ATIME | PVFS_ATTR_SYS_ATIME_SET; }
 uint32_t ofs_attr_mtime_mask(void) { return PVFS_ATTR_SYS_MTIME | PVFS_ATTR_SYS_MTIME_SET; }
+
+/* --------------------------------------------------------------------- */
+/* client-side object encryption (OFS-ENC-v1) and directory policy        */
+/* --------------------------------------------------------------------- */
+
+static char g_kek_ring[PATH_MAX];
+static char g_kek_file[PATH_MAX];
+
+void ofs_enc_configure(const char *kek_ring, const char *kek_file)
+{
+    g_kek_ring[0] = g_kek_file[0] = '\0';
+    if (kek_ring && kek_ring[0]) snprintf(g_kek_ring, sizeof(g_kek_ring), "%s", kek_ring);
+    if (kek_file && kek_file[0]) snprintf(g_kek_file, sizeof(g_kek_file), "%s", kek_file);
+}
+
+static int raw_io(const void *cred, int32_t fs, uint64_t h, int is_write,
+                  uint64_t offset, void *buf, uint64_t len, uint64_t *done)
+{
+    PVFS_Request mem_req;
+    PVFS_sysresp_io resp;
+    int ret;
+    *done = 0;
+    if (len == 0) return 0;
+    if (len > (uint64_t) INT32_MAX) return -EINVAL;
+    ret = PVFS_Request_contiguous((int32_t) len, PVFS_BYTE, &mem_req);
+    if (ret < 0) return to_errno(ret);
+    memset(&resp, 0, sizeof(resp));
+    ret = PVFS_sys_io(mkref(fs, h), PVFS_BYTE, (PVFS_offset) offset, buf, mem_req,
+                      (const PVFS_credential *) cred, &resp,
+                      is_write ? PVFS_IO_WRITE : PVFS_IO_READ, NULL);
+    PVFS_Request_free(&mem_req);
+    if (ret < 0) return to_errno(ret);
+    *done = (uint64_t) resp.total_completed;
+    return 0;
+}
+
+static int get_xattr(const void *cred, int32_t fs, uint64_t h, const char *name,
+                     char *val, size_t vallen, size_t *outlen)
+{
+    PVFS_ds_keyval k, v;
+    int ret;
+    k.buffer = (void *) name;
+    k.buffer_sz = (int32_t) strlen(name) + 1;
+    k.read_sz = 0;
+    v.buffer = val;
+    v.buffer_sz = (int32_t) vallen;
+    v.read_sz = 0;
+    ret = PVFS_sys_geteattr(mkref(fs, h), (const PVFS_credential *) cred, &k, &v, NULL);
+    if (ret < 0) return ret;
+    if (outlen) *outlen = (size_t) v.read_sz;
+    if (v.read_sz >= 0 && (size_t) v.read_sz < vallen) val[v.read_sz] = '\0';
+    return 0;
+}
+
+static int set_xattr(const void *cred, int32_t fs, uint64_t h, const char *name, const char *val)
+{
+    PVFS_ds_keyval k, v;
+    k.buffer = (void *) name;
+    k.buffer_sz = (int32_t) strlen(name) + 1;
+    v.buffer = (void *) val;
+    v.buffer_sz = (int32_t) strlen(val) + 1;
+    return PVFS_sys_seteattr(mkref(fs, h), (const PVFS_credential *) cred, &k, &v, 0, NULL);
+}
+
+static int del_xattr(const void *cred, int32_t fs, uint64_t h, const char *name)
+{
+    PVFS_ds_keyval k;
+    k.buffer = (void *) name;
+    k.buffer_sz = (int32_t) strlen(name) + 1;
+    return PVFS_sys_deleattr(mkref(fs, h), (const PVFS_credential *) cred, &k, NULL);
+}
+
+/* 1 found, 0 none, -errno error. Malformed policy is an error (fail closed). */
+static int get_policy(const void *cred, int32_t fs, uint64_t dir, PINT_enc_policy *pol)
+{
+    char val[OFS_ENC_POLICY_MAX + 2];
+    size_t n = 0;
+    int ret;
+    if (!dir) return 0;
+    ret = get_xattr(cred, fs, dir, OFS_ENC_POLICY_XATTR, val, sizeof(val), &n);
+    if (ret == -PVFS_ENOENT || ret == -PVFS_ENODATA) return 0;
+    if (ret < 0) return to_errno(ret);
+    if (PINT_enc_policy_decode(val, n, pol) != OFS_ENC_OK) return -EIO;
+    return 1;
+}
+
+static int get_header(const void *cred, int32_t fs, uint64_t h, PINT_enc_header *hdr)
+{
+    char val[OFS_ENC_HDR_MAX + 2];
+    size_t n = 0;
+    int ret = get_xattr(cred, fs, h, OFS_ENC_XATTR_NAME, val, sizeof(val), &n);
+    if (ret == -PVFS_ENOENT || ret == -PVFS_ENODATA) return 0;
+    if (ret < 0) return to_errno(ret);
+    if (PINT_enc_header_decode(val, n, hdr) != OFS_ENC_OK) return -EIO;
+    return 1;
+}
+
+static int kek_for(const char *kek_id, unsigned char kek[OFS_ENC_KEK_LEN])
+{
+    char id[OFS_ENC_KEK_ID_MAX + 1];
+    if (g_kek_ring[0] && PINT_enc_kek_ring_lookup(g_kek_ring, kek_id, kek) == OFS_ENC_OK)
+        return 0;
+    if (g_kek_file[0] && PINT_enc_kek_load(g_kek_file, kek) == OFS_ENC_OK) {
+        PINT_enc_kek_default_id(kek, id);
+        if (strcmp(id, kek_id) == 0) return 0;
+    }
+    return -EACCES;
+}
+
+static int ofs_plain_size(const void *cred, int32_t fs, uint64_t h, uint64_t *out)
+{
+    PINT_enc_header hdr;
+    int r = get_header(cred, fs, h, &hdr);
+    if (r < 0) return r;
+    if (r == 1) { *out = hdr.plaintext_size; return 0; }
+    return -ENOENT; /* caller keeps the getattr size */
+}
+
+static int load_plain(const void *cred, int32_t fs, uint64_t h,
+                      unsigned char **out, uint64_t *outlen)
+{
+    PINT_enc_header hdr;
+    int r = get_header(cred, fs, h, &hdr);
+    *out = NULL;
+    *outlen = 0;
+    if (r < 0) return r;
+    if (r == 0) {
+        ofs_stat_t st;
+        uint64_t got = 0;
+        int ret = ofs_stat(cred, fs, h, 1, &st);
+        /* ofs_stat calls ofs_plain_size; for plaintext that returns ENOENT and size stays disk size */
+        if (ret < 0) return ret;
+        *outlen = st.size;
+        if (st.size == 0) return 0;
+        *out = malloc((size_t) st.size);
+        if (!*out) return -ENOMEM;
+        ret = raw_io(cred, fs, h, 0, 0, *out, st.size, &got);
+        if (ret < 0) { free(*out); *out = NULL; return ret; }
+        *outlen = got;
+        return 0;
+    } else {
+        unsigned char kek[OFS_ENC_KEK_LEN], oid[OFS_ENC_OID_LEN];
+        PINT_enc_ctx ctx;
+        uint64_t n, i, disk;
+        unsigned char *ct;
+        memset(&ctx, 0, sizeof(ctx));
+        if (kek_for(hdr.kek_id, kek) != 0) return -EACCES;
+        PINT_enc_oid_from_handle((uint32_t) fs, h, oid);
+        if (PINT_enc_ctx_open(&ctx, oid, kek, &hdr) != OFS_ENC_OK) return -EACCES;
+        *outlen = hdr.plaintext_size;
+        if (hdr.plaintext_size == 0) { PINT_enc_ctx_cleanse(&ctx); return 0; }
+        *out = malloc((size_t) hdr.plaintext_size);
+        disk = PINT_enc_disk_size(hdr.plaintext_size, hdr.chunk_size);
+        ct = malloc((size_t) disk);
+        if (!*out || !ct) { free(*out); free(ct); PINT_enc_ctx_cleanse(&ctx); return -ENOMEM; }
+        {
+            uint64_t got = 0;
+            int ret = raw_io(cred, fs, h, 0, 0, ct, disk, &got);
+            if (ret < 0 || got != disk) { free(*out); free(ct); PINT_enc_ctx_cleanse(&ctx); return ret < 0 ? ret : -EIO; }
+        }
+        n = PINT_enc_chunk_count(hdr.plaintext_size, hdr.chunk_size);
+        for (i = 0; i < n; i++) {
+            uint32_t pl = PINT_enc_chunk_plain_len(hdr.plaintext_size, hdr.chunk_size, i);
+            if (PINT_enc_decrypt_chunk(&ctx, i, ct + i * (hdr.chunk_size + OFS_ENC_TAG_LEN),
+                                       pl + OFS_ENC_TAG_LEN, *out + i * hdr.chunk_size) != OFS_ENC_OK) {
+                free(*out); free(ct); PINT_enc_ctx_cleanse(&ctx); return -EIO;
+            }
+        }
+        free(ct);
+        PINT_enc_ctx_cleanse(&ctx);
+        return 0;
+    }
+}
+
+static int ofs_rewrite(const void *cred, int32_t fs, uint64_t parent, uint64_t h,
+                       const unsigned char *plain, uint64_t len)
+{
+    PINT_enc_policy pol;
+    PINT_enc_header old;
+    int haspol = get_policy(cred, fs, parent, &pol);
+    int hasold = get_header(cred, fs, h, &old);
+    int encrypt = 0;
+    char kek_id[OFS_ENC_KEK_ID_MAX + 1];
+    uint32_t cs = PINT_ENC_DEFAULT_CHUNK_SIZE;
+    unsigned char kek[OFS_ENC_KEK_LEN];
+
+    if (haspol < 0) return haspol;
+    if (hasold < 0) return hasold;
+    if (haspol == 1) {
+        encrypt = 1;
+        snprintf(kek_id, sizeof(kek_id), "%s", pol.kek_id);
+        cs = pol.chunk_size;
+    } else if (hasold == 1 && parent == 0) {
+        /* rewrite in place (truncate/write) keeps the object's current key */
+        encrypt = 1;
+        snprintf(kek_id, sizeof(kek_id), "%s", old.kek_id);
+        cs = old.chunk_size;
+    }
+    if (!encrypt) {
+        uint64_t done = 0;
+        int ret;
+        if (hasold == 1) del_xattr(cred, fs, h, OFS_ENC_XATTR_NAME);
+        ret = PVFS_sys_truncate(mkref(fs, h), 0, (const PVFS_credential *) cred, NULL);
+        if (ret < 0) return to_errno(ret);
+        if (len == 0) return 0;
+        ret = raw_io(cred, fs, h, 1, 0, (void *) plain, len, &done);
+        if (ret < 0) return ret;
+        return done == len ? 0 : -EIO;
+    }
+    if (kek_for(kek_id, kek) != 0) return -EACCES;
+    {
+        unsigned char oid[OFS_ENC_OID_LEN];
+        PINT_enc_ctx ctx;
+        PINT_enc_header hdr;
+        char hbuf[OFS_ENC_HDR_MAX];
+        size_t hl = 0;
+        uint64_t n, i, disk, done = 0;
+        unsigned char *ct;
+        int ret;
+        memset(&ctx, 0, sizeof(ctx));
+        PINT_enc_oid_from_handle((uint32_t) fs, h, oid);
+        if (PINT_enc_ctx_create(&ctx, oid, len, cs, kek, kek_id, &hdr) != OFS_ENC_OK)
+            return -EIO;
+        disk = PINT_enc_disk_size(len, cs);
+        ct = disk ? malloc((size_t) disk) : NULL;
+        if (disk && !ct) { PINT_enc_ctx_cleanse(&ctx); return -ENOMEM; }
+        n = PINT_enc_chunk_count(len, cs);
+        for (i = 0; i < n; i++) {
+            uint32_t pl = PINT_enc_chunk_plain_len(len, cs, i);
+            if (PINT_enc_encrypt_chunk(&ctx, i, plain + i * cs, pl,
+                                       ct + i * (cs + OFS_ENC_TAG_LEN)) != OFS_ENC_OK) {
+                free(ct); PINT_enc_ctx_cleanse(&ctx); return -EIO;
+            }
+        }
+        del_xattr(cred, fs, h, OFS_ENC_XATTR_NAME);
+        ret = PVFS_sys_truncate(mkref(fs, h), 0, (const PVFS_credential *) cred, NULL);
+        if (ret < 0) { free(ct); PINT_enc_ctx_cleanse(&ctx); return to_errno(ret); }
+        if (disk) {
+            ret = raw_io(cred, fs, h, 1, 0, ct, disk, &done);
+            free(ct);
+            if (ret < 0 || done != disk) { PINT_enc_ctx_cleanse(&ctx); return ret < 0 ? ret : -EIO; }
+        }
+        if (PINT_enc_header_encode(&hdr, hbuf, sizeof(hbuf), &hl) != OFS_ENC_OK) {
+            PINT_enc_ctx_cleanse(&ctx); return -EIO;
+        }
+        ret = set_xattr(cred, fs, h, OFS_ENC_XATTR_NAME, hbuf);
+        PINT_enc_ctx_cleanse(&ctx);
+        return ret < 0 ? to_errno(ret) : 0;
+    }
+}
+
+static int ofs_read_plain(const void *cred, int32_t fs, uint64_t h, uint64_t offset,
+                          void *buf, uint64_t len, uint64_t *done)
+{
+    PINT_enc_header hdr;
+    int r = get_header(cred, fs, h, &hdr);
+    if (r < 0) return r;
+    if (r == 0) return raw_io(cred, fs, h, 0, offset, buf, len, done);
+    {
+        unsigned char *plain = NULL;
+        uint64_t psz = 0, n;
+        int ret = load_plain(cred, fs, h, &plain, &psz);
+        if (ret < 0) return ret;
+        if (offset >= psz) { free(plain); *done = 0; return 0; }
+        n = psz - offset;
+        if (n > len) n = len;
+        memcpy(buf, plain + offset, (size_t) n);
+        free(plain);
+        *done = n;
+        return 0;
+    }
+}
+
+static int ofs_write_plain(const void *cred, int32_t fs, uint64_t h, uint64_t offset,
+                           const void *buf, uint64_t len, uint64_t *done)
+{
+    unsigned char *plain = NULL;
+    uint64_t cur = 0, need;
+    int ret = load_plain(cred, fs, h, &plain, &cur);
+    if (ret < 0) return ret;
+    need = offset + len;
+    if (need < offset) { free(plain); return -EINVAL; }
+    if (need > cur) {
+        unsigned char *nbuf = realloc(plain, (size_t) need);
+        if (!nbuf) { free(plain); return -ENOMEM; }
+        if (need > cur) memset(nbuf + cur, 0, (size_t) (need - cur));
+        plain = nbuf;
+        cur = need;
+    }
+    memcpy(plain + offset, buf, (size_t) len);
+    ret = ofs_rewrite(cred, fs, 0, h, plain, cur);
+    free(plain);
+    if (ret < 0) return ret;
+    *done = len;
+    return 0;
+}
+
+static int ofs_inherit_policy(const void *cred, int32_t fs, uint64_t parent, uint64_t child)
+{
+    PINT_enc_policy pol;
+    char buf[OFS_ENC_POLICY_MAX + 1];
+    int r = get_policy(cred, fs, parent, &pol);
+    if (r < 0) return r;
+    if (r == 0) return 0;
+    if (PINT_enc_policy_encode(&pol, buf, sizeof(buf), NULL) != OFS_ENC_OK) return -EIO;
+    r = set_xattr(cred, fs, child, OFS_ENC_POLICY_XATTR, buf);
+    return r < 0 ? to_errno(r) : 0;
+}
+
+static int ofs_recode_to_policy(const void *cred, int32_t fs, uint64_t parent, const char *name)
+{
+    PVFS_sysresp_lookup resp;
+    unsigned char *plain = NULL;
+    uint64_t len = 0;
+    ofs_stat_t st;
+    int ret;
+    memset(&resp, 0, sizeof(resp));
+    ret = PVFS_sys_ref_lookup(fs, (char *) name, mkref(fs, parent),
+                              (const PVFS_credential *) cred, &resp,
+                              PVFS2_LOOKUP_LINK_NO_FOLLOW, NULL);
+    if (ret < 0) return to_errno(ret);
+    ret = ofs_stat(cred, fs, resp.ref.handle, 1, &st);
+    if (ret < 0) return ret;
+    if (st.type != 1) return 0; /* directories keep their own policy */
+    ret = load_plain(cred, fs, resp.ref.handle, &plain, &len);
+    if (ret < 0) return ret;
+    ret = ofs_rewrite(cred, fs, parent, resp.ref.handle, plain, len);
+    free(plain);
+    return ret;
+}

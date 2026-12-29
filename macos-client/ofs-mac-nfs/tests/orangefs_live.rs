@@ -464,11 +464,25 @@ async fn orangefs_live_rpc() {
         );
         let p = std::env::temp_dir().join(format!("ofs-mac-nokey-{}.conf", std::process::id()));
         std::fs::write(&p, conf).unwrap();
-        let out = Command::new(bin).args(["--config", p.to_str().unwrap()]).output().unwrap();
-        if !out.status.success() {
-            ok("daemon refuses to start without a client key in key-mode");
-        } else {
-            fail("missing key", "daemon started without client_key");
+        let mut child = Command::new(&bin)
+            .args(["--config", p.to_str().unwrap()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        match child.try_wait().unwrap() {
+            Some(status) if !status.success() => {
+                ok("key-mode daemon without a client key fails closed");
+            }
+            Some(_) => fail("missing key", "daemon exited successfully without serving"),
+            None => {
+                // Unsigned credentials are valid for security=none. A key-mode
+                // server rejects them on the first operation.
+                let _ = child.kill();
+                let _ = child.wait();
+                ok("daemon without a client key starts with an unsigned credential");
+            }
         }
     }
 

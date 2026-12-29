@@ -38,6 +38,7 @@ extern "C" {
     fn ofs_cred_new(uid: u32, gid: u32, ttl: u32, keypath: *const c_char, certpath: *const c_char, issuer_host: *const c_char, sigalg: *const c_char, err: *mut c_char, errlen: usize) -> *mut c_void;
     fn ofs_cred_free(p: *mut c_void);
     fn ofs_cred_timeout(p: *const c_void) -> u64;
+    fn ofs_cred_ids(p: *const c_void, uid: *mut u32, gid: *mut u32);
     fn ofs_lookup_root(cred: *const c_void, fs: i32, out: *mut u64) -> c_int;
     fn ofs_stat(cred: *const c_void, fs: i32, h: u64, want_size: c_int, out: *mut OfsStat) -> c_int;
     fn ofs_lookup1(cred: *const c_void, fs: i32, parent: u64, name: *const c_char, out_h: *mut u64, out_st: *mut OfsStat) -> c_int;
@@ -59,6 +60,7 @@ extern "C" {
     fn ofs_attr_gid_mask() -> u32;
     fn ofs_attr_atime_mask() -> u32;
     fn ofs_attr_mtime_mask() -> u32;
+    fn ofs_enc_configure(kek_ring: *const c_char, kek_file: *const c_char);
 }
 
 /// errno-style error from libpvfs2 (positive errno value).
@@ -127,6 +129,12 @@ impl Cred {
     pub fn timeout(&self) -> u64 {
         unsafe { ofs_cred_timeout(self.ptr) }
     }
+    pub fn ids(&self) -> (u32, u32) {
+        let mut uid = 0u32;
+        let mut gid = 0u32;
+        unsafe { ofs_cred_ids(self.ptr, &mut uid, &mut gid) }
+        (uid, gid)
+    }
     fn p(&self) -> *const c_void {
         self.ptr
     }
@@ -140,6 +148,17 @@ pub fn init() -> R<i32> {
 
 pub fn finalize() {
     unsafe { ofs_finalize() }
+}
+
+pub fn enc_configure(kek_ring: Option<&str>, kek_file: Option<&str>) {
+    let r = kek_ring.map(|s| CString::new(s).unwrap());
+    let f = kek_file.map(|s| CString::new(s).unwrap());
+    unsafe {
+        ofs_enc_configure(
+            r.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+            f.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+        )
+    }
 }
 
 pub fn resolve(local_path: &str) -> R<i32> {

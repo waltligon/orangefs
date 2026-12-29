@@ -49,6 +49,8 @@ pub struct Config {
     pub signing_alg: Option<String>,
     pub cred_ttl: u32,
     pub cred_refresh: bool,
+    pub kek_ring: Option<PathBuf>,
+    pub kek_file: Option<PathBuf>,
     pub io_threads: usize,
     pub exports: Vec<ExportCfg>,
 }
@@ -66,6 +68,8 @@ impl Default for Config {
             signing_alg: None,
             cred_ttl: 3600,
             cred_refresh: true,
+            kek_ring: None,
+            kek_file: None,
             io_threads: 8,
             exports: Vec::new(),
         }
@@ -136,6 +140,8 @@ pub fn parse(text: &str) -> Result<Config, String> {
             "signing_alg" => cfg.signing_alg = Some(v),
             "cred_ttl" => cfg.cred_ttl = v.parse().map_err(|_| format!("line {}: invalid cred_ttl", lineno + 1))?,
             "cred_refresh" => cfg.cred_refresh = parse_bool(&v)?,
+            "kek_ring" => cfg.kek_ring = Some(PathBuf::from(v)),
+            "kek_file" => cfg.kek_file = Some(PathBuf::from(v)),
             "io_threads" => cfg.io_threads = v.parse().map_err(|_| format!("line {}: invalid io_threads", lineno + 1))?,
             // Read by ofs-mount.sh; the daemon itself does not mount.
             "mount_base" => {}

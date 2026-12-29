@@ -347,7 +347,7 @@ impl FsBackend for OrangeFsBackend {
         let fs = self.fs;
         let n = name.to_string();
         let mode = set.mode.unwrap_or(0o644) & 0o777;
-        let (uid, gid) = (c_uid(&self.creds), c_gid(&self.creds));
+        let (uid, gid) = c.ids();
         let h = self.pool.run(move || ffi::create(&c, fs, dir, &n, uid, gid, mode)).await.map_err(map_err)?;
         self.remember(dir, h);
         Ok((h, self.getattr(h).await?))
@@ -362,7 +362,7 @@ impl FsBackend for OrangeFsBackend {
         let fs = self.fs;
         let n = name.to_string();
         let mode = set.mode.unwrap_or(0o755) & 0o777;
-        let (uid, gid) = (c_uid(&self.creds), c_gid(&self.creds));
+        let (uid, gid) = c.ids();
         let h = self.pool.run(move || ffi::mkdir(&c, fs, dir, &n, uid, gid, mode)).await.map_err(map_err)?;
         self.remember(dir, h);
         Ok((h, self.getattr(h).await?))
@@ -377,7 +377,7 @@ impl FsBackend for OrangeFsBackend {
         let fs = self.fs;
         let n = name.to_string();
         let t = target.to_string();
-        let (uid, gid) = (c_uid(&self.creds), c_gid(&self.creds));
+        let (uid, gid) = c.ids();
         let h = self.pool.run(move || ffi::symlink(&c, fs, dir, &n, &t, uid, gid)).await.map_err(map_err)?;
         self.remember(dir, h);
         Ok((h, self.getattr(h).await?))
@@ -462,9 +462,3 @@ impl FsBackend for OrangeFsBackend {
     }
 }
 
-fn c_uid(_c: &CredSource) -> u32 {
-    _c.uid
-}
-fn c_gid(_c: &CredSource) -> u32 {
-    _c.gid
-}

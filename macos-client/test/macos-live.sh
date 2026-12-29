@@ -43,6 +43,7 @@ gid = $GIDN
 client_key = $KEY
 issuer_host = $ISSUER
 cred_ttl = 3600
+kek_ring = $WORKDIR/kek.ring
 io_threads = 8
 mount_base = $MNT
 [export fs1]
@@ -201,6 +202,71 @@ else
     fail "write after remount"
 fi
 rm -f "$MNT/after-remount.txt"
+
+# Mixed encrypted and unencrypted directories through the mounted bridge.
+python3 - <<PY
+import os
+k1 = os.urandom(32).hex(); k2 = os.urandom(32).hex()
+open("$WORKDIR/kek.ring","w").write(f"proj-a {k1}\nproj-b {k2}\n")
+PY
+chmod 600 "$WORKDIR/kek.ring"
+# The daemon was started before the ring existed; restart it with the ring.
+kill "$DPID" 2>/dev/null || true
+wait "$DPID" 2>/dev/null || true
+"$BIN" --config "$CONF" >"$LOG" 2>&1 &
+DPID=$!
+sleep 1
+umount "$MNT" 2>/dev/null || diskutil unmount "$MNT" 2>/dev/null || true
+mount_nfs -o nolocks,locallocks,vers=3,tcp,port="$PORT",mountport="$PORT",noresvport,nosuid \
+    "127.0.0.1:/fs1" "$MNT"
+PREFIX="${OFS_PREFIX:-$(cd "$(dirname "$BIN")/../../../opt-orangefs" && pwd)}"
+ENC="${OFS_ENC_BIN:-$PREFIX/bin/pvfs2-enc}"
+if [ -x "$ENC" ]; then
+    mkdir -p "$MNT/mix/enc-a" "$MNT/mix/enc-b" "$MNT/mix/plain"
+    PVFS2TAB_FILE="$TAB" PVFS2KEY_FILE="$KEY" "$ENC" policy set --kek-id proj-a --kek-ring "$WORKDIR/kek.ring" "$FS/mix/enc-a" >/dev/null
+    PVFS2TAB_FILE="$TAB" PVFS2KEY_FILE="$KEY" "$ENC" policy set --kek-id proj-b --kek-ring "$WORKDIR/kek.ring" "$FS/mix/enc-b" >/dev/null
+    printf 'PLAINTEXT-MARKER-mac\n' > "$MNT/mix/plain/note.txt"
+    printf 'PLAINTEXT-MARKER-mac\n' > "$MNT/mix/enc-a/secret.txt"
+    printf 'PLAINTEXT-MARKER-mac\n' > "$MNT/mix/enc-b/other.txt"
+    mkdir "$MNT/mix/enc-a/run-42"
+    printf 'PLAINTEXT-MARKER-mac\n' > "$MNT/mix/enc-a/run-42/child.txt"
+    echo Bud1 > "$MNT/mix/enc-a/.DS_Store"
+    if [ "$(cat "$MNT/mix/enc-a/secret.txt")" = "PLAINTEXT-MARKER-mac" ] \
+        && [ "$(cat "$MNT/mix/enc-a/run-42/child.txt")" = "PLAINTEXT-MARKER-mac" ]; then
+        pass "mounted read of encrypted files and inherited subdirectory"
+    else
+        fail "mounted encrypted read"
+    fi
+    mv "$MNT/mix/plain/note.txt" "$MNT/mix/enc-a/moved-in.txt"
+    mv "$MNT/mix/enc-a/moved-in.txt" "$MNT/mix/plain/moved-out.txt"
+    if [ "$(cat "$MNT/mix/plain/moved-out.txt")" = "PLAINTEXT-MARKER-mac" ]; then
+        pass "move across encryption boundary both directions"
+    else
+        fail "boundary move"
+    fi
+    rm -rf /tmp/ofs-mix-copy
+    cp -R "$MNT/mix" /tmp/ofs-mix-copy
+    if [ "$(cat /tmp/ofs-mix-copy/enc-a/secret.txt)" = "PLAINTEXT-MARKER-mac" ]; then
+        pass "cp -R of mixed tree"
+    else
+        fail "cp -R mixed tree"
+    fi
+    rm -rf /tmp/ofs-mix-rsync
+    rsync -a "$MNT/mix/" /tmp/ofs-mix-rsync/
+    if [ "$(cat /tmp/ofs-mix-rsync/enc-b/other.txt)" = "PLAINTEXT-MARKER-mac" ]; then
+        pass "rsync of mixed tree"
+    else
+        fail "rsync mixed tree"
+    fi
+    got="$(PVFS2TAB_FILE="$TAB" PVFS2KEY_FILE="$KEY" "$ENC" get --kek-ring "$WORKDIR/kek.ring" "$FS/mix/enc-a/secret.txt" -)"
+    if [ "$got" = "PLAINTEXT-MARKER-mac" ]; then
+        pass "pvfs2-enc reads file written through the Mac mount"
+    else
+        fail "pvfs2-enc cross-check"
+    fi
+else
+    fail "pvfs2-enc not built"
+fi
 
 # key-mode: daemon already required a signed credential to mount and write
 pass "key-mode signed credentials (mount and I/O succeeded)"
