@@ -18,6 +18,7 @@
 #define OFS_ENC_POLICY_XATTR   "user.ofs.enc.policy"
 #define OFS_ENC_HDR_XATTR      "user.ofs.enc.hdr"
 #define OFS_ENC_BIND_XATTR     "user.ofs.enc.bind"
+#define OFS_ENC_BIND_UNLINKED  "unlinked"
 #define OFS_ENC_POLICY_NONE    "OFSENCPOL1;v=1;alg=NONE"
 #define OFS_ENC_POLICY_MAX     160
 #define OFS_ENC_HDR_MAX        512

@@ -637,8 +637,9 @@ static void enc_eff_from_saved(struct PINT_server_op *s_op, int object,
     }
     if (s_op->enc.obj_bind_len > 0)
     {
-        /* bind is "none" or a kek id */
-        if (strcmp(s_op->enc.obj_bind, "none") == 0)
+        /* bind is "none", "unlinked", or a kek id */
+        if (strcmp(s_op->enc.obj_bind, "none") == 0 ||
+            strcmp(s_op->enc.obj_bind, OFS_ENC_BIND_UNLINKED) == 0)
         {
             eff->kind = PINT_ENC_EFF_NONE;
         }
@@ -991,8 +992,11 @@ static PINT_sm_action enc_decide(struct PINT_smcb *smcb, job_status_s *js_p)
             js_p->error_code = -PVFS_EENCBOUND;
             return SM_ACTION_COMPLETE;
         }
-        fresh = (s_op->enc.obj_pol_len == 0 && s_op->enc.obj_hdr_len == 0 &&
-                 s_op->enc.obj_bind_len == 0);
+        /* Missing attributes do not mean the object is new.  Rename is
+         * also CRDIRENT.  Only mkdir, create and symlink creation write
+         * the server-owned unlinked marker. */
+        fresh = (s_op->enc.obj_bind_len > 0 &&
+                 strcmp(s_op->enc.obj_bind, OFS_ENC_BIND_UNLINKED) == 0);
         if (s_op->enc.obj_type == PVFS_TYPE_DIRECTORY && fresh)
         {
             /* first link of a new directory: inherit parent policy */
@@ -1012,12 +1016,13 @@ static PINT_sm_action enc_decide(struct PINT_smcb *smcb, job_status_s *js_p)
             }
             s_op->enc.inherit_len = (int) strlen(s_op->enc.inherit);
             /* any client may create a directory; the server copies policy */
-            s_op->enc.need_stamp = s_op->enc.inherit_len > 0;
-            js_p->error_code = s_op->enc.need_stamp ? ENC_NEXT : 0;
+            /* Always stamp so the unlinked marker is cleared. */
+            s_op->enc.need_stamp = 1;
+            s_op->enc.clear_unlinked = 1;
+            js_p->error_code = ENC_NEXT;
             return SM_ACTION_COMPLETE;
         }
-        if (s_op->enc.obj_type != PVFS_TYPE_DIRECTORY && fresh &&
-            s_op->enc.obj_size == 0)
+        if (s_op->enc.obj_type != PVFS_TYPE_DIRECTORY && fresh)
         {
             /* first link of a new empty file */
             if (parent.kind == PINT_ENC_EFF_KEK && !aware)
@@ -1224,7 +1229,8 @@ static PINT_sm_action enc_stamp(struct PINT_smcb *smcb, job_status_s *js_p)
     const char *keyname;
     const char *val;
 
-    if (s_op->enc.stamp_index > 0)
+    if (s_op->enc.stamp_index > 0 &&
+        s_op->enc.obj_type == PVFS_TYPE_METAFILE)
     {
         h = s_op->enc.dfiles[s_op->enc.stamp_index - 1];
     }
@@ -1235,7 +1241,14 @@ static PINT_sm_action enc_stamp(struct PINT_smcb *smcb, job_status_s *js_p)
         js_p->error_code = ENC_DONE;
         return SM_ACTION_COMPLETE;
     }
-    if (s_op->enc.obj_type == PVFS_TYPE_DIRECTORY)
+    if (s_op->enc.obj_type == PVFS_TYPE_DIRECTORY &&
+        s_op->enc.clear_unlinked &&
+        (s_op->enc.stamp_index > 0 || s_op->enc.inherit_len == 0))
+    {
+        keyname = OFS_ENC_BIND_XATTR;
+        val = "none";
+    }
+    else if (s_op->enc.obj_type == PVFS_TYPE_DIRECTORY)
     {
         keyname = OFS_ENC_POLICY_XATTR;
         val = s_op->enc.inherit;
@@ -1323,6 +1336,13 @@ static PINT_sm_action enc_stamp_done(struct PINT_smcb *smcb, job_status_s *js_p)
         js_p->error_code = ENC_NEXT;
         return SM_ACTION_COMPLETE;
     }
+    if (s_op->enc.obj_type == PVFS_TYPE_DIRECTORY &&
+        s_op->enc.clear_unlinked && s_op->enc.inherit_len > 0 &&
+        s_op->enc.stamp_index == 1)
+    {
+        js_p->error_code = ENC_NEXT;
+        return SM_ACTION_COMPLETE;
+    }
     s_op->enc.need_stamp = 0;
     js_p->error_code = 0;
     return SM_ACTION_COMPLETE;
@@ -1342,6 +1362,12 @@ static PINT_sm_action enc_stamp_remote_done(struct PINT_smcb *smcb,
         s_op->enc.stamp_index++;
         if (s_op->enc.obj_type == PVFS_TYPE_METAFILE &&
             s_op->enc.stamp_index <= s_op->enc.dfile_count)
+        {
+            js_p->error_code = ENC_NEXT;
+        }
+        else if (s_op->enc.obj_type == PVFS_TYPE_DIRECTORY &&
+                 s_op->enc.clear_unlinked && s_op->enc.inherit_len > 0 &&
+                 s_op->enc.stamp_index == 1)
         {
             js_p->error_code = ENC_NEXT;
         }

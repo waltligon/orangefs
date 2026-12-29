@@ -587,6 +587,14 @@ A directory can ask for every file written into it to be encrypted:
   including renames whose metadata lives on different servers.  OrangeFS
   does not support hard links.  A conversion that stages a replacement
   inside the same directory is a same-policy rename and is allowed.
+  A missing policy, header, or bind stamp does not mean the object is
+  new.  `mkdir`, `create`, and symlink creation write the server-owned
+  bind value `unlinked`, which clients cannot set or clear.  Only the
+  first link of an object that still carries that marker may inherit
+  the parent policy.  The first link replaces the marker.  A directory
+  or file that already existed, including one created before
+  enforcement was turned on, is refused when the move would cross a
+  boundary.
 * libpvfs2, usrint, and the tools report a cross-boundary refusal as
   `PVFS_EENCBOUND`, which POSIX callers see as `EXDEV`.  The upstream
   kernel module's fixed error table has no `EXDEV` entry (indices 1

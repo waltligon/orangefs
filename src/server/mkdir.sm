@@ -21,6 +21,7 @@
 #include "pvfs2-dist-basic.h"
 #include "dist-dir-utils.h"
 #include "pint-uid-map.h"
+#include "pint-enc-boundary.h"
 
 
 enum 
@@ -715,6 +716,10 @@ static PINT_sm_action mkdir_directory_keyval_setattr(
             keyval_count++;
         }
     }
+    if (PINT_enc_boundary_enabled())
+    {
+        keyval_count++;
+    }
 
     s_op->key_a = malloc(sizeof(PVFS_ds_keyval) * keyval_count);
     if(!s_op->key_a)
@@ -828,6 +833,15 @@ static PINT_sm_action mkdir_directory_keyval_setattr(
             keep_keyval_buffers(s_op, k);
             k++;
         }
+    }
+    if (PINT_enc_boundary_enabled())
+    {
+        /* Server-owned marker: this directory has never been linked. */
+        s_op->key_a[k].buffer = OFS_ENC_BIND_XATTR;
+        s_op->key_a[k].buffer_sz = (int32_t) strlen(OFS_ENC_BIND_XATTR) + 1;
+        s_op->val_a[k].buffer = OFS_ENC_BIND_UNLINKED;
+        s_op->val_a[k].buffer_sz = (int32_t) strlen(OFS_ENC_BIND_UNLINKED) + 1;
+        k++;
     }
     if (k != keyval_count)
     {

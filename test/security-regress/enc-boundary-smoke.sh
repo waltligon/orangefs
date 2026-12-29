@@ -279,5 +279,56 @@ check "concurrent reader saw only complete old or new plaintext" "grep -q '^ok$'
 check "concurrent reader always saw an encryption header" "grep -q '^hdr$' $W/reader.log && ! grep -q '^nohdr$' $W/reader.log"
 check "unaware read stays refused after stage and rename" "! $ADM/pvfs2-cp $M/enc/sub/live $W/raw2 >/dev/null 2>&1"
 
+# A plaintext directory has no policy stamp.  Rename is CRDIRENT, so the
+# server must not treat that missing stamp as a brand-new directory.
+$ADM/pvfs2-mkdir $M/plain/emptydir >/dev/null 2>&1
+$ADM/pvfs2-mkdir $M/plain/fulldir >/dev/null 2>&1
+echo plain-bytes > $W/plainmove.txt
+$ADM/pvfs2-cp $W/plainmove.txt $M/plain/fulldir/f >/dev/null 2>&1
+check "empty plaintext dir cannot move into encrypted dir" "! $W/rn $M/plain/emptydir $M/enc/emptydir && $ADM/pvfs2-stat $M/plain/emptydir >/dev/null 2>&1"
+check "non-empty plaintext dir cannot move into encrypted dir" "! $W/rn $M/plain/fulldir $M/enc/fulldir && $ADM/pvfs2-cp $M/plain/fulldir/f $W/plain.out >/dev/null 2>&1 && cmp -s $W/plainmove.txt $W/plain.out"
+check "plaintext dir cannot move into inherited encrypted subdir" "! $W/rn $M/plain/emptydir $M/enc/sub/emptydir && $ADM/pvfs2-stat $M/plain/emptydir >/dev/null 2>&1"
+check "plaintext dir can move into opt-out dir" "$W/rn $M/plain/emptydir $M/enc/open/emptydir && $ADM/pvfs2-stat $M/enc/open/emptydir >/dev/null 2>&1"
+check "new directory still inherits parent policy" "$ADM/pvfs2-mkdir $M/enc/fresh >/dev/null 2>&1 && $ADM/pvfs2-enc policy get $M/enc/fresh | grep -q 'alg=A256GCM'"
+if [ -x $ADM/pvfs2-ln ]; then
+  $ADM/pvfs2-ln -s target $M/plain/lnk >/dev/null 2>&1 || true
+  check "plaintext symlink cannot move into encrypted dir" "! $W/rn $M/plain/lnk $M/enc/lnk && $ADM/pvfs2-stat $M/plain/lnk >/dev/null 2>&1"
+fi
+
+# Objects created while enforcement is off have no unlinked marker and
+# no bind stamp.  Turning enforcement on must not make them look new.
+pkill -f "$W/fs.conf" 2>/dev/null || true
+sleep 1
+sed -i 's/EncBoundaryEnforce yes/EncBoundaryEnforce no/' $W/fs.conf
+python3 - "$W/fs.conf" "$INST/sbin/pvfs2-server" <<'PY'
+import re, subprocess, sys
+conf, srv = sys.argv[1], sys.argv[2]
+for a in re.findall(r'Alias\s+(\S+)', open(conf).read()):
+    subprocess.call([srv, conf, "-f", "-a", a], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+for a in re.findall(r'Alias\s+(\S+)', open(conf).read()):
+    subprocess.call([srv, conf, "-a", a], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+PY
+sleep 3
+$ADM/pvfs2-mkdir $M/predir >/dev/null 2>&1
+echo pre-bytes > $W/pre.txt
+$ADM/pvfs2-cp $W/pre.txt $M/predir/f >/dev/null 2>&1
+$ADM/pvfs2-cp $W/pre.txt $M/prefile >/dev/null 2>&1
+$ADM/pvfs2-ln -s pretarget $M/prelnk >/dev/null 2>&1 || true
+pkill -f "$W/fs.conf" 2>/dev/null || true
+sleep 1
+sed -i 's/EncBoundaryEnforce no/EncBoundaryEnforce yes/' $W/fs.conf
+python3 - "$W/fs.conf" "$INST/sbin/pvfs2-server" <<'PY'
+import re, subprocess, sys
+conf, srv = sys.argv[1], sys.argv[2]
+for a in re.findall(r'Alias\s+(\S+)', open(conf).read()):
+    subprocess.call([srv, conf, "-f", "-a", a], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+for a in re.findall(r'Alias\s+(\S+)', open(conf).read()):
+    subprocess.call([srv, conf, "-a", a], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+PY
+sleep 3
+check "pre-existing unstamped dir cannot move into encrypted dir" "! $W/rn $M/predir $M/enc/predir && $ADM/pvfs2-cp $M/predir/f $W/pre.out >/dev/null 2>&1 && cmp -s $W/pre.txt $W/pre.out"
+check "pre-existing unstamped file cannot move into encrypted dir" "! $W/rn $M/prefile $M/enc/prefile && $ADM/pvfs2-cp $M/prefile $W/pre.out >/dev/null 2>&1 && cmp -s $W/pre.txt $W/pre.out"
+check "pre-existing unstamped symlink cannot move into encrypted dir" "! $W/rn $M/prelnk $M/enc/prelnk && $ADM/pvfs2-stat $M/prelnk >/dev/null 2>&1"
+
 echo "enc-boundary-smoke($MODE): $PASS passed, $FAIL failed"
 [ $FAIL = 0 ]

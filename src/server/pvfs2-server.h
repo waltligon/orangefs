@@ -405,6 +405,7 @@ struct PINT_server_enc_scratch
     char inherit[168];
     int inherit_len;
     int need_stamp;
+    int clear_unlinked;
     PVFS_hint stamp_hints;
     int stamp_index;
     int dfile_count;

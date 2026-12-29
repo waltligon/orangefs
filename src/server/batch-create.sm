@@ -13,6 +13,13 @@
 #include "gossip.h"
 #include "pvfs2-internal.h"
 #include "pint-security.h"
+#include "pint-enc-boundary.h"
+#include "server-config-mgr.h"
+
+enum
+{
+    BATCH_MARK_NEXT = 2
+};
 
 %%
 
@@ -28,6 +35,13 @@ machine pvfs2_batch_create_sm
     state create
     {
         run batch_create_create;
+        success => mark_unlinked;
+        default => final_response;
+    }
+
+    state mark_unlinked
+    {
+        run batch_create_mark_unlinked;
         default => final_response;
     }
 
@@ -68,6 +82,7 @@ static PINT_sm_action batch_create_create(
     int ret = -1;
     job_id_t i;
 
+    s_op->enc.stamp_index = 0;
     if(s_op->req->u.batch_create.object_count < 1)
     {
         js_p->error_code = -PVFS_EINVAL;
@@ -102,6 +117,43 @@ static PINT_sm_action batch_create_create(
         s_op->req->hints);
 
      return(ret);
+}
+
+static PINT_sm_action batch_create_mark_unlinked(
+        struct PINT_smcb *smcb, job_status_s *js_p)
+{
+    struct PINT_server_op *s_op = PINT_sm_frame(smcb, PINT_FRAME_CURRENT);
+    int ret;
+    job_id_t j_id;
+    int idx;
+
+    if (!PINT_enc_boundary_enabled() ||
+        s_op->req->u.batch_create.object_type != PVFS_TYPE_SYMLINK)
+    {
+        js_p->error_code = 0;
+        return SM_ACTION_COMPLETE;
+    }
+    if (js_p->error_code != 0 && s_op->enc.stamp_index > 0)
+    {
+        return SM_ACTION_COMPLETE;
+    }
+    idx = s_op->enc.stamp_index;
+    if (idx >= s_op->resp.u.batch_create.handle_count)
+    {
+        js_p->error_code = 0;
+        return SM_ACTION_COMPLETE;
+    }
+    s_op->enc.key[0].buffer = OFS_ENC_BIND_XATTR;
+    s_op->enc.key[0].buffer_sz = (int32_t) strlen(OFS_ENC_BIND_XATTR) + 1;
+    s_op->enc.val[0].buffer = OFS_ENC_BIND_UNLINKED;
+    s_op->enc.val[0].buffer_sz = (int32_t) strlen(OFS_ENC_BIND_UNLINKED) + 1;
+    s_op->enc.stamp_index = idx + 1;
+    ret = job_trove_keyval_write(s_op->req->u.batch_create.fs_id,
+                                 s_op->resp.u.batch_create.handle_array[idx],
+                                 &s_op->enc.key[0], &s_op->enc.val[0],
+                                 TROVE_SYNC, NULL, smcb, 0, js_p, &j_id,
+                                 server_job_context, s_op->req->hints);
+    return ret;
 }
 
 /*

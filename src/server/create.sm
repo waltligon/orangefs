@@ -18,6 +18,7 @@
 #include "pint-perf-counter.h"
 #include "pint-security.h"
 #include "pint-uid-map.h"
+#include "pint-enc-boundary.h"
 
 #define REPLACE_DONE 100
 
@@ -648,6 +649,10 @@ static PINT_sm_action write_keyvals(
         /* also need to set the layout as a keyval */
         keyval_count+= 2;
     }
+    if (PINT_enc_boundary_enabled())
+    {
+        keyval_count++;
+    }
 
     s_op->key_a = malloc(sizeof(PVFS_ds_keyval) * keyval_count);
     if(!s_op->key_a)
@@ -714,6 +719,16 @@ static PINT_sm_action write_keyvals(
             s_op->req->u.create.num_dfiles_req);
         s_op->val_a[3].buffer = &s_op->req->u.create.num_dfiles_req;
         s_op->val_a[3].buffer_sz = sizeof(s_op->req->u.create.num_dfiles_req);
+    }
+    if (PINT_enc_boundary_enabled())
+    {
+        int slot = s_op->resp.u.create.stuffed ? 4 : 2;
+        s_op->key_a[slot].buffer = OFS_ENC_BIND_XATTR;
+        s_op->key_a[slot].buffer_sz =
+            (int32_t) strlen(OFS_ENC_BIND_XATTR) + 1;
+        s_op->val_a[slot].buffer = OFS_ENC_BIND_UNLINKED;
+        s_op->val_a[slot].buffer_sz =
+            (int32_t) strlen(OFS_ENC_BIND_UNLINKED) + 1;
     }
 
     ret = job_trove_keyval_write_list(s_op->req->u.create.fs_id,
