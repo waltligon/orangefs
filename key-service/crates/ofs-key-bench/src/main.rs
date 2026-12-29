@@ -241,14 +241,6 @@ fn open_loop(args: &Args) {
     // measured from that scheduled time, so client queueing counts against
     // the result.  Requests run on a multi-thread runtime with many in flight.
     let client = Arc::new(Client::open(&args.config).expect("client"));
-    let nobj = args.objects.max(1);
-    let mut objs = Vec::new();
-    for i in 0..nobj {
-        let oid = oid_from_handle(args.fs, 10_000 + i);
-        let created = client.get_dek(args.fs, &oid, &args.kek, &[], 0).expect("create");
-        objs.push((oid, created.version, created.wrapped.clone()));
-    }
-    let objs = Arc::new(objs);
     let batch = args.batch.max(1);
     let rate = args.rate.max(1);
     let secs = args.seconds.max(1);
@@ -257,6 +249,19 @@ fn open_loop(args: &Args) {
         .enable_all()
         .build()
         .expect("runtime");
+    // Create the objects from inside the generator runtime so the pooled
+    // connections, and their reader and writer tasks, live on it too.
+    let nobj = args.objects.max(1);
+    let objs = rt.block_on(async {
+        let mut objs = Vec::new();
+        for i in 0..nobj {
+            let oid = oid_from_handle(args.fs, 10_000 + i);
+            let created = client.get_dek(args.fs, &oid, &args.kek, &[], 0).expect("create");
+            objs.push((oid, created.version, created.wrapped.clone()));
+        }
+        objs
+    });
+    let objs = Arc::new(objs);
     // Warm the connection pool on this runtime.
     rt.block_on(async {
         for i in 0..16usize {
@@ -266,6 +271,9 @@ fn open_loop(args: &Args) {
     });
     let total = rate * secs;
     let lats = Arc::new(std::sync::Mutex::new(Vec::<u64>::with_capacity(total as usize)));
+    // Service time: from the moment the request task starts to its reply.
+    // The difference from the scheduled-time latency is generator delay.
+    let svc = Arc::new(std::sync::Mutex::new(Vec::<u64>::with_capacity(total as usize)));
     let errs = Arc::new(AtomicU64::new(0));
     let inflight = Arc::new(AtomicU64::new(0));
     let overload = Arc::new(AtomicU64::new(0));
@@ -277,18 +285,16 @@ fn open_loop(args: &Args) {
     let mut late_max = Duration::ZERO;
     for i in 0..total {
         let sched = start + Duration::from_nanos((i as f64 * period) as u64);
+        // Sleep-paced, no spinning, so the pacing thread does not take a
+        // core from the runtime.  Requests that came due while it slept are
+        // issued together; latency still counts from each scheduled time.
         loop {
             let now = Instant::now();
             if now >= sched {
                 late_max = late_max.max(now - sched);
                 break;
             }
-            let left = sched - now;
-            if left > Duration::from_micros(300) {
-                std::thread::sleep(left - Duration::from_micros(200));
-            } else {
-                std::hint::spin_loop();
-            }
+            std::thread::sleep((sched - now).max(Duration::from_micros(100)));
         }
         if inflight.load(Ordering::Relaxed) >= max_inflight {
             overload.fetch_add(1, Ordering::Relaxed);
@@ -300,10 +306,12 @@ fn open_loop(args: &Args) {
         let kek = args.kek.clone();
         let fs = args.fs;
         let lats = lats.clone();
+        let svc = svc.clone();
         let errs = errs.clone();
         let inflight = inflight.clone();
         let per_sec = per_sec.clone();
         handle.spawn(async move {
+            let issued = Instant::now();
             let idx = (i as usize * 7919) % objs.len();
             let r = if batch == 1 {
                 let (oid, ver, w) = &objs[idx];
@@ -321,6 +329,7 @@ fn open_loop(args: &Args) {
             match r {
                 Ok(()) => {
                     lats.lock().unwrap().push(lat.as_nanos() as u64);
+                    svc.lock().unwrap().push(issued.elapsed().as_nanos() as u64);
                     let s = Instant::now().saturating_duration_since(start).as_secs() as usize;
                     if s < per_sec.len() {
                         per_sec[s].fetch_add(batch as u64, Ordering::Relaxed);
@@ -341,10 +350,12 @@ fn open_loop(args: &Args) {
     let mut l = lats.lock().unwrap().clone();
     l.sort_unstable();
     let done = l.len() as u64;
+    let mut sv = svc.lock().unwrap().clone();
+    sv.sort_unstable();
     let secs_full: Vec<u64> = per_sec.iter().take(secs as usize).map(|a| a.load(Ordering::Relaxed)).collect();
     let (mn, mx) = secs_full.iter().skip(1).fold((u64::MAX, 0u64), |(a, b), &x| (a.min(x), b.max(x)));
     println!(
-        "mode=open-loop batch={} offered={}/s offered_keys={}/s achieved_keys={:.1}/s per_sec_keys_min={} per_sec_keys_max={} ok={} errors={} overload={} pacing_late_max_us={} p50_us={:.1} p99_us={:.1} p999_us={:.1} max_us={:.1}",
+        "mode=open-loop batch={} offered={}/s offered_keys={}/s achieved_keys={:.1}/s per_sec_keys_min={} per_sec_keys_max={} ok={} errors={} overload={} pacing_late_max_us={} p50_us={:.1} p99_us={:.1} p999_us={:.1} max_us={:.1} svc_p50_us={:.1} svc_p99_us={:.1}",
         batch,
         rate,
         rate * batch as u64,
@@ -359,6 +370,8 @@ fn open_loop(args: &Args) {
         pct(&l, 0.99) as f64 / 1000.0,
         pct(&l, 0.999) as f64 / 1000.0,
         l.last().copied().unwrap_or(0) as f64 / 1000.0,
+        pct(&sv, 0.50) as f64 / 1000.0,
+        pct(&sv, 0.99) as f64 / 1000.0,
     );
     drop(rt);
 }

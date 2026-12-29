@@ -81,7 +81,7 @@ cfgs="user1.toml,user2.toml,user3.toml,user4.toml,user5.toml,user6.toml,user7.to
 # ---------------------------------------------------------------- run
 # Pinning: keyd on KEYD_CPUS, generators on GEN_CPUS.  Defaults fit an
 # 8-vCPU box.  SECS is the length of each run; REPEAT repeats key runs.
-stop_all(){ pkill -f "$OUT/keyd.toml" 2>/dev/null; pkill -f "$OUT/c[0-2].toml" 2>/dev/null; true; }
+stop_all(){ pkill -f "$OUT/keyd.toml" 2>/dev/null || true; pkill -f "$OUT/c[0-2].toml" 2>/dev/null || true; }
 trap stop_all EXIT
 KEYD_CPUS="${KEYD_CPUS:-0-3}"
 GEN_CPUS="${GEN_CPUS:-4-7}"
