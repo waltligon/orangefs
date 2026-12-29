@@ -1,0 +1,13 @@
+[package]
+name = "ofs-key-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+aes-gcm.workspace = true
+rand.workspace = true
+sha2.workspace = true
+zeroize.workspace = true
+thiserror.workspace = true

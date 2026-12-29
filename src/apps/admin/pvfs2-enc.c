@@ -46,6 +46,12 @@
 
 #include <openssl/crypto.h>
 
+#ifdef OFS_KEY_SERVICE
+#include "ofs_key_client.h"
+static OfsKeyClient *g_keysvc;
+#endif
+static const char *g_keysvc_cfg;
+
 /* plaintext per PVFS I/O call: 4 MiB (64 x 64 KiB chunks by default) */
 #define BATCH_BYTES (4u * 1024u * 1024u)
 
@@ -529,19 +535,48 @@ static int do_put(const char *kekfile, const char *kek_id_arg,
     }
     if (haspol == 0)
     {
-        if (kek_for_id(ring, kekfile, kek_id_arg, pol.kek_id, kek))
+        if (g_keysvc_cfg != NULL)
+        {
+            strcpy(kek_id, pol.kek_id);
+        }
+        else if (kek_for_id(ring, kekfile, kek_id_arg, pol.kek_id, kek))
         {
             fprintf(stderr, "pvfs2-enc: directory policy requires KEK "
                     "'%s'; nothing written\n", pol.kek_id);
             goto out;
         }
-        strcpy(kek_id, pol.kek_id);
+        else
+        {
+            strcpy(kek_id, pol.kek_id);
+        }
         cs = pol.chunk_size;
         if (opt_chunk || opt_stripe || opt_max)
         {
             fprintf(stderr, "pvfs2-enc: note: directory policy sets the "
                     "chunk size (%u); sizing options ignored\n",
                     (unsigned) cs);
+        }
+    }
+    else if (g_keysvc_cfg != NULL)
+    {
+        /* Key-service mode: the policy or --kek-id names the key.  The KEK
+           itself never enters this process. */
+        const char *id = kek_id_arg;
+        if (id == NULL)
+        {
+            fprintf(stderr, "pvfs2-enc: --kek-id is required with "
+                    "--key-service when the directory has no policy\n");
+            goto out;
+        }
+        if (!PINT_enc_kek_id_valid(id))
+        {
+            fprintf(stderr, "pvfs2-enc: invalid --kek-id\n");
+            goto out;
+        }
+        strcpy(kek_id, id);
+        if (choose_chunk(parent, &cs, &stripe))
+        {
+            goto out;
         }
     }
     else if (kekfile != NULL || getenv("PVFS2_ENC_KEK_FILE") != NULL)
@@ -600,11 +635,45 @@ static int do_put(const char *kekfile, const char *kek_id_arg,
     oid_of(ref, oid);
     if (encrypt)
     {
-        ret = PINT_enc_ctx_create(&ctx, oid, ps, cs, kek, kek_id, &hdr);
-        if (ret)
+#ifdef OFS_KEY_SERVICE
+        if (g_keysvc != NULL)
         {
-            fprintf(stderr, "pvfs2-enc: %s\n", PINT_enc_strerror(ret));
-            goto out;
+            unsigned char dek[OFS_ENC_DEK_LEN];
+            unsigned char wrapped[OFS_ENC_KS_WRAPPED_LEN];
+            uint32_t wlen = sizeof(wrapped), ver = 0;
+            if (ofs_key_get_dek(g_keysvc, (uint32_t) fs_id, oid, kek_id,
+                                NULL, 0, 0, dek, &ver, wrapped, &wlen) != 0 ||
+                wlen != OFS_ENC_KS_WRAPPED_LEN)
+            {
+                fprintf(stderr, "pvfs2-enc: key service refused a DEK for "
+                        "'%s'; nothing written\n", kek_id);
+                OPENSSL_cleanse(dek, sizeof(dek));
+                goto out;
+            }
+            memset(&hdr, 0, sizeof(hdr));
+            hdr.plaintext_size = ps;
+            hdr.chunk_size = cs;
+            strcpy(hdr.kek_id, kek_id);
+            hdr.wrap_kind = OFS_ENC_WRAP_KS1;
+            hdr.kek_version = ver;
+            memcpy(hdr.ks_wrapped, wrapped, OFS_ENC_KS_WRAPPED_LEN);
+            ret = PINT_enc_ctx_install_dek(&ctx, oid, ps, cs, dek);
+            OPENSSL_cleanse(dek, sizeof(dek));
+            if (ret)
+            {
+                fprintf(stderr, "pvfs2-enc: %s\n", PINT_enc_strerror(ret));
+                goto out;
+            }
+        }
+        else
+#endif
+        {
+            ret = PINT_enc_ctx_create(&ctx, oid, ps, cs, kek, kek_id, &hdr);
+            if (ret)
+            {
+                fprintf(stderr, "pvfs2-enc: %s\n", PINT_enc_strerror(ret));
+                goto out;
+            }
         }
     }
     nbmax = batch_chunks(cs);
@@ -934,6 +1003,32 @@ static int do_get(const char *kekfile, const char *ring, uint64_t off,
     {
         goto out;
     }
+    oid_of(ref, oid);
+    if (hdr.wrap_kind == OFS_ENC_WRAP_KS1)
+    {
+#ifdef OFS_KEY_SERVICE
+        unsigned char dek[OFS_ENC_DEK_LEN];
+        if (g_keysvc == NULL ||
+            ofs_key_get_dek(g_keysvc, (uint32_t) fs_id, oid, hdr.kek_id,
+                            hdr.ks_wrapped, OFS_ENC_KS_WRAPPED_LEN,
+                            hdr.kek_version, dek, NULL, NULL, NULL) != 0)
+        {
+            fprintf(stderr, "pvfs2-enc: key service could not unwrap '%s'\n",
+                    hdr.kek_id);
+            OPENSSL_cleanse(dek, sizeof(dek));
+            goto out;
+        }
+        ret = PINT_enc_ctx_install_dek(&ctx, oid, hdr.plaintext_size,
+                                       hdr.chunk_size, dek);
+        OPENSSL_cleanse(dek, sizeof(dek));
+#else
+        fprintf(stderr, "pvfs2-enc: object uses key-service wrapping; "
+                "rebuild pvfs2-enc with the key-service client\n");
+        goto out;
+#endif
+    }
+    else
+    {
     /* KEK named by the header from the ring, else the KEK file as given
        (a wrong key is caught by the authenticated DEK unwrap) */
     if (ring == NULL) ring = getenv("PVFS2_ENC_KEK_RING");
@@ -945,8 +1040,8 @@ static int do_get(const char *kekfile, const char *ring, uint64_t off,
             goto out;
         }
     }
-    oid_of(ref, oid);
     ret = PINT_enc_ctx_open(&ctx, oid, kek, &hdr);
+    }
     if (ret)
     {
         fprintf(stderr, "pvfs2-enc: %s\n", PINT_enc_strerror(ret));
@@ -1108,6 +1203,7 @@ int main(int argc, char **argv)
         { "chunk-size",  required_argument, NULL, 'c' },
         { "stripe-size", required_argument, NULL, 's' },
         { "max-chunk",   required_argument, NULL, 'm' },
+        { "key-service", required_argument, NULL, 'K' },
         { "help",     no_argument,       NULL, 'h' },
         { NULL, 0, NULL, 0 } };
     const char *kekfile = NULL, *kek_id = NULL, *ring = NULL, *cmd;
@@ -1140,11 +1236,12 @@ int main(int argc, char **argv)
         sub = argv[2];
         optind = 3;
     }
-    while ((ch = getopt_long(argc, argv, "k:i:o:l:r:c:s:m:h", lo,
+    while ((ch = getopt_long(argc, argv, "k:i:o:l:r:c:s:m:K:h", lo,
                              NULL)) != -1)
     {
         switch (ch)
         {
+            case 'K': g_keysvc_cfg = optarg; break;
             case 'k': kekfile = optarg; break;
             case 'i': kek_id = optarg; break;
             case 'o': off = strtoull(optarg, NULL, 10); break;
@@ -1164,6 +1261,19 @@ int main(int argc, char **argv)
         usage();
         return 2;
     }
+    if (g_keysvc_cfg == NULL)
+    {
+        g_keysvc_cfg = getenv("PVFS2_ENC_KEY_SERVICE");
+    }
+#ifdef OFS_KEY_SERVICE
+    if (g_keysvc_cfg != NULL &&
+        ofs_key_client_open(g_keysvc_cfg, &g_keysvc) != 0)
+    {
+        fprintf(stderr, "pvfs2-enc: cannot open key service config %s\n",
+                g_keysvc_cfg);
+        return 1;
+    }
+#endif
     ret = PVFS_util_init_defaults();
     if (ret < 0)
     {
@@ -1189,5 +1299,11 @@ int main(int argc, char **argv)
     else
         ret = do_info(argv[optind]);
     PVFS_sys_finalize();
+#ifdef OFS_KEY_SERVICE
+    if (g_keysvc != NULL)
+    {
+        ofs_key_client_close(g_keysvc);
+    }
+#endif
     return ret;
 }

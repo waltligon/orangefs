@@ -1,0 +1,20 @@
+[package]
+name = "ofs-key-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ofs-key-bench"
+path = "src/main.rs"
+
+[dependencies]
+ofs-key-proto.workspace = true
+ofs-key-client = { path = "../ofs-key-client" }
+tokio.workspace = true
+tokio-rustls.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+clap.workspace = true
+libc.workspace = true

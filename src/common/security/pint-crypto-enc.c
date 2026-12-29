@@ -474,10 +474,22 @@ out:
 /* canonical header fields covered by the DEK wrap */
 static int header_fields(const PINT_enc_header *hdr, char *buf, size_t n)
 {
-    int r = snprintf(buf, n, ENC_MAGIC ";alg=" ENC_ALG_NAME ";cs=%lu;ps=%llu"
+    int r;
+    if (hdr->wrap_kind == OFS_ENC_WRAP_KS1)
+    {
+        r = snprintf(buf, n, ENC_MAGIC ";alg=" ENC_ALG_NAME ";cs=%lu;ps=%llu"
+                     ";kek=%s;wrap=KS1;kv=%lu",
+                     (unsigned long) hdr->chunk_size,
+                     (unsigned long long) hdr->plaintext_size, hdr->kek_id,
+                     (unsigned long) hdr->kek_version);
+    }
+    else
+    {
+        r = snprintf(buf, n, ENC_MAGIC ";alg=" ENC_ALG_NAME ";cs=%lu;ps=%llu"
                      ";kek=%s;wrap=" ENC_ALG_NAME,
                      (unsigned long) hdr->chunk_size,
                      (unsigned long long) hdr->plaintext_size, hdr->kek_id);
+    }
     if (r < 0 || (size_t) r >= n)
     {
         return -1;
@@ -609,6 +621,32 @@ int PINT_enc_ctx_open(PINT_enc_ctx *ctx,
     return OFS_ENC_OK;
 }
 
+int PINT_enc_ctx_install_dek(PINT_enc_ctx *ctx,
+                             const unsigned char oid[OFS_ENC_OID_LEN],
+                             uint64_t plaintext_size, uint32_t cs,
+                             const unsigned char dek[OFS_ENC_DEK_LEN])
+{
+    int ret;
+
+    if (!ctx || !oid || !dek || !PINT_enc_chunk_size_valid(cs))
+    {
+        return OFS_ENC_ERR_ARG;
+    }
+    memset(ctx, 0, sizeof(*ctx));
+    memcpy(ctx->dek, dek, OFS_ENC_DEK_LEN);
+    memcpy(ctx->oid, oid, OFS_ENC_OID_LEN);
+    ctx->plaintext_size = plaintext_size;
+    ctx->chunk_size = cs;
+    ret = derive_nonce_key(ctx);
+    if (ret != OFS_ENC_OK)
+    {
+        PINT_enc_ctx_cleanse(ctx);
+        return ret;
+    }
+    ctx->ready = 1;
+    return OFS_ENC_OK;
+}
+
 void PINT_enc_ctx_cleanse(PINT_enc_ctx *ctx)
 {
     if (ctx != NULL)
@@ -691,7 +729,7 @@ int PINT_enc_header_encode(const PINT_enc_header *hdr, char *buf,
                            size_t buf_len, size_t *out_len)
 {
     char f[OFS_ENC_HDR_MAX];
-    unsigned char wn[24], wd[72];
+    unsigned char wn[24], wd[96];
     int fl, r;
 
     if (!hdr || !buf || !PINT_enc_kek_id_valid(hdr->kek_id) ||
@@ -704,10 +742,18 @@ int PINT_enc_header_encode(const PINT_enc_header *hdr, char *buf,
     {
         return OFS_ENC_ERR_FORMAT;
     }
-    EVP_EncodeBlock(wn, hdr->wrap_nonce, OFS_ENC_NONCE_LEN);     /* 16 */
-    EVP_EncodeBlock(wd, hdr->wrapped_dek, OFS_ENC_WRAPPED_LEN);  /* 64 */
-    r = snprintf(buf, buf_len, "%s;wn=%s;wd=%s", f, (char *) wn,
-                 (char *) wd);
+    if (hdr->wrap_kind == OFS_ENC_WRAP_KS1)
+    {
+        EVP_EncodeBlock(wd, hdr->ks_wrapped, OFS_ENC_KS_WRAPPED_LEN); /* 80 */
+        r = snprintf(buf, buf_len, "%s;wd=%s", f, (char *) wd);
+    }
+    else
+    {
+        EVP_EncodeBlock(wn, hdr->wrap_nonce, OFS_ENC_NONCE_LEN);     /* 16 */
+        EVP_EncodeBlock(wd, hdr->wrapped_dek, OFS_ENC_WRAPPED_LEN);  /* 64 */
+        r = snprintf(buf, buf_len, "%s;wn=%s;wd=%s", f, (char *) wn,
+                     (char *) wd);
+    }
     if (r < 0 || (size_t) r >= buf_len)
     {
         return OFS_ENC_ERR_ARG;
@@ -851,8 +897,27 @@ int PINT_enc_header_decode(const char *buf, size_t len,
         }
         else if (!strcmp(tok, "wrap") && !(seen & 32))
         {
-            if (strcmp(eq, ENC_ALG_NAME)) return OFS_ENC_ERR_FORMAT;
+            if (!strcmp(eq, ENC_ALG_NAME))
+            {
+                hdr->wrap_kind = OFS_ENC_WRAP_LOCAL;
+            }
+            else if (!strcmp(eq, "KS1"))
+            {
+                hdr->wrap_kind = OFS_ENC_WRAP_KS1;
+            }
+            else
+            {
+                return OFS_ENC_ERR_FORMAT;
+            }
             seen |= 32;
+        }
+        else if (!strcmp(tok, "kv") && !(seen & 256))
+        {
+            uint64_t v;
+            if (parse_dec(eq, &v) || v == 0 || v > 0xffffffffu)
+                return OFS_ENC_ERR_FORMAT;
+            hdr->kek_version = (uint32_t) v;
+            seen |= 256;
         }
         else if (!strcmp(tok, "wn") && !(seen & 64))
         {
@@ -862,8 +927,17 @@ int PINT_enc_header_decode(const char *buf, size_t len,
         }
         else if (!strcmp(tok, "wd") && !(seen & 128))
         {
-            if (b64_exact(eq, strlen(eq), hdr->wrapped_dek,
-                          OFS_ENC_WRAPPED_LEN)) return OFS_ENC_ERR_FORMAT;
+            if (hdr->wrap_kind == OFS_ENC_WRAP_KS1)
+            {
+                if (b64_exact(eq, strlen(eq), hdr->ks_wrapped,
+                              OFS_ENC_KS_WRAPPED_LEN))
+                    return OFS_ENC_ERR_FORMAT;
+            }
+            else if (b64_exact(eq, strlen(eq), hdr->wrapped_dek,
+                               OFS_ENC_WRAPPED_LEN))
+            {
+                return OFS_ENC_ERR_FORMAT;
+            }
             seen |= 128;
         }
         else
@@ -871,7 +945,15 @@ int PINT_enc_header_decode(const char *buf, size_t len,
             return OFS_ENC_ERR_FORMAT;
         }
     }
-    if (seen != 255)
+    if (hdr->wrap_kind == OFS_ENC_WRAP_KS1)
+    {
+        /* magic, alg, cs, ps, kek, wrap, kv, wd.  No local wrap nonce. */
+        if (seen != (1|2|4|8|16|32|128|256))
+        {
+            return OFS_ENC_ERR_FORMAT;
+        }
+    }
+    else if (seen != 255)
     {
         return OFS_ENC_ERR_FORMAT;
     }
