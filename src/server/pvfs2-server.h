@@ -409,7 +409,8 @@ struct PINT_server_enc_scratch
     PVFS_hint stamp_hints;
     int stamp_index;
     int dfile_count;
-    PVFS_handle dfiles[64];
+    PVFS_handle *dfiles;
+    PVFS_handle parent_handle;
 };
 
 struct PINT_server_crdirent_op

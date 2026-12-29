@@ -839,7 +839,7 @@ static PINT_sm_action mkdir_directory_keyval_setattr(
         /* Server-owned marker: this directory has never been linked. */
         s_op->key_a[k].buffer = OFS_ENC_BIND_XATTR;
         s_op->key_a[k].buffer_sz = (int32_t) strlen(OFS_ENC_BIND_XATTR) + 1;
-        s_op->val_a[k].buffer = OFS_ENC_BIND_UNLINKED;
+        s_op->val_a[k].buffer = (void *) OFS_ENC_BIND_UNLINKED;
         s_op->val_a[k].buffer_sz = (int32_t) strlen(OFS_ENC_BIND_UNLINKED) + 1;
         k++;
     }

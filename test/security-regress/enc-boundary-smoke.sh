@@ -29,6 +29,7 @@ if [ "$MODE" = key ]; then
   openssl pkey -in $W/k/c.pem -pubout >> $W/k/ks 2>/dev/null
   mkdir -p $INST/etc
   cp $W/k/c.pem $INST/etc/pvfs2-clientkey.pem
+  export PVFS2KEY_FILE=$W/k/c.pem
   SEC="--keystore $W/k/ks --serverkey $W/k/s${PORT}.pem"
 elif [ "$MODE" = pki ]; then
   LPORT=$((PORT+20))
@@ -329,6 +330,93 @@ sleep 3
 check "pre-existing unstamped dir cannot move into encrypted dir" "! $W/rn $M/predir $M/enc/predir && $ADM/pvfs2-cp $M/predir/f $W/pre.out >/dev/null 2>&1 && cmp -s $W/pre.txt $W/pre.out"
 check "pre-existing unstamped file cannot move into encrypted dir" "! $W/rn $M/prefile $M/enc/prefile && $ADM/pvfs2-cp $M/prefile $W/pre.out >/dev/null 2>&1 && cmp -s $W/pre.txt $W/pre.out"
 check "pre-existing unstamped symlink cannot move into encrypted dir" "! $W/rn $M/prelnk $M/enc/prelnk && $ADM/pvfs2-stat $M/prelnk >/dev/null 2>&1"
+
+# Replacing rename is CHDIRENT.  Compare the incoming object with the
+# destination directory, and refuse a still-unlinked object.
+$ADM/pvfs2-mkdir $M/enc/repldst >/dev/null 2>&1
+$ADM/pvfs2-mkdir $M/plain/replsrc >/dev/null 2>&1
+check "plaintext dir cannot replace encrypted dir" "! $W/rn $M/plain/replsrc $M/enc/repldst && $ADM/pvfs2-stat $M/enc/repldst >/dev/null 2>&1"
+$ADM/pvfs2-mkdir $M/enc/replsame >/dev/null 2>&1
+check "same-policy dir can replace encrypted dir" "$W/rn $M/enc/replsame $M/enc/repldst && $ADM/pvfs2-stat $M/enc/repldst >/dev/null 2>&1"
+echo plain-repl > $W/plainrepl.txt
+$ADM/pvfs2-cp $W/plainrepl.txt $M/plain/replfile >/dev/null 2>&1
+check "plaintext file cannot replace encrypted file" "! $W/rn $M/plain/replfile $M/enc/final && $ADM/pvfs2-enc get $M/enc/final $W/enc.out >/dev/null 2>&1"
+
+# Header without a bind stamp: create the encrypted file while enforcement is off.
+pkill -f "$W/fs.conf" 2>/dev/null || true
+sleep 1
+sed -i 's/EncBoundaryEnforce yes/EncBoundaryEnforce no/' $W/fs.conf
+python3 - "$W/fs.conf" "$INST/sbin/pvfs2-server" <<'PY'
+import re, subprocess, sys
+conf, srv = sys.argv[1], sys.argv[2]
+for a in re.findall(r'Alias\s+(\S+)', open(conf).read()):
+    subprocess.call([srv, conf, "-f", "-a", a], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+for a in re.findall(r'Alias\s+(\S+)', open(conf).read()):
+    subprocess.call([srv, conf, "-a", a], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+PY
+sleep 3
+echo header-only > $W/hdronly.txt
+$ADM/pvfs2-enc put $W/hdronly.txt $M/enc/hdronly >/dev/null 2>&1
+pkill -f "$W/fs.conf" 2>/dev/null || true
+sleep 1
+sed -i 's/EncBoundaryEnforce no/EncBoundaryEnforce yes/' $W/fs.conf
+python3 - "$W/fs.conf" "$INST/sbin/pvfs2-server" <<'PY'
+import re, subprocess, sys
+conf, srv = sys.argv[1], sys.argv[2]
+for a in re.findall(r'Alias\s+(\S+)', open(conf).read()):
+    subprocess.call([srv, conf, "-f", "-a", a], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+for a in re.findall(r'Alias\s+(\S+)', open(conf).read()):
+    subprocess.call([srv, conf, "-a", a], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+PY
+sleep 3
+$ADM/pvfs2-cp $W/plainrepl.txt $M/plain/replhdr >/dev/null 2>&1
+check "plaintext file cannot replace header-only encrypted file" "! $W/rn $M/plain/replhdr $M/enc/hdronly && $ADM/pvfs2-enc get $M/enc/hdronly $W/hdr.out >/dev/null 2>&1 && cmp -s $W/hdronly.txt $W/hdr.out"
+echo rewritten > $W/hdrnew.txt
+$ADM/pvfs2-enc put $W/hdrnew.txt $M/enc/.hdronly.new >/dev/null 2>&1
+check "staged rewrite can replace header-only encrypted file" "$W/rn $M/enc/.hdronly.new $M/enc/hdronly && $ADM/pvfs2-enc get $M/enc/hdronly $W/hdr.out >/dev/null 2>&1 && cmp -s $W/hdrnew.txt $W/hdr.out"
+
+if [ "$MODE" != none ]; then
+  cat > $W/stamp.c <<'EOF'
+#include <stdio.h>
+#include <string.h>
+#include "pvfs2.h"
+int main(int argc, char **argv) {
+    PVFS_fs_id fs; char path[PVFS_NAME_MAX]; PVFS_credential cred;
+    PVFS_sysresp_lookup lk; PVFS_ds_keyval key, val; PVFS_hint hint = PVFS_HINT_NULL;
+    uint32_t one = 1; int rc;
+    if (PVFS_util_init_defaults() || PVFS_util_gen_credential_defaults(&cred)) return 2;
+    if (PVFS_util_resolve(argv[1], &fs, path, PVFS_NAME_MAX)) return 2;
+    if (PVFS_sys_lookup(fs, path, &cred, &lk, PVFS2_LOOKUP_LINK_FOLLOW, NULL)) return 2;
+    key.buffer = "user.ofs.enc.bind"; key.buffer_sz = strlen(key.buffer) + 1;
+    val.buffer = "none"; val.buffer_sz = 5;
+    PVFS_hint_add(&hint, "pvfs.hint.enc_stamp", sizeof(one), &one);
+    rc = PVFS_sys_seteattr(lk.ref, &cred, &key, &val, 0, hint);
+    PVFS_hint_free(&hint);
+    PVFS_sys_finalize();
+    return rc == 0 ? 0 : 1;
+}
+EOF
+  gcc -o $W/stamp $W/stamp.c -I$INST/include -L$INST/lib -lpvfs2 -lpthread >$W/stamp.build 2>&1
+  check "client stamp hint cannot set the bind marker" "! $W/stamp $M/enc/final && $ADM/pvfs2-xattr -t -k user.ofs.enc.bind $M/enc/final | grep -vq 'Value : \"none\"'"
+fi
+
+# Unstuffing adds datafiles.  Those datafiles must carry the metafile bind
+# so an unaware read of the expanded file stays refused.
+pkill -f "$W/fs.conf" 2>/dev/null || true
+sleep 1
+sed -i 's/FileStuffing no/FileStuffing yes/' $W/fs.conf
+python3 - "$W/fs.conf" "$INST/sbin/pvfs2-server" <<'PY'
+import re, subprocess, sys
+conf, srv = sys.argv[1], sys.argv[2]
+for a in re.findall(r'Alias\s+(\S+)', open(conf).read()):
+    subprocess.call([srv, conf, "-f", "-a", a], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+for a in re.findall(r'Alias\s+(\S+)', open(conf).read()):
+    subprocess.call([srv, conf, "-a", a], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+PY
+sleep 3
+dd if=/dev/zero of=$W/big.txt bs=1024 count=64 2>/dev/null
+$ADM/pvfs2-enc put $W/big.txt $M/enc/big >/dev/null 2>&1
+check "unstuffed encrypted file stays unreadable to unaware client" "$ADM/pvfs2-enc get $M/enc/big $W/big.out >/dev/null 2>&1 && cmp -s $W/big.txt $W/big.out && ! $ADM/pvfs2-cp $M/enc/big $W/big.raw >/dev/null 2>&1"
 
 echo "enc-boundary-smoke($MODE): $PASS passed, $FAIL failed"
 [ $FAIL = 0 ]

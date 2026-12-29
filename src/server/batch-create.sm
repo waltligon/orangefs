@@ -18,7 +18,7 @@
 
 enum
 {
-    BATCH_MARK_NEXT = 2
+    BATCH_MARK_DONE = 2
 };
 
 %%
@@ -42,6 +42,14 @@ machine pvfs2_batch_create_sm
     state mark_unlinked
     {
         run batch_create_mark_unlinked;
+        success => mark_unlinked;
+        BATCH_MARK_DONE => mark_done;
+        default => final_response;
+    }
+
+    state mark_done
+    {
+        run batch_create_mark_done;
         default => final_response;
     }
 
@@ -130,22 +138,22 @@ static PINT_sm_action batch_create_mark_unlinked(
     if (!PINT_enc_boundary_enabled() ||
         s_op->req->u.batch_create.object_type != PVFS_TYPE_SYMLINK)
     {
-        js_p->error_code = 0;
+        js_p->error_code = BATCH_MARK_DONE;
         return SM_ACTION_COMPLETE;
     }
-    if (js_p->error_code != 0 && s_op->enc.stamp_index > 0)
+    if (js_p->error_code < 0 && s_op->enc.stamp_index > 0)
     {
         return SM_ACTION_COMPLETE;
     }
     idx = s_op->enc.stamp_index;
     if (idx >= s_op->resp.u.batch_create.handle_count)
     {
-        js_p->error_code = 0;
+        js_p->error_code = BATCH_MARK_DONE;
         return SM_ACTION_COMPLETE;
     }
     s_op->enc.key[0].buffer = OFS_ENC_BIND_XATTR;
     s_op->enc.key[0].buffer_sz = (int32_t) strlen(OFS_ENC_BIND_XATTR) + 1;
-    s_op->enc.val[0].buffer = OFS_ENC_BIND_UNLINKED;
+    s_op->enc.val[0].buffer = (void *) OFS_ENC_BIND_UNLINKED;
     s_op->enc.val[0].buffer_sz = (int32_t) strlen(OFS_ENC_BIND_UNLINKED) + 1;
     s_op->enc.stamp_index = idx + 1;
     ret = job_trove_keyval_write(s_op->req->u.batch_create.fs_id,
@@ -154,6 +162,14 @@ static PINT_sm_action batch_create_mark_unlinked(
                                  TROVE_SYNC, NULL, smcb, 0, js_p, &j_id,
                                  server_job_context, s_op->req->hints);
     return ret;
+}
+
+static PINT_sm_action batch_create_mark_done(
+        struct PINT_smcb *smcb, job_status_s *js_p)
+{
+    (void) smcb;
+    js_p->error_code = 0;
+    return SM_ACTION_COMPLETE;
 }
 
 /*

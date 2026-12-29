@@ -589,8 +589,12 @@ A directory can ask for every file written into it to be encrypted:
   inside the same directory is a same-policy rename and is allowed.
   A missing policy, header, or bind stamp does not mean the object is
   new.  `mkdir`, `create`, and symlink creation write the server-owned
-  bind value `unlinked`, which clients cannot set or clear.  Only the
-  first link of an object that still carries that marker may inherit
+  bind value `!unlinked`.  A client cannot set or clear it through a
+  normal request.  The server honors the internal stamp hint only when
+  the capability issuer is a server and the capability is a
+  server-to-server capability.  In security mode none signatures are not
+  checked, so a client can still present that hint.
+  Only the first link of an object that still carries that marker may inherit
   the parent policy.  The first link replaces the marker.  A directory
   or file that already existed, including one created before
   enforcement was turned on, is refused when the move would cross a

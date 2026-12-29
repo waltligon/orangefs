@@ -726,7 +726,7 @@ static PINT_sm_action write_keyvals(
         s_op->key_a[slot].buffer = OFS_ENC_BIND_XATTR;
         s_op->key_a[slot].buffer_sz =
             (int32_t) strlen(OFS_ENC_BIND_XATTR) + 1;
-        s_op->val_a[slot].buffer = OFS_ENC_BIND_UNLINKED;
+        s_op->val_a[slot].buffer = (void *) OFS_ENC_BIND_UNLINKED;
         s_op->val_a[slot].buffer_sz =
             (int32_t) strlen(OFS_ENC_BIND_UNLINKED) + 1;
     }

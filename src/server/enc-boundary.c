@@ -485,11 +485,20 @@ static int enc_getattr_comp(void *v_p, struct PVFS_server_resp *resp_p, int i)
     if (resp_p->u.getattr.attr.objtype == PVFS_TYPE_METAFILE &&
         (resp_p->u.getattr.attr.mask & PVFS_ATTR_META_DFILES) &&
         resp_p->u.getattr.attr.u.meta.dfile_array &&
-        resp_p->u.getattr.attr.u.meta.dfile_count > 0 &&
-        resp_p->u.getattr.attr.u.meta.dfile_count <= 64)
+        resp_p->u.getattr.attr.u.meta.dfile_count > 0)
     {
         uint32_t n = resp_p->u.getattr.attr.u.meta.dfile_count;
         uint32_t k;
+        if (n > 4096)
+        {
+            return -PVFS_EIO;
+        }
+        free(s_op->enc.dfiles);
+        s_op->enc.dfiles = malloc(n * sizeof(PVFS_handle));
+        if (s_op->enc.dfiles == NULL)
+        {
+            return -PVFS_ENOMEM;
+        }
         for (k = 0; k < n; k++)
             s_op->enc.dfiles[k] = resp_p->u.getattr.attr.u.meta.dfile_array[k];
         s_op->enc.dfile_count = (int) n;
@@ -716,6 +725,9 @@ static PINT_sm_action enc_init(struct PINT_smcb *smcb, job_status_s *js_p)
     return SM_ACTION_COMPLETE;
 }
 
+static PVFS_handle enc_chdirent_parent(struct PINT_server_op *s_op);
+static int enc_stamp_hint_ok(struct PINT_server_op *s_op);
+
 static PINT_sm_action enc_fetch(struct PINT_smcb *smcb, job_status_s *js_p)
 {
     struct PINT_server_op *s_op = PINT_sm_frame(smcb, PINT_FRAME_CURRENT);
@@ -767,6 +779,13 @@ static PINT_sm_action enc_fetch(struct PINT_smcb *smcb, job_status_s *js_p)
             }
             s_op->enc.key[0].buffer = Trove_Common_Keys[METAFILE_HANDLES_KEY].key;
             s_op->enc.key[0].buffer_sz = Trove_Common_Keys[METAFILE_HANDLES_KEY].size;
+            free(s_op->enc.dfiles);
+            s_op->enc.dfiles = malloc((size_t) nd * sizeof(PVFS_handle));
+            if (s_op->enc.dfiles == NULL)
+            {
+                js_p->error_code = -PVFS_ENOMEM;
+                return SM_ACTION_COMPLETE;
+            }
             s_op->enc.val[0].buffer = s_op->enc.dfiles;
             s_op->enc.val[0].buffer_sz = (int32_t) (nd * sizeof(PVFS_handle));
             ret = job_trove_keyval_read(s_op->enc.fs_id, h,
@@ -786,8 +805,31 @@ static PINT_sm_action enc_fetch(struct PINT_smcb *smcb, job_status_s *js_p)
         }
         else
         {
-            h = s_op->u.chdirent.old_dirent_handle;
-            enc_setup_keys(s_op, 1, OFS_ENC_BIND_XATTR, NULL, NULL);
+            h = enc_chdirent_parent(s_op);
+            if (h == PVFS_HANDLE_NULL)
+            {
+                js_p->error_code = -PVFS_EENCBOUND;
+                return SM_ACTION_COMPLETE;
+            }
+            s_op->enc.parent_handle = h;
+            enc_setup_keys(s_op, 1, OFS_ENC_POLICY_XATTR, NULL, NULL);
+        }
+        break;
+    case PVFS_SERV_UNSTUFF:
+        h = s_op->req->u.unstuff.handle;
+        if (s_op->enc.phase == 0)
+        {
+            nkey = 3;
+            enc_setup_keys(s_op, 3, OFS_ENC_POLICY_XATTR, OFS_ENC_HDR_XATTR,
+                           OFS_ENC_BIND_XATTR);
+        }
+        else
+        {
+            memset(&s_op->enc.ds_attr, 0, sizeof(s_op->enc.ds_attr));
+            ret = job_trove_dspace_getattr(s_op->enc.fs_id, h, smcb,
+                                           &s_op->enc.ds_attr, 0, js_p, &j_id,
+                                           server_job_context, s_op->req->hints);
+            return ret;
         }
         break;
     case PVFS_SERV_SETEATTR:
@@ -823,6 +865,8 @@ static PINT_sm_action enc_fetch_done(struct PINT_smcb *smcb, job_status_s *js_p)
 {
     struct PINT_server_op *s_op = PINT_sm_frame(smcb, PINT_FRAME_CURRENT);
     int k;
+    int ret;
+    job_id_t j_id;
 
     /* A failed attribute or xattr read must not be treated as "no policy".
      * A successful trove job reports a non-negative count, not only zero. */
@@ -871,8 +915,11 @@ static PINT_sm_action enc_fetch_done(struct PINT_smcb *smcb, job_status_s *js_p)
         if (s_op->enc.ds_attr.type == PVFS_TYPE_METAFILE)
         {
             int nd = (int) s_op->enc.ds_attr.u.metafile.dfile_count;
-            if (nd > 64)
-                nd = 64;
+            if (nd > 4096)
+            {
+                js_p->error_code = -PVFS_EIO;
+                return SM_ACTION_COMPLETE;
+            }
             s_op->enc.dfile_count = nd;
         }
         s_op->enc.phase = 2;
@@ -882,6 +929,17 @@ static PINT_sm_action enc_fetch_done(struct PINT_smcb *smcb, job_status_s *js_p)
     if (s_op->req->op == PVFS_SERV_CRDIRENT && s_op->enc.phase == 3)
     {
         js_p->error_code = ENC_DONE;
+        return SM_ACTION_COMPLETE;
+    }
+    if (s_op->req->op == PVFS_SERV_UNSTUFF && s_op->enc.phase == 2)
+    {
+        if (js_p->error_code < 0)
+        {
+            return SM_ACTION_COMPLETE;
+        }
+        s_op->enc.need_stamp = s_op->enc.dfile_count > 0;
+        s_op->enc.stamp_index = 0;
+        js_p->error_code = s_op->enc.need_stamp ? ENC_NEXT : ENC_DONE;
         return SM_ACTION_COMPLETE;
     }
     if (s_op->req->op == PVFS_SERV_CRDIRENT && s_op->enc.phase == 0)
@@ -910,7 +968,77 @@ static PINT_sm_action enc_fetch_done(struct PINT_smcb *smcb, job_status_s *js_p)
     }
     else if (s_op->req->op == PVFS_SERV_CHDIRENT)
     {
-        enc_save_vals(s_op, 2);
+        enc_save_vals(s_op, 0);
+        js_p->error_code = ENC_DONE;
+        return SM_ACTION_COMPLETE;
+    }
+    else if (s_op->req->op == PVFS_SERV_UNSTUFF && s_op->enc.phase == 0)
+    {
+        enc_save_vals(s_op, 1);
+        s_op->enc.phase = 1;
+        js_p->error_code = 0;
+        return SM_ACTION_COMPLETE;
+    }
+    else if (s_op->req->op == PVFS_SERV_UNSTUFF)
+    {
+        int nd = (int) s_op->enc.ds_attr.u.metafile.dfile_count;
+        s_op->enc.obj_type = PVFS_TYPE_METAFILE;
+        s_op->enc.dfile_count = nd;
+        if (s_op->enc.obj_bind_len > 0 &&
+            strcmp(s_op->enc.obj_bind, OFS_ENC_BIND_UNLINKED) != 0)
+        {
+            snprintf(s_op->enc.inherit, sizeof(s_op->enc.inherit), "%s",
+                     s_op->enc.obj_bind);
+        }
+        else if (s_op->enc.obj_hdr_len > 0)
+        {
+            char kek[OFS_ENC_KEK_ID_MAX + 1];
+            if (PINT_enc_header_kek(s_op->enc.obj_hdr,
+                                    (size_t) s_op->enc.obj_hdr_len, kek) == 0)
+            {
+                snprintf(s_op->enc.inherit, sizeof(s_op->enc.inherit), "%s",
+                         kek);
+            }
+            else
+            {
+                snprintf(s_op->enc.inherit, sizeof(s_op->enc.inherit), "none");
+            }
+        }
+        else
+        {
+            snprintf(s_op->enc.inherit, sizeof(s_op->enc.inherit), "none");
+        }
+        s_op->enc.inherit_len = (int) strlen(s_op->enc.inherit);
+        s_op->enc.need_stamp = 0;
+        s_op->enc.stamp_index = 0;
+        s_op->enc.clear_unlinked = 0;
+        if (nd > 0 && nd <= 4096 && enc_local(s_op->req->u.unstuff.handle,
+                                              s_op->enc.fs_id))
+        {
+            free(s_op->enc.dfiles);
+            s_op->enc.dfiles = malloc((size_t) nd * sizeof(PVFS_handle));
+            if (s_op->enc.dfiles == NULL)
+            {
+                js_p->error_code = -PVFS_ENOMEM;
+                return SM_ACTION_COMPLETE;
+            }
+            s_op->enc.key[0].buffer = Trove_Common_Keys[METAFILE_HANDLES_KEY].key;
+            s_op->enc.key[0].buffer_sz = Trove_Common_Keys[METAFILE_HANDLES_KEY].size;
+            s_op->enc.val[0].buffer = s_op->enc.dfiles;
+            s_op->enc.val[0].buffer_sz = (int32_t) (nd * sizeof(PVFS_handle));
+            s_op->enc.phase = 2;
+            ret = job_trove_keyval_read(s_op->enc.fs_id,
+                                        s_op->req->u.unstuff.handle,
+                                        &s_op->enc.key[0], &s_op->enc.val[0],
+                                        0, NULL, smcb, 0, js_p, &j_id,
+                                        server_job_context, s_op->req->hints);
+            return ret;
+        }
+        if (nd > 4096)
+        {
+            js_p->error_code = -PVFS_EIO;
+            return SM_ACTION_COMPLETE;
+        }
         js_p->error_code = ENC_DONE;
         return SM_ACTION_COMPLETE;
     }
@@ -959,6 +1087,50 @@ static PINT_sm_action enc_fetch_remote_done(struct PINT_smcb *smcb,
     return enc_fetch_done(smcb, js_p);
 }
 
+static int enc_stamp_hint_ok(struct PINT_server_op *s_op)
+{
+    int slen = 0;
+    const char *issuer = s_op->req->capability.issuer;
+
+    if (PINT_hint_get_value_by_type(s_op->req->hints, PINT_HINT_ENC_STAMP,
+                                    &slen) == NULL)
+    {
+        return 0;
+    }
+    /* Client capabilities are also issued as "S:".  A server-to-server
+     * capability is signed with every operation bit set.  A client
+     * cannot change that mask without breaking the signature.  In
+     * security mode none signatures are not checked, so a client can
+     * still present this hint. */
+    if (issuer == NULL || strncmp(issuer, "S:", 2) != 0)
+    {
+        return 0;
+    }
+    if (s_op->req->capability.op_mask != ~((uint32_t) 0))
+    {
+        return 0;
+    }
+    return 1;
+}
+
+static PVFS_handle enc_chdirent_parent(struct PINT_server_op *s_op)
+{
+    uint32_t i;
+    PVFS_handle bucket = s_op->req->u.chdirent.handle;
+    PVFS_handle incoming = s_op->req->u.chdirent.new_dirent_handle;
+    PVFS_handle replaced = s_op->u.chdirent.old_dirent_handle;
+
+    for (i = 0; i < s_op->req->capability.num_handles; i++)
+    {
+        PVFS_handle h = s_op->req->capability.handle_array[i];
+        if (h != bucket && h != incoming && h != replaced)
+        {
+            return h;
+        }
+    }
+    return PVFS_HANDLE_NULL;
+}
+
 static int enc_key_is(const PVFS_ds_keyval *k, const char *name)
 {
     size_t n = strlen(name);
@@ -972,7 +1144,7 @@ static int enc_key_is(const PVFS_ds_keyval *k, const char *name)
 static PINT_sm_action enc_decide(struct PINT_smcb *smcb, job_status_s *js_p)
 {
     struct PINT_server_op *s_op = PINT_sm_frame(smcb, PINT_FRAME_CURRENT);
-    PINT_enc_eff_policy parent, object, peer;
+    PINT_enc_eff_policy parent, object;
     int aware = PINT_enc_request_aware(s_op->req->hints);
     int i;
 
@@ -1050,31 +1222,21 @@ static PINT_sm_action enc_decide(struct PINT_smcb *smcb, job_status_s *js_p)
 
     if (s_op->req->op == PVFS_SERV_CHDIRENT)
     {
+        /* Replacing rename.  Compare the incoming object with the
+         * destination directory, the same rule CRDIRENT uses for an
+         * object that already exists.  A still-unlinked object is not
+         * an established replacement. */
+        enc_eff_from_saved(s_op, 0, &parent);
         enc_eff_from_saved(s_op, 1, &object);
-        memset(&peer, 0, sizeof(peer));
-        if (s_op->enc.peer_bind_len > 0 &&
-            strcmp(s_op->enc.peer_bind, "none") != 0)
+        if (s_op->enc.obj_bind_len > 0 &&
+            strcmp(s_op->enc.obj_bind, OFS_ENC_BIND_UNLINKED) == 0)
         {
-            peer.kind = PINT_ENC_EFF_KEK;
-            snprintf(peer.kek_id, sizeof(peer.kek_id), "%s",
-                     s_op->enc.peer_bind);
+            js_p->error_code = -PVFS_EENCBOUND;
+            return SM_ACTION_COMPLETE;
         }
-        else if (s_op->enc.obj_pol_len > 0)
-        {
-            /* directory overwrite: compare policies */
-            peer = object;
-            /* recompute peer from the replaced object bind/policy stored
-             * in peer_bind only; if the replaced object has no bind, treat
-             * as none unless the incoming object carries a directory policy
-             * that we already loaded as object.  Load replaced policy by
-             * reusing peer_bind as the only fetched field. */
-        }
-        else
-        {
-            peer.kind = PINT_ENC_EFF_NONE;
-        }
-        if (object.kind == PINT_ENC_EFF_BAD ||
-            !PINT_enc_policy_same(&object, &peer))
+        if (parent.kind == PINT_ENC_EFF_BAD ||
+            object.kind == PINT_ENC_EFF_BAD ||
+            !PINT_enc_policy_same(&parent, &object))
         {
             js_p->error_code = -PVFS_EENCBOUND;
         }
@@ -1104,10 +1266,7 @@ static PINT_sm_action enc_decide(struct PINT_smcb *smcb, job_status_s *js_p)
                 /* Only the creating server may stamp the bind.  In
                  * security mode none every capability issuer is "S:",
                  * so the stamp is identified by this hint instead. */
-                if (s_op->req->op == PVFS_SERV_SETEATTR &&
-                    PINT_hint_get_value_by_type(s_op->req->hints,
-                                                PINT_HINT_ENC_STAMP,
-                                                &slen) != NULL)
+                if (enc_stamp_hint_ok(s_op))
                 {
                     continue;
                 }
@@ -1117,11 +1276,8 @@ static PINT_sm_action enc_decide(struct PINT_smcb *smcb, job_status_s *js_p)
             if (enc_key_is(k, OFS_ENC_POLICY_XATTR))
             {
                 PINT_enc_eff_policy np;
-                int slen = 0;
                 if (s_op->req->op == PVFS_SERV_SETEATTR &&
-                    PINT_hint_get_value_by_type(s_op->req->hints,
-                                                PINT_HINT_ENC_STAMP,
-                                                &slen) != NULL)
+                    enc_stamp_hint_ok(s_op))
                 {
                     continue;
                 }
@@ -1201,7 +1357,8 @@ static PINT_sm_action enc_decide(struct PINT_smcb *smcb, job_status_s *js_p)
         if (s_op->enc.obj_hdr_len > 0)
             encrypted = 1;
         if (s_op->enc.obj_bind_len > 0 &&
-            strcmp(s_op->enc.obj_bind, "none") != 0)
+            strcmp(s_op->enc.obj_bind, "none") != 0 &&
+            strcmp(s_op->enc.obj_bind, OFS_ENC_BIND_UNLINKED) != 0)
             encrypted = 1;
         if (s_op->enc.obj_pol_len > 0)
         {
@@ -1223,16 +1380,17 @@ static PINT_sm_action enc_decide(struct PINT_smcb *smcb, job_status_s *js_p)
 static PINT_sm_action enc_stamp(struct PINT_smcb *smcb, job_status_s *js_p)
 {
     struct PINT_server_op *s_op = PINT_sm_frame(smcb, PINT_FRAME_CURRENT);
-    PVFS_handle h = s_op->req->u.crdirent.new_handle;
+    PVFS_handle h = (s_op->req->op == PVFS_SERV_UNSTUFF) ?
+        s_op->req->u.unstuff.handle : s_op->req->u.crdirent.new_handle;
     int ret;
     job_id_t j_id;
     const char *keyname;
     const char *val;
 
-    if (s_op->enc.stamp_index > 0 &&
-        s_op->enc.obj_type == PVFS_TYPE_METAFILE)
+    if (s_op->enc.obj_type == PVFS_TYPE_METAFILE &&
+        s_op->enc.stamp_index < s_op->enc.dfile_count)
     {
-        h = s_op->enc.dfiles[s_op->enc.stamp_index - 1];
+        h = s_op->enc.dfiles[s_op->enc.stamp_index];
     }
 
     js_p->error_code = 0;
@@ -1245,8 +1403,66 @@ static PINT_sm_action enc_stamp(struct PINT_smcb *smcb, job_status_s *js_p)
         s_op->enc.clear_unlinked &&
         (s_op->enc.stamp_index > 0 || s_op->enc.inherit_len == 0))
     {
-        keyname = OFS_ENC_BIND_XATTR;
-        val = "none";
+        /* Remove the marker.  Do not leave a bind value that looks like
+         * a policy. */
+        snprintf(s_op->enc.kbuf[0], sizeof(s_op->enc.kbuf[0]), "%s",
+                 OFS_ENC_BIND_XATTR);
+        s_op->enc.key[0].buffer = s_op->enc.kbuf[0];
+        s_op->enc.key[0].buffer_sz =
+            (int32_t) strlen(OFS_ENC_BIND_XATTR) + 1;
+        if (!enc_local(h, s_op->enc.fs_id))
+        {
+            PINT_sm_msgpair_state *msg_p;
+            PVFS_handle *cap_handles = malloc(sizeof(PVFS_handle));
+            uint32_t one = 1;
+            if (!cap_handles)
+            {
+                js_p->error_code = -PVFS_ENOMEM;
+                return SM_ACTION_COMPLETE;
+            }
+            cap_handles[0] = h;
+            PINT_msgpair_init(&s_op->msgarray_op);
+            msg_p = &s_op->msgarray_op.msgpair;
+            PINT_serv_init_msgarray_params(s_op, s_op->enc.fs_id);
+            memset(&s_op->enc.cap, 0, sizeof(s_op->enc.cap));
+            ret = PINT_server_to_server_capability(&s_op->enc.cap,
+                                                   s_op->enc.fs_id, 1,
+                                                   cap_handles);
+            if (ret)
+            {
+                js_p->error_code = ret;
+                return SM_ACTION_COMPLETE;
+            }
+            if (s_op->enc.stamp_hints)
+            {
+                PVFS_hint_free(&s_op->enc.stamp_hints);
+            }
+            s_op->enc.stamp_hints = PVFS_HINT_NULL;
+            PVFS_hint_add(&s_op->enc.stamp_hints, PVFS_HINT_ENC_STAMP_NAME,
+                          sizeof(one), &one);
+            PINT_SERVREQ_DELEATTR_FILL(msg_p->req, s_op->enc.cap,
+                                       s_op->enc.fs_id, h, s_op->enc.key[0],
+                                       s_op->enc.stamp_hints);
+            msg_p->fs_id = s_op->enc.fs_id;
+            msg_p->handle = h;
+            msg_p->retry_flag = PVFS_MSGPAIR_RETRY;
+            msg_p->comp_fn = enc_seteattr_comp;
+            ret = PINT_cached_config_map_to_server(&msg_p->svr_addr, h,
+                                                   s_op->enc.fs_id);
+            if (ret)
+            {
+                js_p->error_code = ret;
+                return SM_ACTION_COMPLETE;
+            }
+            PINT_sm_push_frame(smcb, 0, &s_op->msgarray_op);
+            js_p->error_code = ENC_REMOTE;
+            return SM_ACTION_COMPLETE;
+        }
+        ret = job_trove_keyval_remove(s_op->enc.fs_id, h, &s_op->enc.key[0],
+                                      NULL, TROVE_SYNC, NULL, smcb, 0, js_p,
+                                      &j_id, server_job_context,
+                                      s_op->req->hints);
+        return ret;
     }
     else if (s_op->enc.obj_type == PVFS_TYPE_DIRECTORY)
     {
@@ -1331,6 +1547,14 @@ static PINT_sm_action enc_stamp_done(struct PINT_smcb *smcb, job_status_s *js_p)
     }
     s_op->enc.stamp_index++;
     if (s_op->enc.obj_type == PVFS_TYPE_METAFILE &&
+        s_op->req->op == PVFS_SERV_UNSTUFF &&
+        s_op->enc.stamp_index < s_op->enc.dfile_count)
+    {
+        js_p->error_code = ENC_NEXT;
+        return SM_ACTION_COMPLETE;
+    }
+    if (s_op->enc.obj_type == PVFS_TYPE_METAFILE &&
+        s_op->req->op != PVFS_SERV_UNSTUFF &&
         s_op->enc.stamp_index <= s_op->enc.dfile_count)
     {
         js_p->error_code = ENC_NEXT;
@@ -1361,7 +1585,14 @@ static PINT_sm_action enc_stamp_remote_done(struct PINT_smcb *smcb,
     {
         s_op->enc.stamp_index++;
         if (s_op->enc.obj_type == PVFS_TYPE_METAFILE &&
-            s_op->enc.stamp_index <= s_op->enc.dfile_count)
+            s_op->req->op == PVFS_SERV_UNSTUFF &&
+            s_op->enc.stamp_index < s_op->enc.dfile_count)
+        {
+            js_p->error_code = ENC_NEXT;
+        }
+        else if (s_op->enc.obj_type == PVFS_TYPE_METAFILE &&
+                 s_op->req->op != PVFS_SERV_UNSTUFF &&
+                 s_op->enc.stamp_index <= s_op->enc.dfile_count)
         {
             js_p->error_code = ENC_NEXT;
         }
@@ -1387,11 +1618,13 @@ static PINT_sm_action enc_stamp_remote_done(struct PINT_smcb *smcb,
 
 static PINT_sm_action enc_done(struct PINT_smcb *smcb, job_status_s *js_p)
 {
-    (void) smcb;
+    struct PINT_server_op *s_op = PINT_sm_frame(smcb, PINT_FRAME_CURRENT);
     if (js_p->error_code == ENC_DONE || js_p->error_code == ENC_NEXT ||
         js_p->error_code == ENC_REMOTE)
     {
         js_p->error_code = 0;
     }
+    free(s_op->enc.dfiles);
+    s_op->enc.dfiles = NULL;
     return SM_ACTION_COMPLETE;
 }
