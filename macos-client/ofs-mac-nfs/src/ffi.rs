@@ -35,7 +35,7 @@ pub struct OfsDirent {
 extern "C" {
     fn ofs_init(fs_id_out: *mut i32) -> c_int;
     fn ofs_finalize();
-    fn ofs_cred_new(uid: u32, gid: u32, ttl: u32, keypath: *const c_char, issuer_host: *const c_char, err: *mut c_char, errlen: usize) -> *mut c_void;
+    fn ofs_cred_new(uid: u32, gid: u32, ttl: u32, keypath: *const c_char, certpath: *const c_char, issuer_host: *const c_char, sigalg: *const c_char, err: *mut c_char, errlen: usize) -> *mut c_void;
     fn ofs_cred_free(p: *mut c_void);
     fn ofs_cred_timeout(p: *const c_void) -> u64;
     fn ofs_lookup_root(cred: *const c_void, fs: i32, out: *mut u64) -> c_int;
@@ -91,9 +91,19 @@ impl Drop for Cred {
 impl Cred {
     /// Signs a credential in-process with the client key (no fork/exec of
     /// pvfs2-gencred). uid 0 / gid 0 are refused by the shim.
-    pub fn new(uid: u32, gid: u32, ttl: u32, keypath: Option<&str>, issuer_host: Option<&str>) -> Result<Cred, String> {
+    pub fn new(
+        uid: u32,
+        gid: u32,
+        ttl: u32,
+        keypath: Option<&str>,
+        certpath: Option<&str>,
+        issuer_host: Option<&str>,
+        sigalg: Option<&str>,
+    ) -> Result<Cred, String> {
         let kp = keypath.map(|k| CString::new(k).unwrap());
+        let cp = certpath.map(|k| CString::new(k).unwrap());
         let ih = issuer_host.map(|k| CString::new(k).unwrap());
+        let sa = sigalg.map(|k| CString::new(k).unwrap());
         let mut err = [0 as c_char; 256];
         let p = unsafe {
             ofs_cred_new(
@@ -101,7 +111,9 @@ impl Cred {
                 gid,
                 ttl,
                 kp.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+                cp.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
                 ih.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+                sa.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
                 err.as_mut_ptr(),
                 err.len(),
             )

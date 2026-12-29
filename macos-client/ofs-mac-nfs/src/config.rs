@@ -44,8 +44,11 @@ pub struct Config {
     pub uid: u32,
     pub gid: u32,
     pub client_key: Option<PathBuf>,
+    pub client_cert: Option<PathBuf>,
     pub issuer_host: Option<String>,
+    pub signing_alg: Option<String>,
     pub cred_ttl: u32,
+    pub cred_refresh: bool,
     pub io_threads: usize,
     pub exports: Vec<ExportCfg>,
 }
@@ -58,8 +61,11 @@ impl Default for Config {
             uid: unsafe { libc::getuid() },
             gid: unsafe { libc::getgid() },
             client_key: None,
+            client_cert: None,
             issuer_host: None,
+            signing_alg: None,
             cred_ttl: 3600,
+            cred_refresh: true,
             io_threads: 8,
             exports: Vec::new(),
         }
@@ -125,8 +131,11 @@ pub fn parse(text: &str) -> Result<Config, String> {
             "uid" => cfg.uid = v.parse().map_err(|_| format!("line {}: invalid uid", lineno + 1))?,
             "gid" => cfg.gid = v.parse().map_err(|_| format!("line {}: invalid gid", lineno + 1))?,
             "client_key" => cfg.client_key = Some(PathBuf::from(v)),
+            "client_cert" => cfg.client_cert = Some(PathBuf::from(v)),
             "issuer_host" => cfg.issuer_host = Some(v),
+            "signing_alg" => cfg.signing_alg = Some(v),
             "cred_ttl" => cfg.cred_ttl = v.parse().map_err(|_| format!("line {}: invalid cred_ttl", lineno + 1))?,
+            "cred_refresh" => cfg.cred_refresh = parse_bool(&v)?,
             "io_threads" => cfg.io_threads = v.parse().map_err(|_| format!("line {}: invalid io_threads", lineno + 1))?,
             // Read by ofs-mount.sh; the daemon itself does not mount.
             "mount_base" => {}

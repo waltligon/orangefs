@@ -23,6 +23,8 @@
 
 #include <openssl/evp.h>
 #include <openssl/pem.h>
+#include <openssl/x509.h>
+#include <openssl/bio.h>
 
 #include "pvfs2.h"
 #include "pvfs2-util.h"
@@ -120,29 +122,66 @@ void ofs_cred_free(void *p)
     free(c);
 }
 
-/* Returns a heap credential for uid/gid valid for ttl seconds, signed with
- * the client key at keypath (key-based security builds).  issuer_host is
- * the "C:<host>" alias the servers have in their keystore (NULL: hostname).
+/* Load a PEM X.509 user certificate into the credential (pki mode). */
+static int load_user_cert(PVFS_credential *c, const char *certpath, char *err, size_t errlen)
+{
+    FILE *f;
+    X509 *cert = NULL;
+    unsigned char *der = NULL;
+    int len;
+
+    f = fopen(certpath, "rb");
+    if (!f) {
+        snprintf(err, errlen, "cannot open client certificate: %s", strerror(errno));
+        return -1;
+    }
+    cert = PEM_read_X509(f, NULL, NULL, NULL);
+    fclose(f);
+    if (!cert) {
+        snprintf(err, errlen, "cannot parse client certificate");
+        return -1;
+    }
+    len = i2d_X509(cert, &der);
+    X509_free(cert);
+    if (len <= 0 || !der) {
+        snprintf(err, errlen, "cannot encode client certificate");
+        return -1;
+    }
+    c->certificate.buf = (PVFS_cert_data) der;
+    c->certificate.buf_size = len;
+    return 0;
+}
+
+/* Returns a heap credential for uid/gid valid for ttl seconds.
+ * keypath: sign in-process with this client key (key and pki modes).
+ * certpath: attach this user certificate (pki mode); userid/gid become
+ *   PVFS_UID_MAX / PVFS_GID_MAX so the server maps the certificate subject.
+ * issuer_host: "C:<host>" alias (NULL: hostname).
+ * sigalg: algorithm name, or NULL/"auto" to pick from the key type.
+ * ttl 0 means already expired (negative tests).
+ * No key and no certificate: unsigned credential (security=none).
  * On error returns NULL and writes a message into err. */
 void *ofs_cred_new(uint32_t uid, uint32_t gid, uint32_t ttl,
-                   const char *keypath, const char *issuer_host,
+                   const char *keypath, const char *certpath,
+                   const char *issuer_host, const char *sigalg,
                    char *err, size_t errlen)
 {
     PVFS_credential *c;
     char host[256];
+    int pki = certpath && certpath[0];
 
-    if (uid == 0 || gid == 0) {
+    if (!pki && (uid == 0 || gid == 0)) {
         snprintf(err, errlen, "refusing to issue a credential for uid/gid 0");
         return NULL;
     }
     c = calloc(1, sizeof(*c));
     if (!c) { snprintf(err, errlen, "out of memory"); return NULL; }
-    c->userid = uid;
+    c->userid = pki ? PVFS_UID_MAX : uid;
     c->num_groups = 1;
     c->group_array = calloc(1, sizeof(PVFS_gid));
     c->issuer = calloc(PVFS_SYS_LIMIT_ISSUER + 1, 1);
     if (!c->group_array || !c->issuer) goto oom;
-    c->group_array[0] = gid;
+    c->group_array[0] = pki ? PVFS_GID_MAX : gid;
     if (issuer_host && issuer_host[0]) {
         snprintf(c->issuer, PVFS_SYS_LIMIT_ISSUER, "C:%.120s", issuer_host);
     } else {
@@ -150,10 +189,15 @@ void *ofs_cred_new(uint32_t uid, uint32_t gid, uint32_t ttl,
         host[sizeof(host) - 1] = '\0';
         snprintf(c->issuer, PVFS_SYS_LIMIT_ISSUER, "C:%.120s", host);
     }
-    c->timeout = (PVFS_time) (time(NULL) + (ttl ? ttl : 3600));
+    /* ttl 0 is the expired-credential negative test */
+    c->timeout = (PVFS_time) (ttl == 0 ? (time(NULL) - 5) : (time(NULL) + ttl));
+
+    if (pki) {
+        if (load_user_cert(c, certpath, err, errlen) != 0) goto fail;
+    }
 
 #ifndef OFS_FFI_NO_SECURITY
-    {
+    if (keypath && keypath[0]) {
         FILE *f;
         struct stat st;
         EVP_PKEY *key = NULL;
@@ -161,9 +205,8 @@ void *ofs_cred_new(uint32_t uid, uint32_t gid, uint32_t ttl,
         PINT_sig_cred_fields fields;
         unsigned char *canon = NULL;
         uint32_t sig_len = 0;
-        int alg, nsegs, ret;
+        int alg, preferred = 0, nsegs, ret;
 
-        if (!keypath) { snprintf(err, errlen, "no client key configured"); goto fail; }
         f = fopen(keypath, "rb");
         if (!f) { snprintf(err, errlen, "cannot open client key: %s", strerror(errno)); goto fail; }
         if (fstat(fileno(f), &st) == 0 && (st.st_mode & (S_IRWXG | S_IRWXO))) {
@@ -174,7 +217,15 @@ void *ofs_cred_new(uint32_t uid, uint32_t gid, uint32_t ttl,
         key = PEM_read_PrivateKey(f, NULL, NULL, NULL);
         fclose(f);
         if (!key) { snprintf(err, errlen, "cannot parse client key"); goto fail; }
-        alg = PINT_sig_alg_for_key(key, 0);
+        if (sigalg && sigalg[0] && strcmp(sigalg, "auto") != 0) {
+            preferred = PINT_sig_alg_from_name(sigalg);
+            if (preferred <= 0) {
+                EVP_PKEY_free(key);
+                snprintf(err, errlen, "unknown signing algorithm '%s'", sigalg);
+                goto fail;
+            }
+        }
+        alg = PINT_sig_alg_for_key(key, preferred);
         if (alg <= 0) { EVP_PKEY_free(key); snprintf(err, errlen, "client key cannot sign: %s", PINT_sig_strerror(alg)); goto fail; }
         c->signature = malloc(PVFS_SYS_LIMIT_SIGNATURE);
         if (!c->signature) { EVP_PKEY_free(key); goto oom; }
@@ -191,9 +242,17 @@ void *ofs_cred_new(uint32_t uid, uint32_t gid, uint32_t ttl,
         EVP_PKEY_free(key);
         if (ret != PINT_SIG_OK) { snprintf(err, errlen, "credential signing failed: %s", PINT_sig_strerror(ret)); goto fail; }
         c->sig_size = sig_len;
+    } else if (pki) {
+        snprintf(err, errlen, "pki mode requires a client key to sign the credential");
+        goto fail;
     }
 #else
     (void) keypath;
+    (void) sigalg;
+    if (pki) {
+        snprintf(err, errlen, "this build cannot attach certificate credentials");
+        goto fail;
+    }
 #endif
     return c;
 oom:

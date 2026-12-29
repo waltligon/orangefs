@@ -41,12 +41,16 @@ pub async fn build_exports(cfg: &Config) -> Result<MultiExport, String> {
                     }
                     if creds.is_none() {
                         let key = cfg.client_key.as_ref().map(|p| p.to_string_lossy().into_owned());
+                        let cert = cfg.client_cert.as_ref().map(|p| p.to_string_lossy().into_owned());
                         creds = Some(Arc::new(orangefs::CredSource::new(
                             cfg.uid,
                             cfg.gid,
                             cfg.cred_ttl,
                             key,
+                            cert,
                             cfg.issuer_host.clone(),
+                            cfg.signing_alg.clone(),
+                            cfg.cred_refresh,
                         )?));
                     }
                     let b = orangefs::OrangeFsBackend::open(

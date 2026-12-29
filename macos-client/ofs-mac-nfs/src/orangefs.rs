@@ -22,7 +22,10 @@ pub struct CredSource {
     pub gid: u32,
     ttl: u32,
     keypath: Option<String>,
+    certpath: Option<String>,
     issuer_host: Option<String>,
+    sigalg: Option<String>,
+    refresh: bool,
     cur: RwLock<Arc<Cred>>,
 }
 
@@ -31,27 +34,62 @@ fn now() -> u64 {
 }
 
 impl CredSource {
-    pub fn new(uid: u32, gid: u32, ttl: u32, keypath: Option<String>, issuer_host: Option<String>) -> Result<Self, String> {
-        if uid == 0 || gid == 0 {
+    pub fn new(
+        uid: u32,
+        gid: u32,
+        ttl: u32,
+        keypath: Option<String>,
+        certpath: Option<String>,
+        issuer_host: Option<String>,
+        sigalg: Option<String>,
+        refresh: bool,
+    ) -> Result<Self, String> {
+        if certpath.is_none() && (uid == 0 || gid == 0) {
             return Err("refusing to run the OrangeFS backend as uid/gid 0".into());
         }
-        let c = Cred::new(uid, gid, ttl, keypath.as_deref(), issuer_host.as_deref())?;
-        Ok(CredSource { uid, gid, ttl, keypath, issuer_host, cur: RwLock::new(Arc::new(c)) })
+        let c = Cred::new(
+            uid,
+            gid,
+            ttl,
+            keypath.as_deref(),
+            certpath.as_deref(),
+            issuer_host.as_deref(),
+            sigalg.as_deref(),
+        )?;
+        Ok(CredSource {
+            uid,
+            gid,
+            ttl,
+            keypath,
+            certpath,
+            issuer_host,
+            sigalg,
+            refresh,
+            cur: RwLock::new(Arc::new(c)),
+        })
     }
 
     /// Current credential, re-signed when less than 60 s of lifetime remain.
     pub fn get(&self) -> Result<Arc<Cred>, FsError> {
         {
             let c = self.cur.read().unwrap();
-            if c.timeout() > now() + 60 {
+            if !self.refresh || c.timeout() > now() + 60 {
                 return Ok(c.clone());
             }
         }
-        let fresh = Cred::new(self.uid, self.gid, self.ttl, self.keypath.as_deref(), self.issuer_host.as_deref())
-            .map_err(|e| {
-                tracing::error!("credential refresh failed: {e}");
-                FsError::Access
-            })?;
+        let fresh = Cred::new(
+            self.uid,
+            self.gid,
+            self.ttl,
+            self.keypath.as_deref(),
+            self.certpath.as_deref(),
+            self.issuer_host.as_deref(),
+            self.sigalg.as_deref(),
+        )
+        .map_err(|e| {
+            tracing::error!("credential refresh failed: {e}");
+            FsError::Access
+        })?;
         let fresh = Arc::new(fresh);
         *self.cur.write().unwrap() = fresh.clone();
         Ok(fresh)
