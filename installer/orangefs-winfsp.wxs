@@ -21,20 +21,18 @@
     <MajorUpgrade DowngradeErrorMessage="A newer OrangeFS WinFsp Client is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
-    <!-- WinFsp installs under Program Files (x86) on x64 Windows. -->
-    <Property Id="WINFSPDLL">
-      <DirectorySearch Id="WinFspBinSearch" Path="[ProgramFilesFolder]..\Program Files (x86)\WinFsp\bin" Depth="1">
-        <FileSearch Name="winfsp-x64.dll" />
-      </DirectorySearch>
-    </Property>
-    <Property Id="WINFSPDLLPF">
-      <DirectorySearch Id="WinFspBinSearchPF" Path="[ProgramFilesFolder]WinFsp\bin" Depth="1">
-        <FileSearch Name="winfsp-x64.dll" />
-      </DirectorySearch>
+    <!-- WinFsp is a 32-bit installer and records InstallDir under WOW6432Node. -->
+    <Property Id="WINFSPDIR">
+      <RegistrySearch Id="WinFspInstallDir"
+                      Root="HKLM"
+                      Key="SOFTWARE\WinFsp"
+                      Name="InstallDir"
+                      Type="raw"
+                      Win64="no" />
     </Property>
 
     <Condition Message="WinFsp 2.x runtime is required. Install the bundled winfsp.msi first.">
-      Installed OR WINFSPDLL OR WINFSPDLLPF
+      Installed OR WINFSPDIR
     </Condition>
 
     <Directory Id="TARGETDIR" Name="SourceDir">

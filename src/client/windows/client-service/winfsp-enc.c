@@ -57,6 +57,40 @@ static int parent_path(const char *fs_path, char *parent, size_t parent_len)
     return 0;
 }
 
+/* nearest ancestor directory that carries user.ofs.enc.policy.
+   0 found, 1 none, negative error.  A directory with no policy of its
+   own still inherits from an ancestor when a new child is created. */
+static int nearest_policy(PVFS_fs_id fs_id, const char *start_dir,
+                          PVFS_credential *cred, PINT_enc_policy *pol,
+                          char *pbuf, size_t pbuf_len, size_t *plen)
+{
+    char dir[PVFS_PATH_MAX];
+    int ret;
+
+    if (start_dir == NULL || start_dir[0] == '\0')
+        return 1;
+    strncpy(dir, start_dir, sizeof(dir) - 1);
+    dir[sizeof(dir) - 1] = '\0';
+
+    for (;;)
+    {
+        ret = fs_geteattr_on(fs_id, dir, cred, OFS_ENC_POLICY_XATTR,
+                             pbuf, pbuf_len, plen);
+        if (ret == 0)
+        {
+            if (PINT_enc_policy_decode(pbuf, *plen, pol) != OFS_ENC_OK)
+                return -PVFS_EINVAL;
+            return 0;
+        }
+        if (ret != 1)
+            return ret;
+        if (strcmp(dir, "/") == 0)
+            return 1;
+        if (parent_path(dir, dir, sizeof(dir)) != 0)
+            return 1;
+    }
+}
+
 int ofs_enc_detect(PVFS_fs_id fs_id, const char *fs_path,
                    PVFS_credential *cred, PVFS_object_ref ref,
                    struct ofs_enc_file *ef)
@@ -105,6 +139,9 @@ int ofs_enc_prepare_create(PVFS_fs_id fs_id, const char *fs_path,
     memset(ef, 0, sizeof(*ef));
     if (parent_path(fs_path, parent, sizeof(parent)) != 0)
         return 0;
+    /* files honor the parent directory policy; a nested directory with
+       no policy of its own stays unencrypted even if an ancestor is
+       encrypted.  Directory inheritance walks to the nearest ancestor. */
     ret = fs_geteattr_on(fs_id, parent, cred, OFS_ENC_POLICY_XATTR,
                          pbuf, sizeof(pbuf), &plen);
     if (ret == 1)
@@ -121,6 +158,45 @@ int ofs_enc_prepare_create(PVFS_fs_id fs_id, const char *fs_path,
     ef->chunk_size = pol.chunk_size;
     strncpy(ef->kek_id, pol.kek_id, sizeof(ef->kek_id) - 1);
     return 0;
+}
+
+int ofs_enc_plain_size(PVFS_fs_id fs_id, const char *fs_path,
+                       PVFS_credential *cred, uint64_t *plain_size)
+{
+    char hbuf[OFS_ENC_HDR_MAX];
+    size_t hlen = 0;
+    PINT_enc_header hdr;
+    int ret;
+
+    ret = fs_geteattr_on(fs_id, (char *) fs_path, cred, OFS_ENC_XATTR_NAME,
+                         hbuf, sizeof(hbuf), &hlen);
+    if (ret == 1)
+        return 1;
+    if (ret != 0)
+        return ret;
+    if (PINT_enc_header_decode(hbuf, hlen, &hdr) != OFS_ENC_OK)
+        return -PVFS_EINVAL;
+    *plain_size = hdr.plaintext_size;
+    return 0;
+}
+
+int ofs_enc_inherit_dir(PVFS_fs_id fs_id, const char *fs_path,
+                        PVFS_credential *cred)
+{
+    char parent[PVFS_PATH_MAX], pbuf[OFS_ENC_POLICY_MAX];
+    size_t plen = 0;
+    PINT_enc_policy pol;
+    int ret;
+
+    if (parent_path(fs_path, parent, sizeof(parent)) != 0)
+        return 0;
+    ret = nearest_policy(fs_id, parent, cred, &pol, pbuf, sizeof(pbuf), &plen);
+    if (ret == 1)
+        return 0;
+    if (ret != 0)
+        return ret;
+    return fs_seteattr_on(fs_id, (char *) fs_path, cred, OFS_ENC_POLICY_XATTR,
+                          pbuf);
 }
 
 int ofs_enc_read(PVFS_object_ref ref, PVFS_credential *cred,
@@ -304,6 +380,47 @@ int ofs_enc_write(PVFS_fs_id fs_id, const char *fs_path,
     ef->chunk_size = cs;
     free(plain);
     free(ct);
+    return ret;
+}
+
+int ofs_enc_truncate(PVFS_fs_id fs_id, const char *fs_path,
+                     PVFS_object_ref ref, PVFS_credential *cred,
+                     struct ofs_enc_file *ef, uint64_t new_size)
+{
+    unsigned char *plain = NULL;
+    uint32_t done = 0;
+    int ret;
+
+    if (!ef->encrypted)
+        return -PVFS_EINVAL;
+    if (new_size == ef->plain_size)
+        return 0;
+
+    plain = (unsigned char *) calloc(1, (size_t) (new_size ? new_size : 1));
+    if (plain == NULL)
+        return -PVFS_ENOMEM;
+
+    if (ef->plain_size > 0 && ef->ctx.ready && new_size > 0)
+    {
+        uint32_t keep = (uint32_t) ((new_size < ef->plain_size) ?
+                                    new_size : ef->plain_size);
+        ret = ofs_enc_read(ref, cred, ef, plain, 0, keep, &done);
+        if (ret != 0)
+        {
+            free(plain);
+            return ret;
+        }
+    }
+
+    /* rewrite through the normal encrypted write path */
+    ef->plain_size = 0;
+    ef->ctx.ready = 0;
+    if (new_size == 0)
+        ret = ofs_enc_write(fs_id, fs_path, ref, cred, ef, "", 0, 0);
+    else
+        ret = ofs_enc_write(fs_id, fs_path, ref, cred, ef, plain, 0,
+                            (uint32_t) new_size);
+    free(plain);
     return ret;
 }
 

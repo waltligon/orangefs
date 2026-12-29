@@ -167,18 +167,34 @@ static void attr_to_file_info(orangefs_mount_t *m, const PVFS_sys_attr *attr,
     ofs_to_fsp_file_info(info, &fi);
 }
 
-/* re-sign a mapped credential with the mount's own key, if configured */
+/* re-sign a mapped credential with the mount's key and algorithm */
 static int apply_mount_key(orangefs_mount_t *m, PVFS_credential *cred)
 {
     PVFS_credential signed_cred;
-    int ret;
+    const char *key_file = NULL;
+    int mode, ret;
 
-    if (m->cfg.key_file[0] == '\0')
+    mode = m->cfg.security_mode;
+    if (mode == OFS_MOUNT_SECURITY_INHERIT)
+        mode = goptions->security_mode;
+
+    if (m->cfg.key_file[0] != '\0')
+        key_file = m->cfg.key_file;
+    else if (mode == SECURITY_MODE_KEY && goptions->key_file[0] != '\0')
+        key_file = goptions->key_file;
+
+    if (key_file == NULL && m->cfg.signing_alg[0] == '\0')
         return 0;
+    if (mode == SECURITY_MODE_DEFAULT && m->cfg.key_file[0] == '\0')
+        return 0;
+
+    if (m->cfg.signing_alg[0] != '\0')
+        cred_set_signing_alg(m->cfg.signing_alg);
 
     memset(&signed_cred, 0, sizeof(signed_cred));
     ret = init_credential(cred->userid, cred->group_array, cred->num_groups,
-                          m->cfg.key_file, NULL, &signed_cred);
+                          key_file, NULL, &signed_cred);
+    cred_set_signing_alg(NULL);
     if (ret != 0)
         return ret;
 
@@ -505,7 +521,16 @@ static NTSTATUS ofs_Create(FSP_FILE_SYSTEM *FileSystem,
         return status;
     }
 
-    if (!(CreateOptions & FILE_DIRECTORY_FILE))
+    if (CreateOptions & FILE_DIRECTORY_FILE)
+    {
+        int eret = ofs_enc_inherit_dir(m->fs_id, fs_path, &f->credential);
+        if (eret != 0)
+        {
+            free_file_context(f);
+            return pvfs_status(eret);
+        }
+    }
+    else
     {
         int eret = ofs_enc_prepare_create(m->fs_id, fs_path, &f->credential,
                                           &f->enc);
@@ -513,6 +538,18 @@ static NTSTATUS ofs_Create(FSP_FILE_SYSTEM *FileSystem,
         {
             free_file_context(f);
             return pvfs_status(eret);
+        }
+        if (f->enc.encrypted)
+        {
+            eret = ofs_enc_write(m->fs_id, fs_path, f->ref, &f->credential,
+                                 &f->enc, "", 0, 0);
+            if (eret != 0)
+            {
+                free_file_context(f);
+                return pvfs_status(eret);
+            }
+            if (FileInfo != NULL)
+                FileInfo->FileSize = 0;
         }
     }
 
@@ -574,7 +611,11 @@ static NTSTATUS ofs_Overwrite(FSP_FILE_SYSTEM *FileSystem,
     if (f->mount->cfg.read_only)
         return STATUS_MEDIA_WRITE_PROTECTED;
 
-    ret = fs_truncate_on(f->mount->fs_id, f->fs_path, 0, &f->credential);
+    if (f->enc.encrypted)
+        ret = ofs_enc_truncate(f->mount->fs_id, f->fs_path, f->ref,
+                               &f->credential, &f->enc, 0);
+    else
+        ret = fs_truncate_on(f->mount->fs_id, f->fs_path, 0, &f->credential);
     if (ret != 0)
         return pvfs_status(ret);
 
@@ -807,8 +848,12 @@ static NTSTATUS ofs_SetFileSize(FSP_FILE_SYSTEM *FileSystem,
         }
     }
 
-    ret = fs_truncate_on(f->mount->fs_id, f->fs_path, (PVFS_size) NewSize,
-                         &f->credential);
+    if (f->enc.encrypted)
+        ret = ofs_enc_truncate(f->mount->fs_id, f->fs_path, f->ref,
+                               &f->credential, &f->enc, NewSize);
+    else
+        ret = fs_truncate_on(f->mount->fs_id, f->fs_path, (PVFS_size) NewSize,
+                             &f->credential);
     if (ret != 0)
         return pvfs_status(ret);
 
@@ -1013,6 +1058,23 @@ static NTSTATUS fill_directory(ofs_file_t *f)
         {
             /* handle is not returned per entry; 0 lets Windows treat the
                IndexNumber as unknown */
+            if ((attrs[i].objtype & PVFS_TYPE_DIRECTORY) == 0)
+            {
+                char child[PVFS_PATH_MAX];
+                uint64_t plain = 0;
+                int eret;
+
+                if (strcmp(f->fs_path, "/") == 0)
+                    _snprintf(child, sizeof(child), "/%s", names[i]);
+                else
+                    _snprintf(child, sizeof(child), "%s/%s", f->fs_path,
+                              names[i]);
+                child[sizeof(child) - 1] = '\0';
+                eret = ofs_enc_plain_size(f->mount->fs_id, child,
+                                          &f->credential, &plain);
+                if (eret == 0)
+                    attrs[i].size = (PVFS_size) plain;
+            }
             if (!add_dir_entry(f, names[i], &attrs[i], 0, &status))
             {
                 ret = -1;

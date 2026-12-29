@@ -27,6 +27,20 @@
 
 extern PORANGEFS_OPTIONS goptions;
 
+/* per-thread override used when a mount sets signing-alg */
+static __declspec(thread) char tls_signing_alg[32];
+
+void cred_set_signing_alg(const char *alg)
+{
+    if (alg == NULL || alg[0] == '\0')
+        tls_signing_alg[0] = '\0';
+    else
+    {
+        strncpy(tls_signing_alg, alg, sizeof(tls_signing_alg) - 1);
+        tls_signing_alg[sizeof(tls_signing_alg) - 1] = '\0';
+    }
+}
+
 /* get credential for the "SYSTEM" user */
 int get_system_credential(PVFS_credential *credential)
 {
@@ -50,7 +64,11 @@ static int select_signing_alg(EVP_PKEY *privkey)
     int preferred = 0, alg;
     char errbuf[160];
 
-    if (goptions->signing_alg[0] != '\0')
+    if (tls_signing_alg[0] != '\0')
+    {
+        name = tls_signing_alg;
+    }
+    else if (goptions->signing_alg[0] != '\0')
     {
         name = goptions->signing_alg;
     }
@@ -128,10 +146,15 @@ int sign_credential(const char *key_file,
         return -PVFS_EINVAL;
     }
 
-    if (goptions->security_mode == SECURITY_MODE_KEY &&
+    if (key_file != NULL && goptions->key_file[0] != '\0' &&
+        _stricmp(key_file, goptions->key_file) == 0 &&
         goptions->private_key != NULL)
     {
         /* key cached at startup -- owned by goptions, not freed here */
+        privkey = (EVP_PKEY *) goptions->private_key;
+    }
+    else if (key_file == NULL && goptions->private_key != NULL)
+    {
         privkey = (EVP_PKEY *) goptions->private_key;
     }
     else

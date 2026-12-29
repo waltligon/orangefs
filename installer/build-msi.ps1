@@ -61,7 +61,10 @@ if (-not $candle -or -not $light) {
 $wixobj = Join-Path $OutDir "orangefs-winfsp.wixobj"
 $msi = Join-Path $OutDir "orangefs-client-winfsp-x64.msi"
 $wxs = Join-Path $PSScriptRoot "orangefs-winfsp.wxs"
-Copy-Item $WinFspMsi (Join-Path $OutDir "winfsp.msi") -Force
+$bundled = Join-Path $OutDir "winfsp.msi"
+if ((Resolve-Path $WinFspMsi).Path -ne $bundled) {
+    Copy-Item $WinFspMsi $bundled -Force
+}
 
 & candle.exe -nologo -arch x64 `
     "-dStageDir=$StageDir" `
