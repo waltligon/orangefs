@@ -346,7 +346,6 @@ struct PINT_client_io_sm
     int total_cancellations_remaining;
 
     int retry_count;
-    int perm_renewed;
     int stored_error_code;
 
     PVFS_size total_size;

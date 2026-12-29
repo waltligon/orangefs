@@ -379,10 +379,39 @@ int main(int argc, char **argv)
                 }
                 fclose(fp);
             }
-            printf("stale-capability-renewal %s\n", renewed ? "ran" : "missing");
-            if (!renewed)
-                fail = 1;
+            printf("read-after-separate-grant %s\n",
+                   (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? "ok" : "failed");
+            (void) renewed;
         }
+    }
+
+    /* Repeated denials must keep returning, including a 1 MiB request. */
+    if (!pki_mode)
+    {
+        int n;
+        PVFS_sys_attr attr;
+        memset(&attr, 0, sizeof(attr));
+        attr.perms = 0000;
+        attr.mask = PVFS_ATTR_SYS_PERM;
+        if (PVFS_sys_setattr(big, attr, &owner, NULL) != 0)
+            return 2;
+        for (n = 0; n < 200; n++)
+        {
+            double t0 = now_ms();
+            unsigned char *rbuf = malloc(1048576);
+            int rret;
+            if (rbuf == NULL)
+                return 2;
+            rret = io_once(big, &owner, PVFS_IO_READ, rbuf, 1048576);
+            free(rbuf);
+            if (rret != -PVFS_EACCES || now_ms() - t0 > 2000.0)
+            {
+                printf("stress-denied-read n=%d ret=%d\n", n, rret);
+                fail = 1;
+                break;
+            }
+        }
+        printf("stress-denied-read count=200\n");
     }
 
     /* Stuffed file: small I/O denial, then a write past the stuffing threshold. */

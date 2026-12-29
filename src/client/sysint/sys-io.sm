@@ -279,7 +279,7 @@ machine pvfs2_client_io_sm
     state io_renew_getattr
     {
         jump pvfs2_client_getattr_sm;
-        success => unstuff_needed_check;
+        success => io_datafile_setup_msgpairs;
         default => io_cleanup;
     }
 
@@ -398,7 +398,6 @@ PVFS_error PVFS_isys_io(PVFS_object_ref ref,
     sm_p->u.io.encoding = cur_fs->encoding;
     sm_p->u.io.stored_error_code = 0;
     sm_p->u.io.retry_count = 0;
-    sm_p->u.io.perm_renewed = 0;
     sm_p->msgarray_op.msgarray = NULL;
     sm_p->msgarray_op.count = 0;
     sm_p->u.io.datafile_index_array = NULL;
@@ -1800,9 +1799,10 @@ check_next_step:
           sm_p->u.io.io_type == PVFS_IO_READ))
     {
         int perm = 0;
-        for (i = 0; i < sm_p->u.io.datafile_count; i++)
+        int j;
+        for (j = 0; j < sm_p->u.io.datafile_count; j++)
         {
-            PINT_client_io_ctx *ctx = &sm_p->u.io.contexts[i];
+            PINT_client_io_ctx *ctx = &sm_p->u.io.contexts[j];
             int err = 0;
             if (ctx->msg.op_status == -PVFS_EACCES ||
                 ctx->msg.op_status == -PVFS_EPERM)
@@ -2294,21 +2294,15 @@ static PINT_sm_action io_cleanup(
         return SM_ACTION_COMPLETE;
     }
 
-    /* A cached capability can deny access after chmod granted it.
-       Renew once, then return the denial if the new capability still fails. */
-    if ((js_p->error_code == -PVFS_EACCES || js_p->error_code == -PVFS_EPERM) &&
-        !sm_p->u.io.perm_renewed)
+    /* Do not re-enter this I/O machine to renew a capability after a
+       permission denial.  Drop the cached capability so a later I/O,
+       after access is granted, fetches a new one. */
+    if (js_p->error_code == -PVFS_EACCES || js_p->error_code == -PVFS_EPERM)
     {
-        sm_p->u.io.perm_renewed = 1;
         local_uid = PINT_HINT_GET_LOCAL_UID(sm_p->hints);
         if (local_uid == -1)
-        {
            local_uid = PINT_util_getuid();
-           PVFS_hint_add(&sm_p->hints,PVFS_HINT_LOCAL_UID_NAME,sizeof(PVFS_uid),&local_uid);
-        }
         PINT_client_capcache_invalidate(sm_p->object_ref, local_uid);
-        js_p->error_code = IO_RENEW_CAPABILITY;
-        return SM_ACTION_COMPLETE;
     }
 
     io_contexts_destroy(sm_p);

@@ -39,7 +39,7 @@ $CC -std=gnu99 -O2 -Wall \
   -I"$INST/include" -I"$ROOT/include" -I"$ROOT/src/common/misc" -I"$ROOT" \
   "$ROOT/test/security-regress/io-perm-timing.c" \
   -o "$PERM" -L"$LIBDIR" -lpvfs2 -lpthread
-if ! "$PERM" "$MNT"; then
+if ! timeout 60 "$PERM" "$MNT"; then
   rc=1
 fi
 rm -f "$PERM"
