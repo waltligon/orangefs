@@ -9,22 +9,46 @@
 # contain the plaintext bytes, and must decrypt to the expected hash.
 # Zero-length files are valid.  Plaintext objects must match the hash and
 # must not carry an encryption header.
-set -eu
+set -u
 PREFIX=${1:?prefix}
 TAB=${2:?tab}
 RING=${3:?kek ring}
 MANIFEST=${4:?manifest}
 export LD_LIBRARY_PATH=$PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 export PVFS2TAB_FILE=$TAB
+# Pick up the mode's client key or certificate when the caller has not.
+WORKDIR=$(dirname "$(dirname "$TAB")")
+case "$PREFIX" in
+    *inst-key*)
+        [ -n "${PVFS2KEY_FILE:-}" ] || export PVFS2KEY_FILE=$WORKDIR/keys/linux-client.pem
+        ;;
+    *inst-pki*)
+        [ -n "${PVFS2CERT_FILE:-}" ] || export PVFS2CERT_FILE=$WORKDIR/client-secrets/pki/ofs-admin.pem
+        [ -n "${PVFS2KEY_FILE:-}" ] || export PVFS2KEY_FILE=$WORKDIR/client-secrets/pki/ofs-admin.key
+        ;;
+esac
+MNT=$(awk 'NR==1 {print $2}' "$TAB")
 BIN=$PREFIX/bin
 fail=0
 pass=0
+seen=0
 
 sha_file() { sha256sum "$1" | awk '{print $1}'; }
 
-while read -r path expect kek || [ -n "${path:-}" ]; do
+while IFS= read -r line || [ -n "${line:-}" ]; do
+    line=${line#$'\xef\xbb\xbf'}
+    line=${line%$'\r'}
+    path=; expect=; kek=
+    read -r path expect kek <<EOF
+$line
+EOF
     case "$path" in
         ''|\#*) continue ;;
+    esac
+    seen=$((seen+1))
+    case "$path" in
+        /*) ;;
+        *) path="$MNT/$path" ;;
     esac
     raw=$(mktemp)
     got=$(mktemp)
@@ -58,17 +82,9 @@ while read -r path expect kek || [ -n "${path:-}" ]; do
         if [ "$actual" != "$expect" ]; then
             echo "FAIL hash $path got=$actual expect=$expect"
             fail=$((fail+1))
-        elif [ "$expect" != "$rawsha" ] || [ ! -s "$got" ]; then
-            # Non-empty ciphertext must differ from plaintext.  Empty
-            # plaintext stores zero data bytes plus a header, so the raw
-            # object is also empty and the hashes match.
-            if [ -s "$got" ] && [ "$rawsha" = "$expect" ]; then
-                echo "FAIL raw equals plaintext $path"
-                fail=$((fail+1))
-            else
-                echo "PASS encrypted $path kek=$kek"
-                pass=$((pass+1))
-            fi
+        elif [ -s "$got" ] && [ "$rawsha" = "$expect" ]; then
+            echo "FAIL raw equals plaintext $path"
+            fail=$((fail+1))
         else
             echo "PASS encrypted $path kek=$kek"
             pass=$((pass+1))
@@ -77,5 +93,9 @@ while read -r path expect kek || [ -n "${path:-}" ]; do
     rm -f "$raw" "$got"
 done < "$MANIFEST"
 
+if [ "$seen" -eq 0 ]; then
+    echo "FAIL empty manifest" >&2
+    exit 1
+fi
 echo "RESULT verify pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]

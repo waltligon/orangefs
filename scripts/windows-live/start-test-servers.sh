@@ -256,6 +256,7 @@ seed_mode() {
     for d in "$mnt/mixed" "$mnt/mixed/plain" "$mnt/mixed/enc-a" "$mnt/mixed/enc-b" \
              "$mnt/mixed/enc-a/open" "$mnt/mixed/bad-policy"; do
         "$MK" "$d" || "$BIN/pvfs2-stat" "$d" >/dev/null
+        "$BIN/pvfs2-chmod" 0777 "$d" || true
     done
     "$BIN/pvfs2-enc" policy set --kek-id "$(cat "$WORKDIR/client-secrets/enc/kek.id")" \
         "$mnt/mixed/enc-a"
@@ -268,10 +269,12 @@ seed_mode() {
     printf 'linux-enc-sample\n' > "$WORKDIR/sample-enc.txt"
     if ! "$BIN/pvfs2-stat" "$mnt/mixed/plain/linux-sample.txt" >/dev/null 2>&1; then
         "$BIN/pvfs2-cp" "$WORKDIR/sample-plain.txt" "$mnt/mixed/plain/linux-sample.txt"
+        "$BIN/pvfs2-chmod" 0666 "$mnt/mixed/plain/linux-sample.txt" || true
     fi
     if ! "$BIN/pvfs2-stat" "$mnt/mixed/enc-a/linux-sample.txt" >/dev/null 2>&1; then
         PVFS2_ENC_KEK_RING=$WORKDIR/client-secrets/enc/kek.ring \
             "$BIN/pvfs2-enc" put "$WORKDIR/sample-enc.txt" "$mnt/mixed/enc-a/linux-sample.txt"
+        "$BIN/pvfs2-chmod" 0666 "$mnt/mixed/enc-a/linux-sample.txt" || true
     fi
     : > "$WORKDIR/sample-empty.txt"
     if ! "$BIN/pvfs2-stat" "$mnt/mixed/enc-a/linux-empty.txt" >/dev/null 2>&1; then

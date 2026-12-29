@@ -15,15 +15,30 @@
 #include "ofs-enc-store.h"
 #include "winfsp-enc.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 extern PORANGEFS_OPTIONS goptions;
 
 static int g_store_ready;
+#ifdef _WIN32
+static INIT_ONCE g_store_once = INIT_ONCE_STATIC_INIT;
+#endif
 
 static int kek_loader(void *ctx, const char *kek_id,
                       unsigned char kek[OFS_ENC_KEK_LEN])
 {
     (void) ctx;
     return ofs_enc_load_kek(kek_id, kek);
+}
+
+static void store_log(void *ctx, const char *msg)
+{
+    (void) ctx;
+    /* Visible in production: the service stderr and the client debug log. */
+    fprintf(stderr, "%s\n", msg);
+    client_debug("%s\n", msg);
 }
 
 static int ensure_store(void)
@@ -35,9 +50,9 @@ static int ensure_store(void)
     ofs_enc_store_default_ops(&ops);
     if (ofs_enc_store_init(&ops, kek_loader, NULL) != 0)
         return -1;
-    /* A rewrite replaces the object handle.  Do not serve a cached
-       lookup of the previous handle after another client publishes. */
-    PVFS_sys_set_info(PVFS_SYS_NCACHE_TIMEOUT_MSECS, 0);
+    ofs_enc_store_set_log(store_log, NULL);
+    /* Leave the process-wide name cache alone.  Encrypted reads retry
+       with a fresh lookup when the cached handle is gone. */
     g_store_ready = 1;
     return 0;
 }
@@ -224,7 +239,7 @@ int ofs_enc_flush(PVFS_fs_id fs_id, const char *fs_path,
         return 0;
     ret = ofs_enc_store_flush(ef->handle, cred);
     sync_view(ef);
-    if (ref != NULL)
+    if (ref != NULL && ef->handle != NULL)
         *ref = ofs_enc_store_ref(ef->handle);
     return ret;
 }
@@ -269,4 +284,43 @@ void ofs_enc_close(struct ofs_enc_file *ef)
 int ofs_enc_hidden_name(const char *name)
 {
     return ofs_enc_store_hidden_name(name);
+}
+
+int ofs_enc_live_dirty(struct ofs_enc_file *ef)
+{
+    return ef && ef->handle ? ofs_enc_store_dirty(ef->handle) : 0;
+}
+
+uint64_t ofs_enc_live_size(struct ofs_enc_file *ef)
+{
+    return ef && ef->handle ? ofs_enc_store_plain_size(ef->handle) : 0;
+}
+
+PVFS_object_ref ofs_enc_live_ref(struct ofs_enc_file *ef)
+{
+    if (ef && ef->handle)
+        return ofs_enc_store_ref(ef->handle);
+    {
+        PVFS_object_ref z;
+        memset(&z, 0, sizeof(z));
+        return z;
+    }
+}
+
+int ofs_enc_live_encrypted(struct ofs_enc_file *ef)
+{
+    return ef && ef->handle ? ofs_enc_store_encrypted(ef->handle) : 0;
+}
+
+void ofs_enc_invalidate(PVFS_fs_id fs_id, const char *fs_path)
+{
+    if (ensure_store() == 0)
+        ofs_enc_store_invalidate(fs_id, fs_path);
+}
+
+void ofs_enc_rename_prefix(PVFS_fs_id fs_id, const char *old_path,
+                           const char *new_path)
+{
+    if (ensure_store() == 0)
+        ofs_enc_store_rename_prefix(fs_id, old_path, new_path);
 }

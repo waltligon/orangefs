@@ -82,6 +82,7 @@ ofs_ntstatus_t ofs_pvfs_error_to_ntstatus(int pvfs_ret)
     case PVFS_EBADF:
         return OFS_STATUS_INVALID_HANDLE;
     case PVFS_EBUSY:
+    case PVFS_EAGAIN:
         return OFS_STATUS_DEVICE_BUSY;
     case PVFS_EMLINK:
     case PVFS_ELOOP:

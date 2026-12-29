@@ -132,16 +132,22 @@ closed and does not convert that object. Reads of plaintext that another
 client already stored may continue.
 
 Storage and rewrite live in `src/client/enc/ofs-enc-store.c`, which the
-Linux test suite and the WinFsp client share. A flush takes a sibling
-lock, writes a new object in the same directory under a fresh data key
-bound to that object's handle, copies mode and other xattrs, and
-publishes with one `PVFS_sys_rename` onto the existing name. When the
-destination exists, OrangeFS replaces that directory entry and returns
-the old handle; concurrent lookups of the name do not see `ENOENT`.
-A crash leaves the old complete object or the new complete object.
-Hidden names are `.ofs1l.<hash>` for the lock and
-`.ofs1t.<hash>.<nonce>` for a staged object. Fault injection is compiled
-only when `OFS_ENC_STORE_FAULTS` is defined.
+Linux test suite and the WinFsp client share. A flush stages a new
+object at mode 0600, encrypts it under a fresh data key bound to that
+object's handle, and copies mode, group, and other xattrs before the
+owner is transferred. The sibling lock is taken only for the header
+compare and the publishing `PVFS_sys_rename`. Lock state is the xattr
+`user.ofs.enc.lck`. A waiter treats a lock as abandoned when the same
+record stays unchanged for the lease, 60 seconds by default. The holder
+refreshes that record during a long rewrite, and it drops the lock only
+when the record still names its own id. When the destination exists,
+OrangeFS replaces that directory entry and returns the old handle;
+concurrent lookups of the name do not see `ENOENT`. A crash leaves the
+old complete object or the new complete object. Hidden names are
+`.ofs1l.<hash>` for the lock and `.ofs1t.<hash>.<nonce>` for a staged
+object. Fault injection is compiled only when `OFS_ENC_STORE_FAULTS` is
+defined. The name cache stays enabled; the store invalidates only the
+names it looks up.
 
 `Flush` returns a rewrite failure to the caller. WinFsp `Cleanup` cannot
 return a status, so a failure that happens only on close is logged and

@@ -355,7 +355,11 @@ int main(int argc, char **argv)
 
     if (PVFS_util_init_defaults() < 0)
         return 2;
+    /* The test process checks handles directly.  The store itself
+       invalidates only the names it looks up. */
     PVFS_sys_set_info(PVFS_SYS_NCACHE_TIMEOUT_MSECS, 0);
+    setenv("OFS_ENC_LOCK_LEASE_MS", "2000", 1);
+    ofs_enc_store_set_lease_ms(2000);
     memset(&g_cred, 0, sizeof(g_cred));
     if (PVFS_util_gen_credential_defaults(&g_cred) < 0)
         return 2;
@@ -373,6 +377,22 @@ int main(int argc, char **argv)
         int rc = child_write(argv[4], "crash-new-bytes-XXXX");
         (void) rc;
         return rc == 0 ? 0 : 1;
+    }
+    if (argc >= 5 && strcmp(argv[3], "append-flush") == 0)
+    {
+        PVFS_object_ref ref;
+        ofs_enc_handle *h = NULL;
+        lookup_rel(argv[4], &ref);
+        ofs_enc_store_open(g_fs, argv[4], ref, &g_cred, &h);
+        {
+            int wr = ofs_enc_store_write(h, &g_cred, "BB", 4, 2);
+            int fr;
+            sleep(1);
+            fr = ofs_enc_store_flush(h, &g_cred);
+            fprintf(stderr, "append write=%d flush=%d size=%llu\n",
+                    wr, fr, (unsigned long long) ofs_enc_store_plain_size(h));
+            return fr == 0 ? 0 : 1;
+        }
     }
     if (argc >= 6 && strcmp(argv[3], "write") == 0)
         return write_flush(argv[4], argv[5], (uint32_t) strlen(argv[5])) == 0 ? 0 : 1;
@@ -423,9 +443,13 @@ int main(int argc, char **argv)
             if (fp) { fclose(fp); break; }
             usleep(20000);
         }
-        if (ofs_enc_store_flush(h, &g_cred) == OFS_ENC_STORE_ECONFLICT)
-            return 0;
-        return 1;
+        {
+            int fr = ofs_enc_store_flush(h, &g_cred);
+            fprintf(stderr, "stale-flush ret=%d\n", fr);
+            if (fr == OFS_ENC_STORE_ECONFLICT)
+                return 0;
+            return 1;
+        }
     }
 
     /* kek id from first ring line */
@@ -646,7 +670,11 @@ int main(int argc, char **argv)
                 memcmp(buf, "version-two", 11) == 0)
                 ok("stale handle flush conflicts and keeps newer data");
             else
-                bad("stale handle flush conflicts and keeps newer data", "");
+            {
+                char detail[80];
+                snprintf(detail, sizeof(detail), "status=%d data=%.11s", st, buf);
+                bad("stale handle flush conflicts and keeps newer data", detail);
+            }
         }
     }
 
@@ -713,6 +741,9 @@ int main(int argc, char **argv)
         write_flush("/enc-suite/enc/kekmiss", "keep-me", 7);
         strcpy(saved, g_ring);
         strcpy(g_ring, "/no/such/kek.ring");
+        /* Drop the in-memory KEK cache so this open must reload the ring. */
+        ofs_enc_store_fini();
+        ofs_enc_store_init(&ops, kek_loader, NULL);
         lookup_rel("/enc-suite/enc/kekmiss", &ref);
         if (ofs_enc_store_open(g_fs, "/enc-suite/enc/kekmiss", ref, &g_cred, &h) != 0 &&
             lookup_rel("/enc-suite/enc/kekmiss", &ref) == 0)
@@ -722,6 +753,8 @@ int main(int argc, char **argv)
         if (h)
             ofs_enc_store_close(h);
         strcpy(g_ring, saved);
+        ofs_enc_store_fini();
+        ofs_enc_store_init(&ops, kek_loader, NULL);
     }
 
     /* concurrent writers in two processes: one wins or the other conflicts;
@@ -844,6 +877,138 @@ int main(int argc, char **argv)
         ok("hidden names are exact and short");
     else
         bad("hidden names are exact and short", "");
+
+    /* lock state is an xattr, and a stale lock is broken by waiter time */
+    {
+        char lpath[256];
+        PVFS_object_ref lref;
+        unsigned long long h = 14695981039346656037ull;
+        const char *nm = "lockprobe";
+        create_sealed("/enc-suite/enc/lockprobe", 0644);
+        while (*nm) { h ^= (unsigned char)*nm++; h *= 1099511628211ull; }
+        snprintf(lpath, sizeof(lpath), "/enc-suite/enc/.ofs1l.%016llx", h);
+        if (create_plain(lpath, 0666, &lref) == 0)
+        {
+            PVFS_ds_keyval k, v;
+            char key[] = "user.ofs.enc.lck";
+            char val[] = "OFSLOCK2 id=aaaaaaaaaaaaaaaa seq=1 tmp=-";
+            memset(&k, 0, sizeof(k));
+            memset(&v, 0, sizeof(v));
+            k.buffer = key; k.buffer_sz = (int32_t) sizeof(key);
+            v.buffer = val; v.buffer_sz = (int32_t) sizeof(val);
+            PVFS_sys_seteattr(lref, &g_cred, &k, &v, 0, NULL);
+            sleep(3);
+            if (write_flush("/enc-suite/enc/lockprobe", "after-stale", 11) == 0)
+                ok("stale lock is broken after the waiter lease");
+            else
+                bad("stale lock is broken after the waiter lease", "");
+        }
+        else
+            bad("stale lock is broken after the waiter lease", "could not plant lock");
+    }
+
+    /* second handle sees live size after the first writes */
+    {
+        PVFS_object_ref ref;
+        ofs_enc_handle *a = NULL, *b = NULL;
+        create_sealed("/enc-suite/enc/live", 0644);
+        lookup_rel("/enc-suite/enc/live", &ref);
+        ofs_enc_store_open(g_fs, "/enc-suite/enc/live", ref, &g_cred, &a);
+        ofs_enc_store_open(g_fs, "/enc-suite/enc/live", ref, &g_cred, &b);
+        ofs_enc_store_write(a, &g_cred, "abcd", 0, 4);
+        if (ofs_enc_store_plain_size(b) == 4 && ofs_enc_store_dirty(b))
+            ok("second handle reads live size and dirty state");
+        else
+            bad("second handle reads live size and dirty state", "");
+        ofs_enc_store_flush(a, &g_cred);
+        ofs_enc_store_close(a);
+        ofs_enc_store_close(b);
+    }
+
+    /* truncate defers the rewrite */
+    {
+        PVFS_object_ref ref;
+        ofs_enc_handle *h = NULL;
+        create_sealed("/enc-suite/enc/defer", 0644);
+        write_flush("/enc-suite/enc/defer", "abcdef", 6);
+        lookup_rel("/enc-suite/enc/defer", &ref);
+        ofs_enc_store_open(g_fs, "/enc-suite/enc/defer", ref, &g_cred, &h);
+        if (ofs_enc_store_truncate(h, &g_cred, 2) == 0 &&
+            ofs_enc_store_dirty(h) && ofs_enc_store_plain_size(h) == 2)
+            ok("truncate defers the rewrite");
+        else
+            bad("truncate defers the rewrite", "");
+        ofs_enc_store_flush(h, &g_cred);
+        ofs_enc_store_close(h);
+    }
+
+    /* non-overlapping append rebases after a conflict */
+    {
+        pid_t pid;
+        int st;
+        create_sealed("/enc-suite/enc/rebase", 0644);
+        write_flush("/enc-suite/enc/rebase", "AAAA", 4);
+        pid = fork();
+        if (pid == 0)
+        {
+            execl("/proc/self/exe", "ofs-enc-store-test", g_mnt, g_ring,
+                  "append-flush", "/enc-suite/enc/rebase", NULL);
+            _exit(127);
+        }
+        usleep(200000);
+        write_flush("/enc-suite/enc/rebase", "CCCC", 4);
+        waitpid(pid, &st, 0);
+        {
+            PVFS_object_ref ref;
+            ofs_enc_handle *h = NULL;
+            unsigned char buf[8];
+            uint32_t got = 0;
+            lookup_rel("/enc-suite/enc/rebase", &ref);
+            ofs_enc_store_open(g_fs, "/enc-suite/enc/rebase", ref, &g_cred, &h);
+            ofs_enc_store_read(h, &g_cred, buf, 0, 6, &got);
+            ofs_enc_store_close(h);
+            if (got == 6 && memcmp(buf, "CCCCBB", 6) == 0)
+                ok("append rebases onto a non-overlapping rewrite");
+            else
+                bad("append rebases onto a non-overlapping rewrite", (char *) buf);
+        }
+    }
+
+    /* 64 MiB rewrite timing and memory */
+    {
+        uint32_t n = 64u * 1024u * 1024u;
+        unsigned char *big = malloc(n);
+        uint64_t t0, t1;
+        long rss = 0;
+        FILE *fp;
+        if (big)
+        {
+            memset(big, 'Z', n);
+            create_sealed("/enc-suite/enc/big64", 0644);
+            t0 = now_ms();
+            if (write_flush("/enc-suite/enc/big64", big, n) == 0)
+            {
+                t1 = now_ms();
+                fp = fopen("/proc/self/status", "r");
+                if (fp)
+                {
+                    char line[128];
+                    while (fgets(line, sizeof(line), fp))
+                        if (strncmp(line, "VmRSS:", 6) == 0)
+                            rss = strtol(line + 6, NULL, 10);
+                    fclose(fp);
+                }
+                printf("TIME write-64MiB-ms=%llu rss-kb=%ld\n",
+                       (unsigned long long) (t1 - t0), rss);
+                ok("64 MiB rewrite");
+            }
+            else
+                bad("64 MiB rewrite", "");
+            free(big);
+        }
+        else
+            bad("64 MiB rewrite", "malloc");
+    }
 
     printf("RESULT pass=%d fail=%d\n", g_pass, g_fail);
     ofs_enc_store_fini();

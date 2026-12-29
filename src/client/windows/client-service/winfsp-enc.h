@@ -51,5 +51,12 @@ int ofs_enc_flush(PVFS_fs_id fs_id, const char *fs_path,
 int ofs_enc_set_path(struct ofs_enc_file *ef, const char *fs_path);
 void ofs_enc_close(struct ofs_enc_file *ef);
 int ofs_enc_hidden_name(const char *name);
+int ofs_enc_live_dirty(struct ofs_enc_file *ef);
+uint64_t ofs_enc_live_size(struct ofs_enc_file *ef);
+PVFS_object_ref ofs_enc_live_ref(struct ofs_enc_file *ef);
+int ofs_enc_live_encrypted(struct ofs_enc_file *ef);
+void ofs_enc_invalidate(PVFS_fs_id fs_id, const char *fs_path);
+void ofs_enc_rename_prefix(PVFS_fs_id fs_id, const char *old_path,
+                           const char *new_path);
 
 #endif
