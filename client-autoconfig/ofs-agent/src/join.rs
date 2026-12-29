@@ -1,4 +1,4 @@
-use crate::config_out::{generate, write_managed};
+use crate::config_out::{generate_checked, write_managed};
 use crate::http::{self, ReqwestFetcher};
 use crate::keys::DeviceKey;
 use crate::policy::load_policy;
@@ -39,6 +39,92 @@ pub fn user_dir() -> PathBuf {
     state_dir().join("users").join(safe)
 }
 
+/// Create the caller's private state directory (device key, refresh token,
+/// state.json). Only the agent and administrators may read it.
+fn ensure_user_dir(dir: &Path, user: &Path) -> Result<()> {
+    crate::protect::harden_state_root(dir)?;
+    let users = dir.join("users");
+    crate::protect::refuse_link(&users)?;
+    std::fs::create_dir_all(&users)?;
+    crate::protect::refuse_link(user)?;
+    std::fs::create_dir_all(user)?;
+    crate::protect::restrict_service_only(user)?;
+    Ok(())
+}
+
+/// Every user on this computer with a saved join.
+fn joined_users(dir: &Path) -> Vec<(PathBuf, AgentState)> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir.join("users")) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if crate::protect::refuse_link(&p).is_err() || !p.is_dir() {
+                continue;
+            }
+            let st = load_state(&p);
+            if st.entity_id.is_some() {
+                out.push((p, st));
+            }
+        }
+    }
+    out
+}
+
+/// Rebuild the shared managed file for one organization from the mount
+/// selections of every user joined to it, so one user cannot drop another
+/// user's mounts. Removes the file when nobody is joined. Returns true when
+/// the Windows managed file changed and the client must restart.
+fn regenerate_managed(
+    dir: &Path,
+    entity: &str,
+    base: &ofs_profile::schema::ClientProfile,
+    username: &str,
+    key_path: &Path,
+) -> Result<bool> {
+    let host = host_of(entity);
+    let mut enabled = std::collections::BTreeSet::new();
+    for (_, st) in joined_users(dir) {
+        if st.entity_id.as_deref() == Some(entity) && !st.revoked {
+            enabled.extend(st.mounts.iter().cloned());
+        }
+    }
+    let win = dir.join("managed.d").join(format!("{host}.cfg"));
+    if enabled.is_empty() {
+        crate::protect::refuse_link(&win)?;
+        let existed = win.exists();
+        let _ = std::fs::remove_file(&win);
+        let _ = std::fs::remove_file(dir.join(format!("managed-{host}.conf")));
+        let _ = std::fs::remove_file(dir.join(format!("managed-{host}.tab")));
+        return Ok(existed);
+    }
+    let mut profile = base.clone();
+    profile.mounts.retain(|m| enabled.contains(&m.id));
+    let cert_dir = dir.join("certs").join(&host);
+    let generated = generate_checked(
+        &profile,
+        entity,
+        username,
+        &cert_dir,
+        key_path,
+        &cert_dir.join(format!("{username}.pem")),
+        &dir.join("ca-bundle.pem"),
+        &dir.join(format!("managed-{host}.tab")),
+    )?;
+    let changed = write_managed(dir, &host, &generated)?;
+    crate::protect::restrict_managed_dir(&dir.join("managed.d"))?;
+    Ok(changed)
+}
+
+/// Restart the shared client only when its configuration changed. Otherwise
+/// ask it to drop cached credentials, which keeps every mount up.
+fn apply_managed(changed: bool) {
+    if changed {
+        crate::apply::restart_client();
+    } else {
+        crate::apply::reload_credentials();
+    }
+}
+
 pub fn state_dir() -> PathBuf {
     if let Ok(p) = std::env::var("ORANGEFS_AGENT_STATE") {
         return PathBuf::from(p);
@@ -74,8 +160,7 @@ pub fn save_state(dir: &Path, state: &AgentState) -> Result<()> {
 pub fn preview_join(url: &str) -> Result<serde_json::Value> {
     let dir = state_dir();
     let user = user_dir();
-    std::fs::create_dir_all(&dir)?;
-    std::fs::create_dir_all(&user)?;
+    ensure_user_dir(&dir, &user)?;
     let policy = load_policy(&dir);
     let mut store = SeqStore::load(&default_store_path(&user))?;
     let verified = verify_join(
@@ -105,8 +190,7 @@ pub fn preview_join(url: &str) -> Result<serde_json::Value> {
 pub fn join(url: &str, mounts: &[String], headless: bool) -> Result<AgentState> {
     let dir = state_dir();
     let user = user_dir();
-    std::fs::create_dir_all(&dir)?;
-    std::fs::create_dir_all(&user)?;
+    ensure_user_dir(&dir, &user)?;
     let policy = load_policy(&dir);
     if !policy.allow_user_join && policy.profile_urls.is_empty() {
         anyhow::bail!("user join is disabled by policy");
@@ -124,6 +208,21 @@ pub fn join(url: &str, mounts: &[String], headless: bool) -> Result<AgentState> 
         },
     )?;
     store.save(&default_store_path(&user))?;
+
+    // The Windows client has one global certificate configuration, so one
+    // organization can be managed per computer. A user may not replace the
+    // organization another user on this computer has joined.
+    for (other_dir, st) in joined_users(&dir) {
+        if other_dir != user
+            && !st.revoked
+            && st.entity_id.as_deref() != Some(verified.entity_id.as_str())
+        {
+            anyhow::bail!(
+                "another organization ({}) is managed on this computer; it must be left before joining a different one",
+                st.organization.clone().unwrap_or_default()
+            );
+        }
+    }
 
     if verified.profile.transport.mode == "fvpn-required"
         && std::env::var("ORANGEFS_VPN_UP").ok().as_deref() != Some("1")
@@ -174,49 +273,55 @@ pub fn join(url: &str, mounts: &[String], headless: bool) -> Result<AgentState> 
         .get("certificate_chain")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow!("enroll response missing certificate"))?;
-    let username = enrolled["lease"]["username"]
-        .as_str()
-        .unwrap_or("unknown")
-        .to_string();
+    // The lease username names files the agent writes as SYSTEM, so it must
+    // be a plain file name, not a path.
+    let username = safe_file_name(
+        enrolled["lease"]["username"].as_str().unwrap_or("unknown"),
+        "lease username",
+    )?;
     let uid = enrolled["lease"]["uid"].as_u64().unwrap_or(0) as u32;
     let kid = enrolled["kid"].as_str().unwrap_or("").to_string();
     let cert_exp = enrolled["cert_exp"].as_i64();
     let next_renew = enrolled["renew_after"].as_i64();
 
-    let cert_dir = dir.join("certs").join(host_of(&verified.entity_id));
+    let certs_root = dir.join("certs");
+    crate::protect::refuse_link(&certs_root)?;
+    let cert_dir = certs_root.join(host_of(&verified.entity_id));
+    crate::protect::refuse_link(&cert_dir)?;
     std::fs::create_dir_all(&cert_dir)?;
     let cert_path = cert_dir.join(format!("{username}.pem"));
-    std::fs::write(&cert_path, cert)?;
-    std::fs::write(dir.join("ca-bundle.pem"), &verified.ca_bundle_pem)?;
+    crate::config_out::write_atomic(&cert_path, cert.as_bytes())?;
+    crate::config_out::write_atomic(&dir.join("ca-bundle.pem"), &verified.ca_bundle_pem)?;
+    crate::protect::restrict_ca_bundle(&dir.join("ca-bundle.pem"))?;
 
-    let user_cert_dir = cert_dir.join(local_user_name());
+    let user_cert_dir = cert_dir.join(local_user_name()?);
+    crate::protect::refuse_link(&user_cert_dir)?;
     std::fs::create_dir_all(&user_cert_dir)?;
+    crate::protect::restrict_user_secret(&user_cert_dir)?;
     let cert_file = user_cert_dir.join("orangefs-cert.pem");
     let key_file = user_cert_dir.join("orangefs-cert-key.pem");
-    std::fs::write(&cert_file, cert)?;
-    std::fs::copy(&key_path, &key_file)?;
-    crate::protect::restrict_user_secret(&user_cert_dir)?;
+    crate::config_out::write_atomic(&cert_file, cert.as_bytes())?;
     crate::protect::restrict_user_secret(&cert_file)?;
-    crate::protect::restrict_user_secret(&key_file)?;
-    crate::protect::restrict_ca_bundle(&dir.join("ca-bundle.pem"))?;
-    std::fs::write(user.join("profile.json"), serde_json::to_vec_pretty(&verified.profile)?)?;
-    let tab_path = dir.join(format!("managed-{}.tab", host_of(&verified.entity_id)));
-    let mut profile = verified.profile.clone();
-    if !mounts.is_empty() {
-        profile.mounts.retain(|m| mounts.iter().any(|id| id == &m.id));
-    }
-    let generated = generate(
-        &profile,
+    crate::config_out::write_atomic(&key_file, &std::fs::read(&key_path)?)?;
+    // The private key is for the client service only (see INTEGRATION.md).
+    crate::protect::restrict_service_only(&key_file)?;
+    crate::config_out::write_atomic(
+        &user.join("profile.json"),
+        &serde_json::to_vec_pretty(&verified.profile)?,
+    )?;
+    // Fail on unsafe profile fields before anything is saved as joined.
+    generate_checked(
+        &verified.profile,
         &verified.entity_id,
         &username,
         &cert_dir,
         &key_path,
         &cert_path,
         &dir.join("ca-bundle.pem"),
-        &tab_path,
-    );
-    write_managed(&dir, &host_of(&verified.entity_id), &generated)?;
-    crate::protect::restrict_managed_dir(&dir.join("managed.d"))?;
+        &dir.join("managed-check.tab"),
+    )?;
+    let entity_for_config = verified.entity_id.clone();
+    let profile_for_config = verified.profile.clone();
 
     let state = AgentState {
         entity_id: Some(verified.entity_id),
@@ -239,7 +344,14 @@ pub fn join(url: &str, mounts: &[String], headless: bool) -> Result<AgentState> 
         },
     };
     save_state(&user, &state)?;
-    crate::apply::restart_client();
+    let changed = regenerate_managed(
+        &dir,
+        &entity_for_config,
+        &profile_for_config,
+        state.username.as_deref().unwrap_or("user"),
+        &key_path,
+    )?;
+    apply_managed(changed);
     Ok(state)
 }
 
@@ -286,15 +398,21 @@ pub fn renew() -> Result<AgentState> {
     let cert = enrolled["certificate_chain"]
         .as_str()
         .ok_or_else(|| anyhow!("renew missing certificate"))?;
-    let username = state.username.clone().unwrap_or_else(|| "user".into());
+    let username = safe_file_name(
+        state.username.as_deref().unwrap_or("user"),
+        "lease username",
+    )?;
     let entity = state.entity_id.clone().unwrap_or_default();
     let cert_dir = dir.join("certs").join(host_of(&entity));
+    crate::protect::refuse_link(&cert_dir)?;
     std::fs::create_dir_all(&cert_dir)?;
-    let user_cert_dir = cert_dir.join(local_user_name());
+    let user_cert_dir = cert_dir.join(local_user_name()?);
+    crate::protect::refuse_link(&user_cert_dir)?;
     std::fs::create_dir_all(&user_cert_dir)?;
     let cert_file = user_cert_dir.join("orangefs-cert.pem");
-    std::fs::write(&cert_file, cert)?;
-    std::fs::write(cert_dir.join(format!("{username}.pem")), cert)?;
+    // Atomic replace: the client may read the certificate at any moment.
+    crate::config_out::write_atomic(&cert_file, cert.as_bytes())?;
+    crate::config_out::write_atomic(&cert_dir.join(format!("{username}.pem")), cert.as_bytes())?;
     crate::protect::restrict_user_secret(&cert_file)?;
     state.cert_exp = enrolled["cert_exp"].as_i64();
     state.next_renew = enrolled["renew_after"].as_i64();
@@ -310,6 +428,10 @@ pub fn leave() -> Result<()> {
     let dir = state_dir();
     let user = user_dir();
     let state = load_state(&user);
+    let saved_profile: Option<ofs_profile::schema::ClientProfile> =
+        std::fs::read(user.join("profile.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok());
     if let (Some(endpoint), Some(kid), Some(issuer), Some(refresh)) = (
         state.enrollment_endpoint.clone(),
         state.kid.clone(),
@@ -340,17 +462,35 @@ pub fn leave() -> Result<()> {
     if let Some(name) = state.username.as_ref() {
         let _ = name;
     }
-    let user_name = local_user_name();
+    let user_name = local_user_name()?;
+    let mut changed = false;
     if let Some(entity) = state.entity_id.as_ref() {
         let host = host_of(entity);
-        let _ = std::fs::remove_dir_all(dir.join("certs").join(&host).join(&user_name));
-        let _ = std::fs::remove_file(dir.join("managed.d").join(format!("{host}.cfg")));
+        let mine = dir.join("certs").join(&host).join(&user_name);
+        if crate::protect::refuse_link(&mine).is_ok() {
+            let _ = std::fs::remove_dir_all(mine);
+        }
+        // Keep the managed file while other users of this organization
+        // remain joined; drop only this user's mounts.
+        changed = match saved_profile.as_ref() {
+            Some(profile) => regenerate_managed(
+                &dir,
+                entity,
+                profile,
+                state.username.as_deref().unwrap_or("user"),
+                &user.join("device.key"),
+            )?,
+            None => false,
+        };
     }
-    crate::apply::restart_client();
+    apply_managed(changed);
     Ok(())
 }
 
 pub fn rewrite_mounts(enabled: &[String]) -> Result<()> {
+    // The caller's selection is already saved in its state.json; the
+    // managed file is the union over every joined user.
+    let _ = enabled;
     let dir = state_dir();
     let user = user_dir();
     let state = load_state(&user);
@@ -359,26 +499,15 @@ pub fn rewrite_mounts(enabled: &[String]) -> Result<()> {
         .clone()
         .ok_or_else(|| anyhow!("not joined"))?;
     let raw = std::fs::read(user.join("profile.json"))?;
-    let mut profile: ofs_profile::schema::ClientProfile = serde_json::from_slice(&raw)?;
-    profile.mounts.retain(|m| enabled.iter().any(|id| id == &m.id));
-    let host = host_of(&entity);
-    let cert_dir = dir.join("certs").join(&host);
-    let username = state.username.clone().unwrap_or_else(|| "user".into());
-    let cert_path = cert_dir.join(format!("{username}.pem"));
-    let tab_path = dir.join(format!("managed-{host}.tab"));
-    let generated = generate(
-        &profile,
+    let profile: ofs_profile::schema::ClientProfile = serde_json::from_slice(&raw)?;
+    let changed = regenerate_managed(
+        &dir,
         &entity,
-        &username,
-        &cert_dir,
+        &profile,
+        state.username.as_deref().unwrap_or("user"),
         &user.join("device.key"),
-        &cert_path,
-        &dir.join("ca-bundle.pem"),
-        &tab_path,
-    );
-    write_managed(&dir, &host, &generated)?;
-    crate::protect::restrict_managed_dir(&dir.join("managed.d"))?;
-    crate::apply::restart_client();
+    )?;
+    apply_managed(changed);
     Ok(())
 }
 
@@ -581,13 +710,43 @@ fn exchange_at(token_endpoint: &str, access: &str, audience: &str) -> Result<Str
         .to_string())
 }
 
-fn host_of(entity: &str) -> String {
-    entity
+/// File-name form of an entity identifier. Anything other than ASCII
+/// letters, digits, '.', '-' and '_' becomes '_', so a backslash or ".."
+/// in an entity can not leave the state directory.
+pub fn host_of(entity: &str) -> String {
+    let raw = entity
         .trim_start_matches("https://")
         .trim_start_matches("http://")
-        .trim_end_matches('/')
-        .replace('/', "_")
-        .replace(':', "_")
+        .trim_end_matches('/');
+    let mut s: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if s.is_empty() || s.starts_with('.') {
+        s.insert(0, '_');
+    }
+    s.replace("..", "__")
+}
+
+/// Accept a name used as one path component, or fail.
+pub fn safe_file_name(name: &str, what: &str) -> Result<String> {
+    let ok = !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_');
+    if ok {
+        Ok(name.to_string())
+    } else {
+        Err(anyhow!("{what} '{name}' is not a safe file name"))
+    }
 }
 
 fn b64_random() -> String {
@@ -598,8 +757,22 @@ fn urlencoding(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
-fn local_user_name() -> String {
-    crate::caller::current_caller().name
+/// The caller's account name as the client expands %USERNAME%. Windows
+/// account names can contain spaces and dots but never path separators;
+/// refuse anything that could leave the certificate directory.
+fn local_user_name() -> Result<String> {
+    let name = crate::caller::current_caller().name;
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.len() > 256
+        || name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '"' | '*' | '?' | '<' | '>' | '|'))
+    {
+        anyhow::bail!("account name is not usable as a directory name");
+    }
+    Ok(name)
 }
 
 fn pin_from_url(url: &str) -> Option<String> {

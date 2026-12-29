@@ -1,7 +1,9 @@
 //! Local JSON-RPC transport with caller authorization.
 //! Unix: socket mode 0660, peer uid must be root or the socket owner.
-//! Windows: named pipe `\\.\pipe\orangefs-agent` with SYSTEM, Administrators,
-//! and Interactive users.
+//! Windows: named pipe `\\.\pipe\orangefs-agent`. SYSTEM and Administrators
+//! have full access; Interactive users may read and write but not create
+//! pipe instances. The agent creates the first instance and keeps it, so no
+//! other process can own the name; remote clients are rejected.
 
 use crate::rpc::handle;
 use anyhow::{anyhow, Result};
@@ -111,16 +113,16 @@ mod windows_pipe {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE,
+        GetLastError, LocalFree, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
     use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
     use windows_sys::Win32::Storage::FileSystem::{
-        ReadFile, WriteFile, PIPE_ACCESS_DUPLEX,
+        FlushFileBuffers, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
     };
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-        PIPE_TYPE_BYTE, PIPE_WAIT,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
 
     pub fn serve() -> Result<()> {
@@ -128,44 +130,57 @@ mod windows_pipe {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        // SYSTEM, Administrators, Interactive users.
-        let sddl: Vec<u16> = OsStr::new("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)")
+        // SYSTEM and Administrators: full. Interactive users: 0x0012019b is
+        // FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_EA |
+        // FILE_WRITE_ATTRIBUTES, without FILE_CREATE_PIPE_INSTANCE, so a
+        // user can talk to the agent but cannot serve a rogue instance.
+        let sddl: Vec<u16> = OsStr::new("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;IU)")
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
+        let pipe = unsafe {
+            let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                1,
+                &mut sd,
+                std::ptr::null_mut(),
+            ) == 0
+            {
+                return Err(anyhow!("pipe security descriptor failed"));
+            }
+            let mut sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd,
+                bInheritHandle: 0,
+            };
+            // FILE_FLAG_FIRST_PIPE_INSTANCE fails if another process already
+            // created the name (pipe squatting). The single instance is kept
+            // for the life of the service and reused with
+            // DisconnectNamedPipe, so the name is never released.
+            let pipe = CreateNamedPipeW(
+                name.as_ptr(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                65536,
+                65536,
+                0,
+                &mut sa,
+            );
+            LocalFree(sd as _);
+            pipe
+        };
+        if pipe == INVALID_HANDLE_VALUE {
+            return Err(anyhow!(
+                "CreateNamedPipe failed; another process may own \\\\.\\pipe\\orangefs-agent"
+            ));
+        }
         loop {
             unsafe {
-                let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-                if ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                    sddl.as_ptr(),
-                    1,
-                    &mut sd,
-                    std::ptr::null_mut(),
-                ) == 0
-                {
-                    return Err(anyhow!("pipe security descriptor failed"));
-                }
-                let mut sa = SECURITY_ATTRIBUTES {
-                    nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-                    lpSecurityDescriptor: sd,
-                    bInheritHandle: 0,
-                };
-                let pipe = CreateNamedPipeW(
-                    name.as_ptr(),
-                    PIPE_ACCESS_DUPLEX,
-                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                    1,
-                    65536,
-                    65536,
-                    0,
-                    &mut sa,
-                );
-                if pipe == INVALID_HANDLE_VALUE {
-                    return Err(anyhow!("CreateNamedPipe failed"));
-                }
                 let connected = ConnectNamedPipe(pipe, std::ptr::null_mut());
                 if connected == 0 && GetLastError() != ERROR_PIPE_CONNECTED {
-                    CloseHandle(pipe);
+                    DisconnectNamedPipe(pipe);
                     continue;
                 }
                 let mut buf = vec![0u8; 65536];
@@ -197,9 +212,9 @@ mod windows_pipe {
                         &mut written,
                         std::ptr::null_mut(),
                     );
+                    FlushFileBuffers(pipe);
                 }
                 DisconnectNamedPipe(pipe);
-                CloseHandle(pipe);
             }
         }
     }
@@ -311,9 +326,16 @@ pub fn client_call(endpoint: &str, req: &Value) -> Result<Value> {
         } else {
             endpoint
         };
+        use std::os::windows::fs::OpenOptionsExt;
+        // SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION: if a rogue
+        // process served this pipe name it could identify the caller but
+        // not impersonate it.
+        const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
+        const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
         let mut stream = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
+            .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
             .open(path)?;
         writeln!(stream, "{}", serde_json::to_string(req)?)?;
         let mut reader = BufReader::new(stream);

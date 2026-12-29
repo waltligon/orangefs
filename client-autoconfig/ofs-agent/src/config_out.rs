@@ -1,6 +1,6 @@
 use anyhow::Result;
 use ofs_profile::schema::ClientProfile;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub struct GeneratedConfig {
     pub windows: String,
@@ -8,8 +8,12 @@ pub struct GeneratedConfig {
     pub mac_tab: String,
 }
 
+/// Quote one Windows config token. The client parser treats a quote only
+/// at the start of a token, so a whole token such as `label=My Data` is
+/// quoted, never just the value. Callers must pass values through
+/// `check_value` first: the parser has no escape for an embedded quote.
 fn quote_win(s: &str) -> String {
-    if s.chars().any(|c| c.is_whitespace()) {
+    if s.chars().any(|c| c.is_whitespace()) || s.starts_with('\'') {
         format!("\"{s}\"")
     } else {
         s.to_string()
@@ -87,12 +91,11 @@ pub fn generate(
                 format!("C:\\Users\\%USERNAME%\\OrangeFS\\{dir}")
             });
         windows.push_str(&format!(
-            "mount {} {}/{} root={} label={} security-mode=certificate\n",
+            "mount {} {} {} {} security-mode=certificate\n",
             quote_win(&point),
-            server,
-            mount.fs,
-            mount.root,
-            quote_win(&label)
+            quote_win(&format!("{server}/{}", mount.fs)),
+            quote_win(&format!("root={}", mount.root)),
+            quote_win(&format!("label={label}"))
         ));
     }
 
@@ -152,18 +155,113 @@ pub fn generate(
     }
 }
 
+/// Reject a profile-derived value that could break out of its config line
+/// or token: control characters (newline injects new keywords), quotes
+/// (the Windows parser has no escape), and empty values.
+fn check_value(what: &str, v: &str) -> Result<()> {
+    if v.is_empty() || v.chars().any(|c| c.is_control() || c == '"') {
+        anyhow::bail!("profile field {what} contains characters not allowed in client configuration");
+    }
+    Ok(())
+}
+
+/// A value that must be a single whitespace-free token (tab file fields,
+/// mac section names, file-system names).
+fn check_token(what: &str, v: &str) -> Result<()> {
+    check_value(what, v)?;
+    if v.chars().any(|c| c.is_whitespace() || c == '[' || c == ']' || c == '#' || c == '=') {
+        anyhow::bail!("profile field {what} must be a single token");
+    }
+    Ok(())
+}
+
+/// Validate every profile-derived value, then generate. The agent uses this
+/// for anything it writes to disk. A signed profile from a federated
+/// organization must not be able to inject keywords such as `include-dir`,
+/// `debug-file` or `user-mode` into a configuration read by a SYSTEM service.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_checked(
+    profile: &ClientProfile,
+    entity_id: &str,
+    username: &str,
+    cert_dir: &Path,
+    key_path: &Path,
+    cert_path: &Path,
+    ca_path: &Path,
+    tab_path: &Path,
+) -> Result<GeneratedConfig> {
+    check_value("profile_id", &profile.profile_id)?;
+    check_token("username", username)?;
+    for p in [cert_dir, key_path, cert_path, ca_path, tab_path] {
+        check_value("path", &p.display().to_string())?;
+    }
+    for s in &profile.servers {
+        check_token("servers.uri", &s.uri)?;
+        check_token("servers.fs", &s.fs)?;
+    }
+    for m in &profile.mounts {
+        check_token("mounts.id", &m.id)?;
+        check_token("mounts.fs", &m.fs)?;
+        check_token("mounts.root", &m.root)?;
+        if let Some(l) = &m.label {
+            check_value("mounts.label", l)?;
+        }
+        if let Some(w) = &m.windows {
+            if let Some(d) = &w.drive {
+                check_token("mounts.windows.drive", d)?;
+            }
+            if let Some(d) = &w.dir {
+                check_value("mounts.windows.dir", d)?;
+            }
+        }
+        if let Some(mc) = &m.mac {
+            if let Some(d) = &mc.dir {
+                check_token("mounts.mac.dir", d)?;
+            }
+        }
+    }
+    Ok(generate(
+        profile, entity_id, username, cert_dir, key_path, cert_path, ca_path, tab_path,
+    ))
+}
+
+/// Write the managed files. Each file is written to a temporary name and
+/// renamed into place, so the client never parses a half-written file.
+/// Returns true when the Windows managed file changed; callers restart the
+/// shared client service only then.
 pub fn write_managed(
     state_dir: &Path,
     entity_host: &str,
     generated: &GeneratedConfig,
-) -> Result<(PathBuf, PathBuf)> {
+) -> Result<bool> {
+    crate::protect::refuse_link(state_dir)?;
     let win_dir = state_dir.join("managed.d");
     std::fs::create_dir_all(&win_dir)?;
+    crate::protect::refuse_link(&win_dir)?;
     let win = win_dir.join(format!("{entity_host}.cfg"));
-    std::fs::write(&win, &generated.windows)?;
+    let changed = std::fs::read(&win).ok().as_deref() != Some(generated.windows.as_bytes());
+    write_atomic(&win, generated.windows.as_bytes())?;
     let mac = state_dir.join(format!("managed-{entity_host}.conf"));
-    std::fs::write(&mac, &generated.mac)?;
+    write_atomic(&mac, generated.mac.as_bytes())?;
     let tab = state_dir.join(format!("managed-{entity_host}.tab"));
-    std::fs::write(&tab, &generated.mac_tab)?;
-    Ok((win, mac))
+    write_atomic(&tab, generated.mac_tab.as_bytes())?;
+    Ok(changed)
+}
+
+/// Replace `path` without following a link planted at that name.
+pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    crate::protect::refuse_link(path)?;
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }

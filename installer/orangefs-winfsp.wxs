@@ -18,7 +18,11 @@
              Description="OrangeFS WinFsp multi-mount client"
              Comments="Installs orangefs-client-winfsp and registers the OrangeFS service" />
 
-    <MajorUpgrade DowngradeErrorMessage="A newer OrangeFS WinFsp Client is already installed." />
+    <!-- RemoveExistingProducts runs inside the transaction, after
+         InstallInitialize, so the deferred BackupCfg action below can copy a
+         hand-written orangefs.cfg before the old product removes it. -->
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer OrangeFS WinFsp Client is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
     <!-- WinFsp is a 32-bit installer and records InstallDir under WOW6432Node. -->
@@ -164,26 +168,44 @@
     </Feature>
 
     <Property Id="JOINURL" Secure="yes" />
+    <!-- Backup and restore use INSTALLDIR, which only administrators can
+         write. A copy kept under ProgramData could be planted by any user
+         and then installed over orangefs.cfg by a SYSTEM action. -->
     <CustomAction Id="BackupCfg"
                   Directory="TARGETDIR"
-                  ExeCommand="cmd.exe /D /C if exist &quot;[INSTALLDIR]orangefs.cfg&quot; copy /Y &quot;[INSTALLDIR]orangefs.cfg&quot; C:\ProgramData\OrangeFS\orangefs.cfg.upgrade"
-                  Execute="immediate"
+                  ExeCommand="cmd.exe /D /C if exist &quot;[INSTALLDIR]orangefs.cfg&quot; copy /Y &quot;[INSTALLDIR]orangefs.cfg&quot; &quot;[INSTALLDIR]orangefs.cfg.upgrade&quot;"
+                  Execute="deferred"
+                  Impersonate="no"
                   Return="ignore" />
     <CustomAction Id="RestoreCfg"
                   Directory="TARGETDIR"
-                  ExeCommand="cmd.exe /D /C if exist C:\ProgramData\OrangeFS\orangefs.cfg.upgrade copy /Y C:\ProgramData\OrangeFS\orangefs.cfg.upgrade &quot;[INSTALLDIR]orangefs.cfg&quot;"
+                  ExeCommand="cmd.exe /D /C if exist &quot;[INSTALLDIR]orangefs.cfg.upgrade&quot; (copy /Y &quot;[INSTALLDIR]orangefs.cfg.upgrade&quot; &quot;[INSTALLDIR]orangefs.cfg&quot; &amp; del /F /Q &quot;[INSTALLDIR]orangefs.cfg.upgrade&quot;)"
                   Execute="deferred"
                   Impersonate="no"
                   Return="ignore" />
+    <!-- Any user may create folders under ProgramData. Take ownership of
+         ProgramData\OrangeFS and replace its DACL (by SID, so localized
+         group names do not matter) before the services start. -->
+    <CustomAction Id="HardenStateDir"
+                  Directory="TARGETDIR"
+                  ExeCommand="cmd.exe /D /C (if not exist &quot;[CommonAppDataFolder]OrangeFS&quot; mkdir &quot;[CommonAppDataFolder]OrangeFS&quot;) &amp; icacls &quot;[CommonAppDataFolder]OrangeFS&quot; /setowner *S-1-5-32-544 /T /C /L /Q &amp; icacls &quot;[CommonAppDataFolder]OrangeFS&quot; /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX /Q"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+    <!-- The URL is quoted: a query string with '&' would otherwise be run
+         by cmd.exe as a second command. The panel strips the quotes. -->
     <CustomAction Id="SaveJoinUrl"
                   Directory="TARGETDIR"
-                  ExeCommand="cmd.exe /D /C if not &quot;[JOINURL]&quot;==&quot;&quot; (mkdir &quot;C:\ProgramData\OrangeFS&quot; &amp; echo [JOINURL]&gt; &quot;C:\ProgramData\OrangeFS\join.url&quot;)"
+                  ExeCommand="cmd.exe /D /C echo &quot;[JOINURL]&quot;&gt; &quot;[CommonAppDataFolder]OrangeFS\join.url&quot;"
                   Execute="deferred"
                   Impersonate="no"
                   Return="ignore" />
+    <!-- Start on a new line: a file without a trailing newline would
+         otherwise get include-dir appended to its last line. Only an
+         uncommented include-dir counts as present. -->
     <CustomAction Id="EnsureIncludeDir"
                   Directory="TARGETDIR"
-                  ExeCommand="cmd.exe /D /C findstr /I /C:&quot;include-dir&quot; &quot;[INSTALLDIR]orangefs.cfg&quot; &gt;nul || echo include-dir &quot;C:\ProgramData\OrangeFS\managed.d&quot;&gt;&gt; &quot;[INSTALLDIR]orangefs.cfg&quot;"
+                  ExeCommand="cmd.exe /D /C findstr /I /R /C:&quot;^ *include-dir&quot; &quot;[INSTALLDIR]orangefs.cfg&quot; &gt;nul || (echo.&amp; echo include-dir &quot;[CommonAppDataFolder]OrangeFS\managed.d&quot;)&gt;&gt; &quot;[INSTALLDIR]orangefs.cfg&quot;"
                   Execute="deferred"
                   Impersonate="no"
                   Return="ignore" />
@@ -200,17 +222,20 @@
                   Impersonate="no"
                   Return="ignore" />
     <InstallExecuteSequence>
-      <Custom Action="BackupCfg" Before="InstallInitialize">
-        <![CDATA[NOT Installed]]>
+      <Custom Action="BackupCfg" Before="RemoveExistingProducts">
+        <![CDATA[WIX_UPGRADE_DETECTED]]>
       </Custom>
-      <Custom Action="RestoreCfg" After="InstallFiles">
+      <Custom Action="HardenStateDir" After="InstallFiles">
         <![CDATA[NOT REMOVE]]>
       </Custom>
-      <Custom Action="SaveJoinUrl" After="InstallFiles">
+      <Custom Action="RestoreCfg" After="HardenStateDir">
+        <![CDATA[WIX_UPGRADE_DETECTED AND NOT REMOVE]]>
+      </Custom>
+      <Custom Action="EnsureIncludeDir" After="RestoreCfg">
+        <![CDATA[NOT REMOVE]]>
+      </Custom>
+      <Custom Action="SaveJoinUrl" After="EnsureIncludeDir">
         <![CDATA[NOT Installed AND JOINURL]]>
-      </Custom>
-      <Custom Action="EnsureIncludeDir" After="InstallFiles">
-        <![CDATA[NOT REMOVE]]>
       </Custom>
       <Custom Action="RemoveManagedState" After="RemoveFiles">
         <![CDATA[REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE]]>

@@ -100,7 +100,24 @@ Windows:
 - Service name `OrangeFSAgent`, installed with `ofs-agent install-service`
   and started by the Service Control Manager through `ofs-agent service`
 - Named pipe `\\.\pipe\orangefs-agent`
-- Pipe ACL: SYSTEM, Administrators, Interactive users
+- Pipe ACL: SYSTEM and Administrators full; Interactive users read/write
+  without FILE_CREATE_PIPE_INSTANCE. The agent creates the first instance
+  (FILE_FLAG_FIRST_PIPE_INSTANCE), keeps it for its lifetime, and rejects
+  remote clients. Clients connect at SECURITY_IDENTIFICATION level.
+- Caller identity comes from the pipe client's token (TokenUser SID).
+  Per-user state lives in `users\<SID>`, readable only by SYSTEM and
+  Administrators.
+- Multiple users: `managed.d\<entity-host>.cfg` is shared. It holds the
+  union of the mounts every joined user selected. A user's leave or mount
+  change never removes another user's mounts, and a user cannot join a
+  different organization while another user on the computer is joined to
+  one. The client service restarts only when the managed file changes;
+  otherwise the agent signals the credential-reload event.
+- ACLs are set by SID with a protected DACL (SetNamedSecurityInfoW), not
+  icacls names. Links and junctions in agent-written paths are refused.
+- Profile fields written into client configuration are rejected if they
+  contain control characters or quotes; token fields must not contain
+  whitespace.
 - Policy from `HKLM\Software\Policies\OrangeFS\Client`
 - Device key: file ACL restricted to SYSTEM and Administrators, plus a
   DPAPI blob

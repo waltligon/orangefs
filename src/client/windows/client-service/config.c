@@ -647,8 +647,21 @@ static KEYWORD_CB(include_dir)
             "include-dir %s is not a directory", args[0]);
         return KEYWORD_ERR_INVALID_ARGS;
     }
+    /* The service runs as SYSTEM. A junction or symbolic link here would
+       let whoever planted it choose the files this service trusts. */
+    if (attr & FILE_ATTRIBUTE_REPARSE_POINT)
+    {
+        _snprintf(error_msg, ERROR_MSG_LEN, "Fatal: configuration file - "
+            "include-dir %s is a link or junction", args[0]);
+        return KEYWORD_ERR_INVALID_ARGS;
+    }
 
-    _snprintf(pattern, MAX_PATH, "%s\\*.cfg", args[0]);
+    if (_snprintf(pattern, MAX_PATH, "%s\\*.cfg", args[0]) < 0)
+    {
+        _snprintf(error_msg, ERROR_MSG_LEN, "Fatal: configuration file - "
+            "include-dir path is too long");
+        return KEYWORD_ERR_INVALID_ARGS;
+    }
     pattern[MAX_PATH - 1] = '\0';
     h = FindFirstFileA(pattern, &find);
     if (h == INVALID_HANDLE_VALUE)
@@ -656,8 +669,16 @@ static KEYWORD_CB(include_dir)
 
     do
     {
-        if (find.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+        if (find.dwFileAttributes &
+            (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
             continue;
+        /* FindFirstFile also matches 8.3 short names, so "*.cfg" can
+           return "x.cfgold"; load only names that end in ".cfg". */
+        {
+            size_t len = strlen(find.cFileName);
+            if (len < 4 || _stricmp(find.cFileName + len - 4, ".cfg") != 0)
+                continue;
+        }
         if (count >= 64)
         {
             FindClose(h);
@@ -682,7 +703,13 @@ static KEYWORD_CB(include_dir)
     for (i = 0; i < count; i++)
     {
         FILE *inc;
-        _snprintf(path, MAX_PATH, "%s\\%s", args[0], names[i]);
+        if (_snprintf(path, MAX_PATH, "%s\\%s", args[0], names[i]) < 0)
+        {
+            _snprintf(error_msg, ERROR_MSG_LEN, "Fatal: configuration file - "
+                "included file path is too long");
+            ret = KEYWORD_ERR_INVALID_ARGS;
+            break;
+        }
         path[MAX_PATH - 1] = '\0';
         inc = fopen(path, "r");
         if (inc == NULL)

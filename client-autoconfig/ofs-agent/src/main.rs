@@ -131,8 +131,15 @@ fn run_windows_service() -> windows_service::Result<()> {
         wait_hint: Duration::default(),
         process_id: None,
     })?;
+    // Take ownership of C:\ProgramData\OrangeFS and replace its DACL before
+    // serving any request; see protect::harden_state_root.
+    if let Err(e) = ofs_agent::protect::harden_state_root(&ofs_agent::join::state_dir()) {
+        tracing::error!("state directory hardening failed: {e}");
+    }
     std::thread::spawn(|| {
-        let _ = ofs_agent::ipc::serve_pipe();
+        if let Err(e) = ofs_agent::ipc::serve_pipe() {
+            tracing::error!("agent pipe stopped: {e}");
+        }
     });
     let _ = rx.recv();
     status_handle.set_service_status(ServiceStatus {

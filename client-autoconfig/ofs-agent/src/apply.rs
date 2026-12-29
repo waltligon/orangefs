@@ -9,7 +9,22 @@ pub fn restart_client() {
         let _ = std::process::Command::new("sc.exe")
             .args(["stop", "OrangeFS Client"])
             .status();
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        // Unmounting can take longer than a fixed delay. Starting while the
+        // service is still STOP_PENDING fails and leaves every mount down.
+        for _ in 0..60 {
+            let stopped = std::process::Command::new("sc.exe")
+                .args(["query", "OrangeFS Client"])
+                .output()
+                .map(|o| {
+                    let text = String::from_utf8_lossy(&o.stdout).to_string();
+                    text.contains("STOPPED") || text.contains(": 1 ")
+                })
+                .unwrap_or(true);
+            if stopped {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
         let _ = std::process::Command::new("sc.exe")
             .args(["start", "OrangeFS Client"])
             .status();

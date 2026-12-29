@@ -12,6 +12,7 @@
  */
 
 #include <Windows.h>
+#include <sddl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -259,8 +260,10 @@ static DWORD WINAPI user_cache_reload_thread_main(LPVOID unused)
             break;
         if (rc == WAIT_OBJECT_0)
         {
-            user_cache_flush();
+            /* Reset first: a renewal signalled while the flush runs must
+               cause another flush, not be lost. */
             ResetEvent(user_cache_reload_event);
+            user_cache_flush();
         }
         else
             break;
@@ -270,7 +273,7 @@ static DWORD WINAPI user_cache_reload_thread_main(LPVOID unused)
 
 void user_cache_reload_start(void)
 {
-    SECURITY_DESCRIPTOR sd;
+    PSECURITY_DESCRIPTOR sd = NULL;
     SECURITY_ATTRIBUTES sa;
 
     if (user_cache_reload_thread != NULL)
@@ -278,17 +281,33 @@ void user_cache_reload_start(void)
 
     /* The agent runs as LocalSystem and signals this event after a
        certificate renewal. Open mounts stay up; the next request
-       reloads the certificate and key. */
-    InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
-    SetSecurityDescriptorDacl(&sd, TRUE, NULL, FALSE);
+       reloads the certificate and key.
+       Only SYSTEM and Administrators may open the event. A NULL DACL
+       would let any local user flush every user's credentials at will.
+       If the name already exists another process created it first
+       (squatting); do not use an object this service does not own. */
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorA(
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)", SDDL_REVISION_1, &sd, NULL))
+    {
+        report_error("reload event security descriptor failed: ",
+                     GetLastError());
+        return;
+    }
     sa.nLength = sizeof(sa);
-    sa.lpSecurityDescriptor = &sd;
+    sa.lpSecurityDescriptor = sd;
     sa.bInheritHandle = FALSE;
     user_cache_reload_event = CreateEventA(&sa, TRUE, FALSE,
                                            "Global\\OrangeFSClientReloadCreds");
-    if (user_cache_reload_event == NULL)
-        user_cache_reload_event = CreateEventA(NULL, TRUE, FALSE,
-                                               "OrangeFSClientReloadCreds");
+    LocalFree(sd);
+    if (user_cache_reload_event != NULL &&
+        GetLastError() == ERROR_ALREADY_EXISTS)
+    {
+        CloseHandle(user_cache_reload_event);
+        user_cache_reload_event = NULL;
+        report_error("reload event already exists; credential reload "
+                     "disabled: ", ERROR_ALREADY_EXISTS);
+        return;
+    }
     if (user_cache_reload_event == NULL)
         return;
     user_cache_reload_stop_flag = 0;

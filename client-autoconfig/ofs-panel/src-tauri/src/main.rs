@@ -18,8 +18,10 @@ fn pending_join_url() -> Option<String> {
     }
     std::fs::read_to_string(r"C:\ProgramData\OrangeFS\join.url")
         .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        // The installer writes the URL quoted so that '&' in a query string
+        // is not run by cmd.exe; strip the quotes. Only https URLs are offered.
+        .map(|s| s.trim().trim_matches('"').trim().to_string())
+        .filter(|s| s.starts_with("https://"))
 }
 
 #[tauri::command]
