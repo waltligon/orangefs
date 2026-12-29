@@ -1,31 +1,29 @@
 # OrangeFS macOS loopback NFSv3 client configuration
-# Copy to ~/Library/Application Support/OrangeFS/mac-nfs.conf
+# Installed to ~/Library/Application Support/OrangeFS/mac-nfs.conf
 
 # Loopback only. Port 0 picks a free port; ofs-mount.sh reads the chosen
 # port from the daemon log ("LISTENING 127.0.0.1:<port>").
 listen = 127.0.0.1:20490
 
+# Where exports are mounted. Each export <name> appears at <mount_base>/<name>.
+mount_base = __HOME__/OrangeFS
+
 # OrangeFS credential identity for this user (never uid/gid 0).
 # uid = 1000
 # gid = 1000
-# client_key = /Users/user/Library/Application Support/OrangeFS/client-key.pem
+# client_key = __HOME__/Library/Application Support/OrangeFS/client-key.pem
 # issuer_host = mac-client
 cred_ttl = 3600
 io_threads = 8
 
-# Each export is mounted at ~/OrangeFS/<name>.
+# Each export is mounted at <mount_base>/<name>.
 [export fs1]
 backend = orangefs
 tabfile = /etc/pvfs2tab
 # fs = numeric fs id, or a local path listed in the tabfile (default: default fs)
 # fs = 1944989574
 
-[export fs2]
-backend = orangefs
-tabfile = /etc/pvfs2tab
-fs = /mnt/orangefs-fs2
-
-# Local directory export, handy for testing Finder behaviour:
+# Local directory export, handy for installer and Finder checks:
 # [export local]
 # backend = local
-# path = /Users/user/ofs-local
+# path = __HOME__/OrangeFS-local

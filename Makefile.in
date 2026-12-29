@@ -644,6 +644,8 @@ endif
 LIBRARIES_STATIC := lib/libpvfs2.a
 ifdef TARGET_OS_DARWIN
 LIBRARIES_LIBTOOL := lib/liborangefs.la
+# Shared client library for the macOS loopback NFS bridge (ofs-mac-nfs).
+LIBRARIES_SHARED := lib/libpvfs2.dylib
 else
 LIBRARIES_SHARED := lib/libpvfs2.so
 LIBRARIES_THREADED_STATIC := lib/libpvfs2-threaded.a
@@ -1000,6 +1002,13 @@ lib/libpvfs2.so: $(LIBPICOBJS)
 	$(Q) "  LDSO		$@"
 	$(E)$(INSTALL) -d lib
 	$(E)$(LDSHARED) -Wl,-soname,libpvfs2.so.$(SO_FULLVER) -o $@ $(LIBPICOBJS) $(DEPLIBS)
+
+# Darwin shared client library.  Installed with an @rpath install name so
+# the macOS client package can bundle it next to ofs-mac-nfs.
+lib/libpvfs2.dylib: $(LIBPICOBJS)
+	$(Q) "  LDSO		$@"
+	$(E)$(INSTALL) -d lib
+	$(E)$(CC) -dynamiclib -Wl,-install_name,@rpath/libpvfs2.dylib -o $@ $(LIBPICOBJS) $(DEPLIBS)
 
 # rule for building the shared pvfs2 _multithreaded_ library
 lib/libpvfs2-threaded.so: $(LIBTHREADEDPICOBJS)
@@ -1489,6 +1498,7 @@ ifneq (,$(LIBRARIES_SHARED))
 	for i in $(notdir $(LIBRARIES_SHARED)) ; do \
 	    case $$i in \
 	    liborangefsosix.so) install -m 644 lib/$$i $(libdir) ;;\
+	    libpvfs2.dylib) install -m 755 lib/$$i $(libdir)/$$i ;;\
 	    *) install -m 755 lib/$$i $(libdir)/$$i.$(SO_FULLVER) ;\
 	       $(LN_S) $$i.$(SO_FULLVER) $(libdir)/$$i.$(SO_VER) ;\
 	       $(LN_S) $$i.$(SO_VER) $(libdir)/$$i ;;\

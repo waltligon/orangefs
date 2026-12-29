@@ -1,0 +1,198 @@
+# macOS OrangeFS client: loopback NFSv3 bridge, live mount tests, installer.
+name: macos-nfs-client
+
+on:
+  push:
+    branches: ["feat/macos-nfs-client", "feat/macos-**"]
+    paths:
+      - "macos-client/**"
+      - "src/**"
+      - "include/**"
+      - "configure.ac"
+      - "Makefile.in"
+      - ".github/workflows/macos-nfs-client.yml"
+  pull_request:
+    paths:
+      - "macos-client/**"
+      - "src/**"
+      - "include/**"
+      - "configure.ac"
+      - "Makefile.in"
+      - ".github/workflows/macos-nfs-client.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-rpc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y autoconf automake libtool flex bison \
+            libssl-dev libdb-dev libattr1-dev pkg-config
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Build OrangeFS (key mode)
+        run: |
+          ./prepare
+          ./configure --prefix=/opt/orangefs --enable-shared --enable-security=key \
+            --disable-usrint --disable-karma
+          make -j"$(nproc)"
+          sudo make install
+          sudo ldconfig
+      - name: Local-directory NFSv3 RPC tests
+        run: bash macos-client/test/run-nfs-e2e.sh
+      - name: Live OrangeFS NFSv3 RPC tests (key mode)
+        run: bash macos-client/test/linux-rpc.sh
+
+  macos:
+    needs: linux-rpc
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # macos-14 / macos-13 labels are retired; these are the current
+          # arm64 and x86_64 equivalents.
+          - os: macos-15
+            arch: arm64
+          - os: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install macOS build dependencies
+        run: |
+          brew install openssl@3 berkeley-db autoconf automake libtool pkg-config
+          echo "OPENSSL_LIB_DIR=$(brew --prefix openssl@3)/lib" >> "$GITHUB_ENV"
+          echo "OPENSSL_INCLUDE_DIR=$(brew --prefix openssl@3)/include" >> "$GITHUB_ENV"
+
+      - name: Build OrangeFS client library (Darwin)
+        run: |
+          ./prepare
+          brew_ssl="$(brew --prefix openssl@3)"
+          brew_db="$(brew --prefix berkeley-db)"
+          ./configure --prefix="$PWD/opt-orangefs" --enable-shared \
+            --enable-security=key --disable-usrint --disable-karma \
+            --disable-server \
+            CPPFLAGS="-I${brew_ssl}/include -I${brew_db}/include" \
+            LDFLAGS="-L${brew_ssl}/lib -L${brew_db}/lib"
+          make -j"$(sysctl -n hw.ncpu)"
+          make install
+          ls -l opt-orangefs/lib
+
+      - name: Build Linux OrangeFS server in Docker
+        run: |
+          # The server uses Linux facilities; run it in a Linux container
+          # and publish the BMI port to the macOS host.
+          if ! command -v docker >/dev/null 2>&1; then
+            brew install colima docker
+            colima start --cpu 2 --memory 4
+          fi
+          docker version
+          cat > /tmp/Dockerfile.ofs-server <<'EOF'
+          FROM ubuntu:24.04
+          ENV DEBIAN_FRONTEND=noninteractive
+          RUN apt-get update && apt-get install -y --no-install-recommends \
+                autoconf automake libtool flex bison gcc make perl \
+                libssl-dev libdb-dev libattr1-dev pkg-config openssl ca-certificates \
+              && rm -rf /var/lib/apt/lists/*
+          WORKDIR /src
+          COPY . /src
+          RUN ./prepare && ./configure --prefix=/opt/orangefs --enable-shared \
+                --enable-security=key --disable-usrint --disable-karma \
+              && make -j"$(nproc)" && make install
+          EXPOSE 3334
+          EOF
+          docker build -t ofs-mac-server -f /tmp/Dockerfile.ofs-server .
+          docker run -d --name ofs-server -p 3334:3334 ofs-mac-server sleep infinity
+          docker exec ofs-server bash -lc '
+            set -e
+            mkdir -p /tmp/ci/keys /tmp/ci/storage /tmp/ci/log
+            openssl genrsa -out /tmp/ci/keys/serverkey.pem 2048
+            openssl genrsa -out /tmp/ci/keys/clientkey.pem 2048
+            chmod 600 /tmp/ci/keys/*.pem
+            {
+              echo "S:localhost"
+              openssl rsa -in /tmp/ci/keys/serverkey.pem -pubout
+              echo "C:mac-client"
+              openssl rsa -in /tmp/ci/keys/clientkey.pem -pubout
+            } > /tmp/ci/keys/keystore
+            chmod 600 /tmp/ci/keys/keystore
+            /opt/orangefs/bin/pvfs2-genconfig --quiet --protocol tcp --tcpport 3334 \
+              --ioservers localhost --metaservers localhost \
+              --storage /tmp/ci/storage --logfile /tmp/ci/log/server.log \
+              --keystore /tmp/ci/keys/keystore --serverkey /tmp/ci/keys/serverkey.pem \
+              /tmp/ci/fs.conf
+            /opt/orangefs/sbin/pvfs2-server /tmp/ci/fs.conf -a localhost -f
+            /opt/orangefs/sbin/pvfs2-server /tmp/ci/fs.conf -a localhost
+          '
+          docker cp ofs-server:/tmp/ci/keys/clientkey.pem /tmp/clientkey.pem
+          chmod 600 /tmp/clientkey.pem
+          echo "tcp://127.0.0.1:3334/orangefs /mnt/orangefs pvfs2 default 0 0" > /tmp/pvfs2tab
+
+      - name: Build ofs-mac-nfs
+        env:
+          OFS_PREFIX: ${{ github.workspace }}/opt-orangefs
+          OFS_SRC: ${{ github.workspace }}
+        run: |
+          cd macos-client/ofs-mac-nfs
+          cargo test --release --lib --bins
+          cargo build --release --features orangefs
+          cargo test --release --features orangefs --test nfs_e2e -- --nocapture
+
+      - name: Live mount_nfs tests against OrangeFS
+        env:
+          OFS_MAC_BIN: ${{ github.workspace }}/macos-client/ofs-mac-nfs/target/release/ofs-mac-nfs
+          PVFS2TAB_FILE: /tmp/pvfs2tab
+          OFS_CLIENT_KEY: /tmp/clientkey.pem
+          OFS_ISSUER_HOST: mac-client
+          OFS_FS: /mnt/orangefs
+          DYLD_LIBRARY_PATH: ${{ github.workspace }}/opt-orangefs/lib
+        run: bash macos-client/test/macos-live.sh
+
+      - name: Build pkg and dmg
+        env:
+          OFS_PREFIX: ${{ github.workspace }}/opt-orangefs
+          OFS_SRC: ${{ github.workspace }}
+          OFS_MAC_SIGN_PKG: ${{ secrets.MACOS_PKG_SIGN_IDENTITY }}
+          OFS_MAC_SIGN_APP: ${{ secrets.MACOS_APP_SIGN_IDENTITY }}
+          OFS_MAC_NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
+          OFS_MAC_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          OFS_MAC_NOTARY_ISSUER: ${{ secrets.MACOS_NOTARY_ISSUER }}
+        run: |
+          bash macos-client/packaging/build-pkg.sh
+          bash macos-client/packaging/build-dmg.sh
+          ls -l macos-client/packaging/dist
+
+      - name: Install, mount, uninstall
+        run: |
+          PKG="$(ls macos-client/packaging/dist/OrangeFS-Client-*.pkg | head -n 1)"
+          bash macos-client/test/installer-test.sh "$PKG"
+
+      - name: Upload installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: OrangeFS-Client-${{ matrix.arch }}
+          path: |
+            macos-client/packaging/dist/OrangeFS-Client-*.pkg
+            macos-client/packaging/dist/OrangeFS-Client-*.dmg
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Collect logs on failure
+        if: failure()
+        run: |
+          docker logs ofs-server || true
+          docker exec ofs-server cat /tmp/ci/log/server.log || true
+          ls -la /tmp || true
+          cat /tmp/ofs-mac-live-*/ofs-mac-nfs.log 2>/dev/null || true

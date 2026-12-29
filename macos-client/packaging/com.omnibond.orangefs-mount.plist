@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Auto-mount OrangeFS exports after the loopback NFS daemon is up.
+  Installed to ~/Library/LaunchAgents/. __HOME__ is replaced at install.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.omnibond.orangefs-mount</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/orangefs/bin/ofs-mount.sh</string>
+        <string>mount</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StartInterval</key>
+    <integer>60</integer>
+    <key>StandardOutPath</key>
+    <string>__HOME__/Library/Logs/OrangeFS/ofs-mount.log</string>
+    <key>StandardErrorPath</key>
+    <string>__HOME__/Library/Logs/OrangeFS/ofs-mount.log</string>
+</dict>
+</plist>

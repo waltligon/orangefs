@@ -128,6 +128,8 @@ pub fn parse(text: &str) -> Result<Config, String> {
             "issuer_host" => cfg.issuer_host = Some(v),
             "cred_ttl" => cfg.cred_ttl = v.parse().map_err(|_| format!("line {}: invalid cred_ttl", lineno + 1))?,
             "io_threads" => cfg.io_threads = v.parse().map_err(|_| format!("line {}: invalid io_threads", lineno + 1))?,
+            // Read by ofs-mount.sh; the daemon itself does not mount.
+            "mount_base" => {}
             _ => return Err(format!("line {}: unknown key '{k}'", lineno + 1)),
         }
     }
@@ -192,6 +194,7 @@ mod tests {
     fn parses_multi_export_config() {
         let c = parse(
             "listen = 127.0.0.1:0
+mount_base = /tmp/OrangeFS
 [export fs1]
 backend = local
 path = /tmp/a

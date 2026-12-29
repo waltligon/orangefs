@@ -1,19 +1,18 @@
 #!/bin/bash
-# build-dmg.sh - wrap the installer package in a drag-to-install disk image.
+# build-dmg.sh - wrap the installer package in a disk image.
 #
 #   ./build-dmg.sh [--sign "Developer ID Application: Org (TEAMID)"]
 #                  [--notarize PROFILE]
 #
-# Builds the .pkg (via build-pkg.sh) if needed, then creates
-# dist/OrangeFS-Client-<version>.dmg containing the .pkg, the README and a
-# shortcut-style note. --notarize submits with notarytool using a stored
-# keychain profile and staples the ticket.
+# Optional secrets/env (skipped when empty):
+#   OFS_MAC_SIGN_APP, OFS_MAC_NOTARY_PROFILE
+#   OFS_MAC_NOTARY_KEY, OFS_MAC_NOTARY_KEY_ID, OFS_MAC_NOTARY_ISSUER
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 DIST="$HERE/dist"
-SIGN=""
-NOTARY=""
+SIGN="${OFS_MAC_SIGN_APP:-}"
+NOTARY="${OFS_MAC_NOTARY_PROFILE:-}"
 while [ $# -gt 0 ]; do
     case "$1" in
         --sign) SIGN="$2"; shift ;;
@@ -32,23 +31,38 @@ if [ -z "$PKG" ]; then
         PKG="$(ls -t "$DIST"/OrangeFS-Client-*-pkgroot.tar.gz | head -n 1)"
     fi
 fi
-VERSION="$(basename "$PKG")"; VERSION="${VERSION#OrangeFS-Client-}"; VERSION="${VERSION%%.pkg*}"; VERSION="${VERSION%%-pkgroot*}"
+BASE="$(basename "$PKG")"
+VERSION="${BASE#OrangeFS-Client-}"
+VERSION="${VERSION%.pkg}"
+VERSION="${VERSION%-pkgroot.tar.gz}"
 
 STAGE="$DIST/dmg"
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
 cp "$PKG" "$STAGE/"
 cp "$HERE/../README.md" "$STAGE/README.md"
+cp "$HERE/uninstall.sh" "$STAGE/Uninstall OrangeFS Client.command"
+chmod 0755 "$STAGE/Uninstall OrangeFS Client.command"
 ln -s /Applications "$STAGE/Applications" 2>/dev/null || true
 
 DMG="$DIST/OrangeFS-Client-$VERSION.dmg"
 rm -f "$DMG"
 if command -v hdiutil >/dev/null 2>&1; then
     hdiutil create -volname "OrangeFS Client" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
-    [ -n "$SIGN" ] && codesign --force --sign "$SIGN" "$DMG"
+    if [ -n "$SIGN" ]; then
+        codesign --force --sign "$SIGN" "$DMG"
+    fi
     if [ -n "$NOTARY" ]; then
         xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY" --wait
         xcrun stapler staple "$DMG"
+    elif [ -n "${OFS_MAC_NOTARY_KEY:-}" ] && [ -n "${OFS_MAC_NOTARY_KEY_ID:-}" ] && [ -n "${OFS_MAC_NOTARY_ISSUER:-}" ]; then
+        KEYFILE="$(mktemp)"
+        printf '%s\n' "$OFS_MAC_NOTARY_KEY" > "$KEYFILE"
+        xcrun notarytool submit "$DMG" --key "$KEYFILE" --key-id "$OFS_MAC_NOTARY_KEY_ID" --issuer "$OFS_MAC_NOTARY_ISSUER" --wait
+        rm -f "$KEYFILE"
+        xcrun stapler staple "$DMG"
+    else
+        echo "notarization skipped (no profile or API key secrets)"
     fi
     echo "built $DMG"
 else

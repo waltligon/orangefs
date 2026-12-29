@@ -40,5 +40,15 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", lib.display());
     println!("cargo:rustc-link-lib=dylib=pvfs2");
     println!("cargo:rustc-link-lib=dylib=crypto");
+    // Prefer the install prefix at runtime; the macOS package also
+    // embeds libpvfs2 next to the binary (@executable_path/../lib).
     println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib.display());
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/../lib");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path");
+        if let Ok(ssl) = env::var("OPENSSL_LIB_DIR") {
+            println!("cargo:rustc-link-search=native={ssl}");
+            println!("cargo:rustc-link-arg=-Wl,-rpath,{ssl}");
+        }
+    }
 }

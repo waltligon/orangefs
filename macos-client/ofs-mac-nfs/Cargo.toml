@@ -27,6 +27,7 @@ cc = "1"
 [dev-dependencies]
 nfs3_client = { version = "0.10", features = ["tokio"] }
 sha2 = "0.10"
+libc = "0.2"
 
 [profile.release]
 debug = 1
