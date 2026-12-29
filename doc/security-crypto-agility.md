@@ -599,16 +599,17 @@ A directory can ask for every file written into it to be encrypted:
   already has write permission on the directory.  Ordinary
   clients cannot strip or rewrite `user.ofs.enc.hdr` on an established
   object, and cannot set `user.ofs.enc.bind`.
-* An aware writer may modify an encrypted file in either of two ways.
-  It may rewrite the same object: generate a fresh DEK, write the new
-  ciphertext, and replace `user.ofs.enc.hdr`.  The replacement header
-  must be well-formed OFSENC1 and must keep the same KEK id.  The
-  writer may remove the old header first; the server bind stamp stays,
-  so the object does not become readable as plaintext.  Or it may
-  stage a new object in the same directory and rename it over the old
-  name.  Same-directory rename stays inside one policy.  Reusing the
-  previous DEK and nonce sequence is not allowed: nonces are derived
-  from the DEK, object id and chunk index.
+* An aware writer modifies an encrypted file by staging a new object
+  in the same directory: generate a fresh DEK, write the new
+  ciphertext, set `user.ofs.enc.hdr` on the new object, and rename it
+  over the old name.  The old object stays readable until the rename.
+  Do not delete the header of the live object.  Without that header,
+  other clients can treat the object as plaintext, and a crash in
+  that window loses the file.  The new header must be well-formed
+  OFSENC1 and must keep the same KEK id.  Same-directory rename stays
+  inside one policy.  Reusing the previous DEK and nonce sequence is
+  not allowed: nonces are derived from the DEK, object id and chunk
+  index.
 * Encryption-unaware clients (plain pvfs2-cp, usrint, the current kernel
   client) cannot write plaintext into an encrypted directory or read raw
   ciphertext while enforcement is on.  Aware clients declare themselves

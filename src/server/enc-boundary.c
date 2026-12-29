@@ -188,8 +188,10 @@ static struct PINT_state_s ST_fetch_done = {
 static struct PINT_tran_tbl_s ST_fetch_done_trtbl[] = {
 	{ .return_value = ENC_DONE ,
 	 .next_state = &ST_decide },
+	{ .return_value = 0 ,
+	 .next_state = &ST_fetch },
 	{ .return_value = -1 ,
-	 .next_state = &ST_fetch }
+	 .next_state = &ST_done }
 };
 
 static struct PINT_state_s ST_decide = {
@@ -291,9 +293,22 @@ static struct PINT_tran_tbl_s ST_done_trtbl[] = {
 };
 
 #ifndef WIN32
-# 128 "src/server/enc-boundary.sm"
+# 129 "src/server/enc-boundary.sm"
 #endif
 
+
+static int enc_missing(int err)
+{
+    int code;
+
+    if (err >= 0)
+    {
+        return 0;
+    }
+    code = PVFS_ERROR_TO_ERRNO(-err);
+    return code == ENOENT || code == ENODATA ||
+           err == -PVFS_ENOENT || err == -PVFS_ENODATA;
+}
 
 static int enc_local(PVFS_handle handle, PVFS_fs_id fs_id)
 {
@@ -401,8 +416,15 @@ static int enc_remote_getattr(struct PINT_smcb *smcb,
     PINT_cleanup_credential(&s_op->enc.cred);
     PINT_init_credential(&s_op->enc.cred);
     s_op->enc.cred.userid = 0;
-    s_op->enc.cred.num_groups = 0;
-    s_op->enc.cred.group_array = NULL;
+    /* pki mode copies an "S:" credential's ids as-is and rejects a
+     * credential with no group. */
+    s_op->enc.cred.num_groups = 1;
+    s_op->enc.cred.group_array = malloc(sizeof(PVFS_gid));
+    if (s_op->enc.cred.group_array == NULL)
+    {
+        return -PVFS_ENOMEM;
+    }
+    s_op->enc.cred.group_array[0] = 0;
     s_op->enc.cred.issuer = malloc(strlen(cfg->server_alias) + 3);
     if (s_op->enc.cred.issuer == NULL)
     {
@@ -413,44 +435,19 @@ static int enc_remote_getattr(struct PINT_smcb *smcb,
     strcpy(s_op->enc.cred.issuer + 2, cfg->server_alias);
     s_op->enc.cred.timeout =
         PINT_util_get_current_time() + cfg->credential_timeout;
-#ifdef ENABLE_SECURITY_CERT
-    {
-        X509 *xcert = NULL;
-        PVFS_certificate cert;
-        memset(&cert, 0, sizeof(cert));
-        ret = cfg->ca_file ? PINT_load_cert_from_file(cfg->ca_file, &xcert) : -1;
-        if (ret == 0 && xcert != NULL)
-        {
-            if (PINT_X509_to_cert(xcert, &cert) == 0)
-            {
-                PINT_copy_cert(&cert, &s_op->enc.cred.certificate);
-            }
-            X509_free(xcert);
-        }
-    }
-#endif
+    /* An "S:" credential is verified with this file system's server key.
+     * Do not attach a user or CA certificate: pki mode would then try to
+     * map it through LDAP and reject the request. */
     ret = PINT_sign_credential(&s_op->enc.cred);
     if (ret != 0)
     {
         return ret;
     }
-    {
-        PVFS_credential *req_cred = NULL;
-        PVFS_credential *use = &s_op->enc.cred;
-        /* Prefer the caller's credential.  A minted server credential is
-         * accepted in none and key mode; pki mode maps credentials through
-         * LDAP and rejected the minted one with EINVAL. */
-        if (PINT_server_req_get_credential(s_op->req, &req_cred) == 0 &&
-            req_cred != NULL)
-        {
-            use = req_cred;
-        }
-        PINT_SERVREQ_GETATTR_FILL(msg_p->req, s_op->enc.cap, *use, fs_id,
-                                  handle,
-                                  PVFS_ATTR_COMMON_UID | PVFS_ATTR_COMMON_GID |
-                                  PVFS_ATTR_COMMON_PERM | PVFS_ATTR_COMMON_TYPE,
-                                  s_op->req->hints);
-    }
+    /* Server requests use the protocol attribute mask, not the sysint one. */
+    PINT_SERVREQ_GETATTR_FILL(msg_p->req, s_op->enc.cap, s_op->enc.cred, fs_id,
+                              handle,
+                              PVFS_ATTR_COMMON_ALL | PVFS_ATTR_META_DFILES,
+                              s_op->req->hints);
     msg_p->fs_id = fs_id;
     msg_p->handle = handle;
     msg_p->retry_flag = PVFS_MSGPAIR_RETRY;
@@ -468,8 +465,15 @@ static int enc_getattr_comp(void *v_p, struct PVFS_server_resp *resp_p, int i)
 {
     PINT_smcb *smcb = v_p;
     struct PINT_server_op *s_op = PINT_sm_frame(smcb, PINT_MSGPAIR_PARENT_SM);
-    (void) smcb;
     (void) i;
+    if (s_op == NULL)
+    {
+        s_op = PINT_sm_frame(smcb, PINT_FRAME_CURRENT);
+    }
+    if (s_op == NULL || resp_p == NULL)
+    {
+        return -PVFS_EINVAL;
+    }
     if (resp_p->status != 0)
     {
         return resp_p->status;
@@ -479,13 +483,13 @@ static int enc_getattr_comp(void *v_p, struct PVFS_server_resp *resp_p, int i)
     s_op->enc.obj_owner = resp_p->u.getattr.attr.owner;
     s_op->enc.dfile_count = 0;
     if (resp_p->u.getattr.attr.objtype == PVFS_TYPE_METAFILE &&
+        (resp_p->u.getattr.attr.mask & PVFS_ATTR_META_DFILES) &&
         resp_p->u.getattr.attr.u.meta.dfile_array &&
-        resp_p->u.getattr.attr.u.meta.dfile_count > 0)
+        resp_p->u.getattr.attr.u.meta.dfile_count > 0 &&
+        resp_p->u.getattr.attr.u.meta.dfile_count <= 64)
     {
         uint32_t n = resp_p->u.getattr.attr.u.meta.dfile_count;
         uint32_t k;
-        if (n > 64)
-            n = 64;
         for (k = 0; k < n; k++)
             s_op->enc.dfiles[k] = resp_p->u.getattr.attr.u.meta.dfile_array[k];
         s_op->enc.dfile_count = (int) n;
@@ -507,8 +511,18 @@ static int enc_geteattr_comp(void *v_p, struct PVFS_server_resp *resp_p, int i)
     {
         return -PVFS_EINVAL;
     }
-    if (resp_p->status != 0 && resp_p->status != -PVFS_ENOENT &&
-        resp_p->status != -PVFS_ENODATA)
+    if (enc_missing(resp_p->status))
+    {
+        /* A non-zero status decodes only the response header.  The body
+         * is not present, so do not read nkey, err, or val. */
+        for (k = 0; k < 3; k++)
+        {
+            s_op->enc.err[k] = resp_p->status;
+            s_op->enc.val[k].read_sz = 0;
+        }
+        return 0;
+    }
+    if (resp_p->status != 0)
     {
         return resp_p->status;
     }
@@ -807,6 +821,44 @@ static PINT_sm_action enc_fetch(struct PINT_smcb *smcb, job_status_s *js_p)
 static PINT_sm_action enc_fetch_done(struct PINT_smcb *smcb, job_status_s *js_p)
 {
     struct PINT_server_op *s_op = PINT_sm_frame(smcb, PINT_FRAME_CURRENT);
+    int k;
+
+    /* A failed attribute or xattr read must not be treated as "no policy".
+     * A successful trove job reports a non-negative count, not only zero. */
+    if (s_op->req->op == PVFS_SERV_CRDIRENT && s_op->enc.phase == 1)
+    {
+        if (js_p->error_code < 0)
+        {
+            return SM_ACTION_COMPLETE;
+        }
+    }
+    else if (js_p->error_code < 0 && !enc_missing(js_p->error_code))
+    {
+        return SM_ACTION_COMPLETE;
+    }
+    else if (!(s_op->req->op == PVFS_SERV_CRDIRENT && s_op->enc.phase == 3))
+    {
+        for (k = 0; k < 3; k++)
+        {
+            if (s_op->enc.key[k].buffer == NULL)
+            {
+                continue;
+            }
+            if (s_op->enc.err[k] != 0 && !enc_missing(s_op->enc.err[k]))
+            {
+                js_p->error_code = s_op->enc.err[k];
+                return SM_ACTION_COMPLETE;
+            }
+        }
+        if (enc_missing(js_p->error_code))
+        {
+            js_p->error_code = 0;
+        }
+    }
+    else if (js_p->error_code < 0)
+    {
+        return SM_ACTION_COMPLETE;
+    }
 
     if (s_op->req->op == PVFS_SERV_CRDIRENT && s_op->enc.phase == 1)
     {
@@ -887,6 +939,14 @@ static PINT_sm_action enc_fetch_remote_done(struct PINT_smcb *smcb,
         s_op->enc.obj_type != 0)
     {
         /* remote getattr already copied datafile handles */
+        if (s_op->enc.obj_type == PVFS_TYPE_METAFILE &&
+            s_op->enc.dfile_count < 1)
+        {
+            PINT_cleanup_capability(&s_op->enc.cap);
+            PINT_cleanup_credential(&s_op->enc.cred);
+            js_p->error_code = -PVFS_EIO;
+            return SM_ACTION_COMPLETE;
+        }
         s_op->enc.phase = 2;
         PINT_cleanup_capability(&s_op->enc.cap);
         PINT_cleanup_credential(&s_op->enc.cred);

@@ -230,11 +230,54 @@ check "ordinary client cannot replace header" "! $ADM/pvfs2-xattr -s -k user.ofs
 check "ordinary client cannot clear policy" "! $ADM/pvfs2-xattr -r -k user.ofs.enc.policy $M/enc >/dev/null 2>&1"
 check "owner can clear policy on empty dir" "$ADM/pvfs2-mkdir $M/tmppol >/dev/null && $ADM/pvfs2-enc policy set --kek-file $W/k/kek $M/tmppol >/dev/null && $ADM/pvfs2-enc policy clear $M/tmppol && $ADM/pvfs2-enc policy get $M/tmppol | grep -q 'no encryption policy'"
 
-# overhead: create+stat of plaintext files with enforcement on
-t0=$(date +%s.%N)
-for i in $(seq 1 40); do echo x > $W/o; $ADM/pvfs2-cp $W/o $M/plain/o$i >/dev/null 2>&1; done
-t1=$(date +%s.%N)
-awk -v a=$t0 -v b=$t1 'BEGIN{printf "overhead: 40 plain create+write with enforcement on: %.3f s\n", b-a}'
+# Stage a replacement in the same directory and rename it over the live
+# name.  A concurrent reader must see only the old plaintext or the new
+# plaintext, and the live name must keep a header throughout.
+echo old-bytes > $W/old.txt
+echo new-bytes > $W/new.txt
+$ADM/pvfs2-enc put $W/old.txt $M/enc/sub/live >/dev/null 2>&1
+: > $W/reader.log
+(
+  end=$((SECONDS+8))
+  while [ $SECONDS -lt $end ]; do
+    # A lookup can land on the object that rename is replacing.  The name
+    # stays present, so one retry must see either complete version.
+    got=0
+    if $ADM/pvfs2-enc get $M/enc/sub/live $W/reader.out >/dev/null 2>&1; then
+      got=1
+    elif $ADM/pvfs2-enc get $M/enc/sub/live $W/reader.out >/dev/null 2>&1; then
+      got=1
+    fi
+    if [ $got = 1 ] && { cmp -s $W/old.txt $W/reader.out || cmp -s $W/new.txt $W/reader.out; }; then
+      echo ok >> $W/reader.log
+    elif [ $got = 1 ]; then
+      echo bad >> $W/reader.log
+    else
+      echo miss >> $W/reader.log
+    fi
+    hdr=$($ADM/pvfs2-xattr -t -k user.ofs.enc.hdr $M/enc/sub/live 2>/dev/null | sed -n 's/.*Value : "\(.*\)"/\1/p')
+    if [ -z "$hdr" ]; then
+      hdr=$($ADM/pvfs2-xattr -t -k user.ofs.enc.hdr $M/enc/sub/live 2>/dev/null | sed -n 's/.*Value : "\(.*\)"/\1/p')
+    fi
+    case "$hdr" in
+      OFSENC1\;*) echo hdr >> $W/reader.log ;;
+      *) echo nohdr >> $W/reader.log ;;
+    esac
+  done
+) &
+RPID=$!
+sleep 1
+stage_ok=1
+for n in 1 2 3 4; do
+  if [ $((n % 2)) -eq 1 ]; then src=$W/new.txt; else src=$W/old.txt; fi
+  $ADM/pvfs2-enc put $src $M/enc/sub/.live.new >/dev/null 2>&1 || stage_ok=0
+  $W/rn $M/enc/sub/.live.new $M/enc/sub/live || stage_ok=0
+done
+wait $RPID
+check "same-directory stage and rename replaces encrypted file" "[ $stage_ok = 1 ] && $ADM/pvfs2-enc get $M/enc/sub/live $W/live.out >/dev/null 2>&1 && cmp -s $W/old.txt $W/live.out"
+check "concurrent reader saw only complete old or new plaintext" "grep -q '^ok$' $W/reader.log && ! grep -q '^bad$' $W/reader.log && ! grep -q '^miss$' $W/reader.log"
+check "concurrent reader always saw an encryption header" "grep -q '^hdr$' $W/reader.log && ! grep -q '^nohdr$' $W/reader.log"
+check "unaware read stays refused after stage and rename" "! $ADM/pvfs2-cp $M/enc/sub/live $W/raw2 >/dev/null 2>&1"
 
 echo "enc-boundary-smoke($MODE): $PASS passed, $FAIL failed"
 [ $FAIL = 0 ]
