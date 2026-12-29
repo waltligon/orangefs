@@ -120,8 +120,10 @@ The WinFsp backend encrypts and decrypts OFSENC1 objects transparently.
 A file created in a directory that carries `user.ofs.enc.policy` is stored
 as ciphertext with a `user.ofs.enc.hdr` xattr; reads return plaintext.
 Range reads, partial writes, append and truncate rewrite the object with
-the shared `pint-crypto-enc` helpers. New directories inherit the nearest
-ancestor policy. A nested directory whose policy was cleared stays
+the shared `pint-crypto-enc` helpers. File creates and directory creates
+use the immediate parent directory's `user.ofs.enc.policy`, matching
+`pvfs2-enc put` and `pvfs2-enc mkdir`. A new directory copies that parent
+policy xattr. A nested directory with no policy of its own stays
 unencrypted. Without the matching KEK the client fails closed and writes
 nothing.
 

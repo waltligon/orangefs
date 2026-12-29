@@ -57,40 +57,6 @@ static int parent_path(const char *fs_path, char *parent, size_t parent_len)
     return 0;
 }
 
-/* nearest ancestor directory that carries user.ofs.enc.policy.
-   0 found, 1 none, negative error.  A directory with no policy of its
-   own still inherits from an ancestor when a new child is created. */
-static int nearest_policy(PVFS_fs_id fs_id, const char *start_dir,
-                          PVFS_credential *cred, PINT_enc_policy *pol,
-                          char *pbuf, size_t pbuf_len, size_t *plen)
-{
-    char dir[PVFS_PATH_MAX];
-    int ret;
-
-    if (start_dir == NULL || start_dir[0] == '\0')
-        return 1;
-    strncpy(dir, start_dir, sizeof(dir) - 1);
-    dir[sizeof(dir) - 1] = '\0';
-
-    for (;;)
-    {
-        ret = fs_geteattr_on(fs_id, dir, cred, OFS_ENC_POLICY_XATTR,
-                             pbuf, pbuf_len, plen);
-        if (ret == 0)
-        {
-            if (PINT_enc_policy_decode(pbuf, *plen, pol) != OFS_ENC_OK)
-                return -PVFS_EINVAL;
-            return 0;
-        }
-        if (ret != 1)
-            return ret;
-        if (strcmp(dir, "/") == 0)
-            return 1;
-        if (parent_path(dir, dir, sizeof(dir)) != 0)
-            return 1;
-    }
-}
-
 int ofs_enc_detect(PVFS_fs_id fs_id, const char *fs_path,
                    PVFS_credential *cred, PVFS_object_ref ref,
                    struct ofs_enc_file *ef)
@@ -139,9 +105,7 @@ int ofs_enc_prepare_create(PVFS_fs_id fs_id, const char *fs_path,
     memset(ef, 0, sizeof(*ef));
     if (parent_path(fs_path, parent, sizeof(parent)) != 0)
         return 0;
-    /* files honor the parent directory policy; a nested directory with
-       no policy of its own stays unencrypted even if an ancestor is
-       encrypted.  Directory inheritance walks to the nearest ancestor. */
+    /* pvfs2-enc put reads only the immediate parent directory policy. */
     ret = fs_geteattr_on(fs_id, parent, cred, OFS_ENC_POLICY_XATTR,
                          pbuf, sizeof(pbuf), &plen);
     if (ret == 1)
@@ -190,11 +154,16 @@ int ofs_enc_inherit_dir(PVFS_fs_id fs_id, const char *fs_path,
 
     if (parent_path(fs_path, parent, sizeof(parent)) != 0)
         return 0;
-    ret = nearest_policy(fs_id, parent, cred, &pol, pbuf, sizeof(pbuf), &plen);
+    /* pvfs2-enc mkdir and the S3 gateway copy only the immediate parent's
+       policy xattr onto a new directory. */
+    ret = fs_geteattr_on(fs_id, parent, cred, OFS_ENC_POLICY_XATTR,
+                         pbuf, sizeof(pbuf), &plen);
     if (ret == 1)
         return 0;
     if (ret != 0)
         return ret;
+    if (PINT_enc_policy_decode(pbuf, plen, &pol) != OFS_ENC_OK)
+        return -PVFS_EINVAL;
     return fs_seteattr_on(fs_id, (char *) fs_path, cred, OFS_ENC_POLICY_XATTR,
                           pbuf);
 }
