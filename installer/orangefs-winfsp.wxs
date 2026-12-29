@@ -36,6 +36,7 @@
     </Condition>
 
     <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="System64Folder" />
       <Directory Id="ProgramFiles64Folder">
         <Directory Id="INSTALLDIR" Name="OrangeFS">
           <Component Id="ClientExe" Guid="A1B2C3D4-1111-4A01-8B01-000000000001" Win64="yes">
@@ -87,6 +88,19 @@
                   Source="$(var.StageDir)\windows-winfsp-client.md"
                   KeyPath="yes" />
           </Component>
+          <!-- service.log is written by the running service, not installed
+               by the MSI.  Remove it, and the install folder if it is then
+               empty, only on a full uninstall.  The custom action is not
+               scheduled during install, so rollback of a failed install
+               does not delete it.  User config and any other files stay. -->
+          <Component Id="InstallDirCleanup" Guid="A1B2C3D4-1111-4A01-8B01-000000000008" Win64="yes">
+            <RegistryValue Root="HKLM"
+                           Key="Software\OrangeFS\WinFspClient"
+                           Name="cleanup"
+                           Type="integer"
+                           Value="1"
+                           KeyPath="yes" />
+          </Component>
         </Directory>
       </Directory>
       <Directory Id="ProgramMenuFolder">
@@ -115,7 +129,20 @@
       <ComponentRef Id="VcRuntime" />
       <ComponentRef Id="SampleConfig" />
       <ComponentRef Id="Docs" />
+      <ComponentRef Id="InstallDirCleanup" />
       <ComponentRef Id="StartMenuShortcut" />
     </Feature>
+
+    <CustomAction Id="CleanupInstallDir"
+                  Directory="System64Folder"
+                  ExeCommand="cmd.exe /D /C if not &quot;[INSTALLDIR]&quot;==&quot;&quot; (del /F /Q &quot;[INSTALLDIR]service.log&quot; &amp; rd &quot;[INSTALLDIR].&quot;)"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="CleanupInstallDir" After="RemoveFiles">
+        <![CDATA[REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE]]>
+      </Custom>
+    </InstallExecuteSequence>
   </Product>
 </Wix>

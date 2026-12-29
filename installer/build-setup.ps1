@@ -2,7 +2,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$StageDir,
     [string]$OutDir = "dist",
-    [string]$ProductVersion = "2.10.1",
+    [string]$ProductVersion = "2.10.2",
     [string]$WinFspMsi = ""
 )
 

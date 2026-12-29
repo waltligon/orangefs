@@ -18,8 +18,31 @@ run_one() {
     elif [ "$mode" = pki ]; then
         export PVFS2CERT_FILE=$WORKDIR/client-secrets/pki/ofs-admin.pem
         export PVFS2KEY_FILE=$WORKDIR/client-secrets/pki/ofs-admin.key
-        export OFS_IO_PERM_CERT=$WORKDIR/client-secrets/pki/docker.pem
-        export OFS_IO_PERM_KEY=$WORKDIR/client-secrets/pki/docker.key
+        # Keep a caller-supplied second identity.  Otherwise use the first
+        # issued client certificate other than ofs-admin and SYSTEM.
+        if [ -z "${OFS_IO_PERM_CERT:-}" ] || [ -z "${OFS_IO_PERM_KEY:-}" ]; then
+            perm_cert=""
+            perm_key=""
+            for pem in "$WORKDIR/client-secrets/pki"/*.pem; do
+                [ -f "$pem" ] || continue
+                base=$(basename "$pem" .pem)
+                case "$base" in
+                    ofs-admin|SYSTEM|ca) continue ;;
+                esac
+                key="$WORKDIR/client-secrets/pki/$base.key"
+                if [ -f "$key" ]; then
+                    perm_cert=$pem
+                    perm_key=$key
+                    break
+                fi
+            done
+            if [ -z "$perm_cert" ]; then
+                echo "no second pki client certificate in $WORKDIR/client-secrets/pki" >&2
+                exit 1
+            fi
+            export OFS_IO_PERM_CERT=$perm_cert
+            export OFS_IO_PERM_KEY=$perm_key
+        fi
     fi
     if ! bash "$ROOT/test/security-regress/ofs-enc-store-smoke.sh" \
         "$prefix" "$mnt" "$WORKDIR/$mode/tab" "$RING"; then
