@@ -186,13 +186,48 @@ async fn mixed_encryption_tree() {
     create_write(c, &nested, "child.txt", marker).await;
     check("policy inheritance for a new subdirectory", &read_named(c, &nested, "child.txt").await);
 
-    // move across the boundary, both directions
-    let rn = c.rename(&RENAME3args { from: dirop(&plain, "note.txt"), to: dirop(&enc, "moved-in.txt") }).await.unwrap();
-    assert!(matches!(rn, RENAME3res::Ok(_)), "rename in: {rn:?}");
-    check("move plaintext file into encrypted folder", &read_named(c, &enc, "moved-in.txt").await);
-    let rn = c.rename(&RENAME3args { from: dirop(&enc, "moved-in.txt"), to: dirop(&plain, "moved-out.txt") }).await.unwrap();
-    assert!(matches!(rn, RENAME3res::Ok(_)), "rename out: {rn:?}");
-    check("move encrypted file out to plaintext folder", &read_named(c, &plain, "moved-out.txt").await);
+    // Cross-policy rename is refused with EXDEV. Clients that need the
+    // object on the other side copy, then delete; the copy follows the
+    // destination directory policy.
+    match c.rename(&RENAME3args { from: dirop(&plain, "note.txt"), to: dirop(&enc, "moved-in.txt") }).await.unwrap() {
+        RENAME3res::Err((nfsstat3::NFS3ERR_XDEV, _)) => ok("plaintext to encrypted rename returns EXDEV"),
+        other => bad("plaintext to encrypted rename", &format!("{other:?}")),
+    }
+    match c.lookup(&LOOKUP3args { what: dirop(&plain, "note.txt") }).await.unwrap() {
+        LOOKUP3res::Ok(_) => ok("refused rename left the plaintext source"),
+        other => bad("plaintext source after EXDEV", &format!("{other:?}")),
+    }
+    let data = read_named(c, &plain, "note.txt").await;
+    create_write(c, &enc, "moved-in.txt", &data).await;
+    let _ = c.remove(&REMOVE3args { object: dirop(&plain, "note.txt") }).await;
+    check("copy into encrypted folder follows destination policy", &read_named(c, &enc, "moved-in.txt").await);
+
+    match c.rename(&RENAME3args { from: dirop(&enc, "moved-in.txt"), to: dirop(&plain, "moved-out.txt") }).await.unwrap() {
+        RENAME3res::Err((nfsstat3::NFS3ERR_XDEV, _)) => ok("encrypted to plaintext rename returns EXDEV"),
+        other => bad("encrypted to plaintext rename", &format!("{other:?}")),
+    }
+    let data = read_named(c, &enc, "moved-in.txt").await;
+    create_write(c, &plain, "moved-out.txt", &data).await;
+    let _ = c.remove(&REMOVE3args { object: dirop(&enc, "moved-in.txt") }).await;
+    check("copy out to plaintext folder follows destination policy", &read_named(c, &plain, "moved-out.txt").await);
+
+    match c.rename(&RENAME3args { from: dirop(&enc, "secret.txt"), to: dirop(&sib, "from-a.txt") }).await.unwrap() {
+        RENAME3res::Err((nfsstat3::NFS3ERR_XDEV, _)) => ok("rename between different KEK ids returns EXDEV"),
+        other => bad("different KEK rename", &format!("{other:?}")),
+    }
+    match c.rename(&RENAME3args { from: dirop(&enc, "run-42"), to: dirop(&plain, "run-42") }).await.unwrap() {
+        RENAME3res::Err((nfsstat3::NFS3ERR_XDEV, _)) => ok("directory rename across policies returns EXDEV"),
+        other => bad("directory cross-policy rename", &format!("{other:?}")),
+    }
+    // Same policy: rename inside the encrypted folder stays a rename.
+    let rn = c.rename(&RENAME3args { from: dirop(&enc, "secret.txt"), to: dirop(&enc, "secret-renamed.txt") }).await.unwrap();
+    if matches!(rn, RENAME3res::Ok(_)) {
+        ok("same-policy rename succeeds");
+        let rn = c.rename(&RENAME3args { from: dirop(&enc, "secret-renamed.txt"), to: dirop(&enc, "secret.txt") }).await.unwrap();
+        assert!(matches!(rn, RENAME3res::Ok(_)), "rename back: {rn:?}");
+    } else {
+        bad("same-policy rename", &format!("{rn:?}"));
+    }
 
     // copy the mixed tree through the bridge (cp -R / rsync data path)
     let copy_name = format!("{tree}-copy");

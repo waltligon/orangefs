@@ -74,6 +74,20 @@ in a `.dmg`. Signing and notarization run only when the matching secrets or
 4. Uninstall with `/usr/local/orangefs/bin/ofs-uninstall.sh` or the
    uninstaller on the disk image.
 
+## Encryption boundaries
+
+A rename is a normal rename only when the source and destination
+directories have the same effective policy: both have no policy, or both
+name the same KEK id. Any other move, including a move between different
+KEK ids and a move of a whole directory, is refused with `EXDEV`
+(`NFS3ERR_XDEV`). Tools that understand `EXDEV`, such as `mv` and Finder,
+fall back to copy-then-delete. The copy is written under the destination
+directory policy. A caller that issues `rename(2)` itself and does not
+fall back sees `EXDEV`.
+
+In-place writes, appends and truncates of an `OFSENC1` object rewrite the
+whole object under a fresh DEK, so a (key, nonce) pair is not reused.
+
 ## Current limits
 
 - NFSv3 only; no NLM locking (mount with `nolocks`).

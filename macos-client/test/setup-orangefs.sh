@@ -10,7 +10,9 @@ ROOT="${OFS_CI_ROOT:-/tmp/ofs-mac-ci}"
 PREFIX="${OFS_PREFIX:-/opt/orangefs}"
 PORT="${OFS_SERVER_PORT:-3334}"
 ALIAS="${OFS_SERVER_ALIAS:-localhost}"
-CLIENT_ALIAS="${OFS_ISSUER_HOST:-$(hostname -s 2>/dev/null || hostname)}"
+# Credential issuers are "C:<hostname>" from gethostname(), which on
+# macOS is often the .local name. hostname -s would not match.
+CLIENT_ALIAS="${OFS_ISSUER_HOST:-$(hostname 2>/dev/null || hostname -s)}"
 FSNAME="${OFS_FSNAME:-orangefs}"
 MNTPOINT="${OFS_FS:-/mnt/orangefs}"
 
@@ -30,6 +32,9 @@ if command -v fuser >/dev/null 2>&1; then
     fuser -k "${PORT}/tcp" >/dev/null 2>&1 || true
 fi
 pkill -f "pvfs2-server .*${PORT}" >/dev/null 2>&1 || true
+if command -v lsof >/dev/null 2>&1; then
+    lsof -ti tcp:"$PORT" 2>/dev/null | xargs kill >/dev/null 2>&1 || true
+fi
 sleep 0.2
 
 rm -rf "$ROOT"
@@ -57,7 +62,11 @@ echo "tcp://${OFS_SERVER_HOST:-127.0.0.1}:${PORT}/${FSNAME} ${MNTPOINT} pvfs2 de
 "$SERVER" "$ROOT/fs.conf" -a "$ALIAS" -f
 "$SERVER" "$ROOT/fs.conf" -a "$ALIAS"
 sleep 1
-pid="$(pidof pvfs2-server || true)"
+if command -v pidof >/dev/null 2>&1; then
+    pid="$(pidof pvfs2-server || true)"
+else
+    pid="$(pgrep -n -x pvfs2-server || true)"
+fi
 [ -n "$pid" ] && echo "$pid" > "$ROOT/server.pid"
 echo "OFS_CI_ROOT=$ROOT"
 echo "PVFS2TAB_FILE=$ROOT/pvfs2tab"

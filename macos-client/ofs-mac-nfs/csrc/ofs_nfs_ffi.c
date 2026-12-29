@@ -42,7 +42,7 @@ static int ofs_plain_size(const void *cred, int32_t fs, uint64_t h, uint64_t *ou
 static int ofs_rewrite(const void *cred, int32_t fs, uint64_t parent, uint64_t h,
                        const unsigned char *plain, uint64_t len);
 static int ofs_inherit_policy(const void *cred, int32_t fs, uint64_t parent, uint64_t child);
-static int ofs_recode_to_policy(const void *cred, int32_t fs, uint64_t parent, const char *name);
+static int ofs_same_dir_policy(const void *cred, int32_t fs, uint64_t a, uint64_t b);
 static int ofs_read_plain(const void *cred, int32_t fs, uint64_t h, uint64_t offset,
                           void *buf, uint64_t len, uint64_t *done);
 static int ofs_write_plain(const void *cred, int32_t fs, uint64_t h, uint64_t offset,
@@ -398,10 +398,17 @@ int ofs_remove(const void *cred, int32_t fs, uint64_t parent, const char *name)
 int ofs_rename(const void *cred, int32_t fs, uint64_t oldp, const char *oldname,
                uint64_t newp, const char *newname)
 {
-    int ret = PVFS_sys_rename((char *) oldname, mkref(fs, oldp), (char *) newname,
-                              mkref(fs, newp), (const PVFS_credential *) cred, NULL);
-    if (ret < 0) return to_errno(ret);
-    return ofs_recode_to_policy(cred, fs, newp, newname);
+    int same = ofs_same_dir_policy(cred, fs, oldp, newp);
+    int ret;
+    /* A rename is allowed only when both directories have the same
+     * effective policy (both none, or the same KEK id). Cross-policy
+     * moves, including whole directories, fail with EXDEV so clients
+     * can fall back to copy-then-delete. */
+    if (same < 0) return same;
+    if (same == 0) return -EXDEV;
+    ret = PVFS_sys_rename((char *) oldname, mkref(fs, oldp), (char *) newname,
+                          mkref(fs, newp), (const PVFS_credential *) cred, NULL);
+    return to_errno(ret);
 }
 
 /* --------------------------------------------------------------------- */
@@ -497,10 +504,8 @@ int ofs_truncate(const void *cred, int32_t fs, uint64_t h, uint64_t size)
     uint64_t cur = 0, keep;
     int ret = ofs_plain_size(cred, fs, h, &cur);
     if (ret == -ENOENT) {
-        ofs_stat_t st;
-        ret = ofs_stat(cred, fs, h, 1, &st);
-        if (ret < 0) return ret;
-        cur = st.size;
+        return to_errno(PVFS_sys_truncate(mkref(fs, h), (PVFS_size) size,
+                                          (const PVFS_credential *) cred, NULL));
     } else if (ret < 0) {
         return ret;
     }
@@ -857,25 +862,36 @@ static int ofs_read_plain(const void *cred, int32_t fs, uint64_t h, uint64_t off
 static int ofs_write_plain(const void *cred, int32_t fs, uint64_t h, uint64_t offset,
                            const void *buf, uint64_t len, uint64_t *done)
 {
-    unsigned char *plain = NULL;
-    uint64_t cur = 0, need;
-    int ret = load_plain(cred, fs, h, &plain, &cur);
-    if (ret < 0) return ret;
-    need = offset + len;
-    if (need < offset) { free(plain); return -EINVAL; }
-    if (need > cur) {
-        unsigned char *nbuf = realloc(plain, (size_t) need);
-        if (!nbuf) { free(plain); return -ENOMEM; }
-        if (need > cur) memset(nbuf + cur, 0, (size_t) (need - cur));
-        plain = nbuf;
-        cur = need;
+    PINT_enc_header hdr;
+    int has = get_header(cred, fs, h, &hdr);
+    if (has < 0) return has;
+    if (has == 0) {
+        /* Plaintext objects are written in place. Rewriting the whole
+         * file on every NFS WRITE is unnecessary and overflows the
+         * Darwin server flow path once the object grows. */
+        return raw_io(cred, fs, h, 1, offset, (void *) buf, len, done);
     }
-    memcpy(plain + offset, buf, (size_t) len);
-    ret = ofs_rewrite(cred, fs, 0, h, plain, cur);
-    free(plain);
-    if (ret < 0) return ret;
-    *done = len;
-    return 0;
+    {
+        unsigned char *plain = NULL;
+        uint64_t cur = 0, need;
+        int ret = load_plain(cred, fs, h, &plain, &cur);
+        if (ret < 0) return ret;
+        need = offset + len;
+        if (need < offset) { free(plain); return -EINVAL; }
+        if (need > cur) {
+            unsigned char *nbuf = realloc(plain, (size_t) need);
+            if (!nbuf) { free(plain); return -ENOMEM; }
+            if (need > cur) memset(nbuf + cur, 0, (size_t) (need - cur));
+            plain = nbuf;
+            cur = need;
+        }
+        memcpy(plain + offset, buf, (size_t) len);
+        ret = ofs_rewrite(cred, fs, 0, h, plain, cur);
+        free(plain);
+        if (ret < 0) return ret;
+        *done = len;
+        return 0;
+    }
 }
 
 static int ofs_inherit_policy(const void *cred, int32_t fs, uint64_t parent, uint64_t child)
@@ -890,24 +906,17 @@ static int ofs_inherit_policy(const void *cred, int32_t fs, uint64_t parent, uin
     return r < 0 ? to_errno(r) : 0;
 }
 
-static int ofs_recode_to_policy(const void *cred, int32_t fs, uint64_t parent, const char *name)
+/* 1 same policy, 0 different, -errno on error. Both none, or the same KEK id. */
+static int ofs_same_dir_policy(const void *cred, int32_t fs, uint64_t a, uint64_t b)
 {
-    PVFS_sysresp_lookup resp;
-    unsigned char *plain = NULL;
-    uint64_t len = 0;
-    ofs_stat_t st;
-    int ret;
-    memset(&resp, 0, sizeof(resp));
-    ret = PVFS_sys_ref_lookup(fs, (char *) name, mkref(fs, parent),
-                              (const PVFS_credential *) cred, &resp,
-                              PVFS2_LOOKUP_LINK_NO_FOLLOW, NULL);
-    if (ret < 0) return to_errno(ret);
-    ret = ofs_stat(cred, fs, resp.ref.handle, 1, &st);
-    if (ret < 0) return ret;
-    if (st.type != 1) return 0; /* directories keep their own policy */
-    ret = load_plain(cred, fs, resp.ref.handle, &plain, &len);
-    if (ret < 0) return ret;
-    ret = ofs_rewrite(cred, fs, parent, resp.ref.handle, plain, len);
-    free(plain);
-    return ret;
+    PINT_enc_policy pa, pb;
+    int ra, rb;
+    if (a == b) return 1;
+    ra = get_policy(cred, fs, a, &pa);
+    rb = get_policy(cred, fs, b, &pb);
+    if (ra < 0) return ra;
+    if (rb < 0) return rb;
+    if (ra == 0 && rb == 0) return 1;
+    if (ra == 1 && rb == 1 && strcmp(pa.kek_id, pb.kek_id) == 0) return 1;
+    return 0;
 }

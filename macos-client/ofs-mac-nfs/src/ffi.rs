@@ -4,6 +4,17 @@
 //! bounded blocking pool in pool.rs, never from an async task directly.
 #![allow(dead_code)]
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::sync::Mutex;
+
+/// libpvfs2 on Darwin aborts the server when sysint calls overlap, and
+/// concurrent client jobs have crashed in the completion queue. Serialize
+/// every libpvfs2 entry from the bridge.
+static LIBPVFS_LOCK: Mutex<()> = Mutex::new(());
+
+fn with_lib<T>(f: impl FnOnce() -> T) -> T {
+    let _guard = LIBPVFS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    f()
+}
 
 pub const T_FILE: i32 = 1;
 pub const T_DIR: i32 = 2;
@@ -86,7 +97,7 @@ unsafe impl Sync for Cred {}
 
 impl Drop for Cred {
     fn drop(&mut self) {
-        unsafe { ofs_cred_free(self.ptr) }
+        with_lib(|| unsafe { ofs_cred_free(self.ptr) })
     }
 }
 
@@ -107,7 +118,7 @@ impl Cred {
         let ih = issuer_host.map(|k| CString::new(k).unwrap());
         let sa = sigalg.map(|k| CString::new(k).unwrap());
         let mut err = [0 as c_char; 256];
-        let p = unsafe {
+        let p = with_lib(|| unsafe {
             ofs_cred_new(
                 uid,
                 gid,
@@ -119,7 +130,7 @@ impl Cred {
                 err.as_mut_ptr(),
                 err.len(),
             )
-        };
+        });
         if p.is_null() {
             let msg = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy().into_owned();
             return Err(msg);
@@ -142,41 +153,41 @@ impl Cred {
 
 pub fn init() -> R<i32> {
     let mut fs = 0i32;
-    chk(unsafe { ofs_init(&mut fs) })?;
+    chk(with_lib(|| unsafe { ofs_init(&mut fs) }))?;
     Ok(fs)
 }
 
 pub fn finalize() {
-    unsafe { ofs_finalize() }
+    with_lib(|| unsafe { ofs_finalize() })
 }
 
 pub fn enc_configure(kek_ring: Option<&str>, kek_file: Option<&str>) {
     let r = kek_ring.map(|s| CString::new(s).unwrap());
     let f = kek_file.map(|s| CString::new(s).unwrap());
-    unsafe {
+    with_lib(|| unsafe {
         ofs_enc_configure(
             r.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
             f.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
         )
-    }
+    })
 }
 
 pub fn resolve(local_path: &str) -> R<i32> {
     let p = cstr(local_path)?;
     let mut fs = 0i32;
-    chk(unsafe { ofs_resolve(p.as_ptr(), &mut fs) })?;
+    chk(with_lib(|| unsafe { ofs_resolve(p.as_ptr(), &mut fs) }))?;
     Ok(fs)
 }
 
 pub fn lookup_root(c: &Cred, fs: i32) -> R<u64> {
     let mut h = 0u64;
-    chk(unsafe { ofs_lookup_root(c.p(), fs, &mut h) })?;
+    chk(with_lib(|| unsafe { ofs_lookup_root(c.p(), fs, &mut h) }))?;
     Ok(h)
 }
 
 pub fn stat(c: &Cred, fs: i32, h: u64) -> R<OfsStat> {
     let mut st = OfsStat::default();
-    chk(unsafe { ofs_stat(c.p(), fs, h, 1, &mut st) })?;
+    chk(with_lib(|| unsafe { ofs_stat(c.p(), fs, h, 1, &mut st) }))?;
     Ok(st)
 }
 
@@ -184,21 +195,21 @@ pub fn lookup1(c: &Cred, fs: i32, parent: u64, name: &str) -> R<(u64, OfsStat)> 
     let n = cstr(name)?;
     let mut h = 0u64;
     let mut st = OfsStat::default();
-    chk(unsafe { ofs_lookup1(c.p(), fs, parent, n.as_ptr(), &mut h, &mut st) })?;
+    chk(with_lib(|| unsafe { ofs_lookup1(c.p(), fs, parent, n.as_ptr(), &mut h, &mut st) }))?;
     Ok((h, st))
 }
 
 pub fn create(c: &Cred, fs: i32, parent: u64, name: &str, uid: u32, gid: u32, mode: u32) -> R<u64> {
     let n = cstr(name)?;
     let mut h = 0u64;
-    chk(unsafe { ofs_create(c.p(), fs, parent, n.as_ptr(), uid, gid, mode, &mut h) })?;
+    chk(with_lib(|| unsafe { ofs_create(c.p(), fs, parent, n.as_ptr(), uid, gid, mode, &mut h) }))?;
     Ok(h)
 }
 
 pub fn mkdir(c: &Cred, fs: i32, parent: u64, name: &str, uid: u32, gid: u32, mode: u32) -> R<u64> {
     let n = cstr(name)?;
     let mut h = 0u64;
-    chk(unsafe { ofs_mkdir(c.p(), fs, parent, n.as_ptr(), uid, gid, mode, &mut h) })?;
+    chk(with_lib(|| unsafe { ofs_mkdir(c.p(), fs, parent, n.as_ptr(), uid, gid, mode, &mut h) }))?;
     Ok(h)
 }
 
@@ -206,40 +217,40 @@ pub fn symlink(c: &Cred, fs: i32, parent: u64, name: &str, target: &str, uid: u3
     let n = cstr(name)?;
     let t = cstr(target)?;
     let mut h = 0u64;
-    chk(unsafe { ofs_symlink(c.p(), fs, parent, n.as_ptr(), t.as_ptr(), uid, gid, &mut h) })?;
+    chk(with_lib(|| unsafe { ofs_symlink(c.p(), fs, parent, n.as_ptr(), t.as_ptr(), uid, gid, &mut h) }))?;
     Ok(h)
 }
 
 pub fn readlink(c: &Cred, fs: i32, h: u64) -> R<String> {
     let mut buf = vec![0 as c_char; 4096];
-    chk(unsafe { ofs_readlink(c.p(), fs, h, buf.as_mut_ptr(), buf.len()) })?;
+    chk(with_lib(|| unsafe { ofs_readlink(c.p(), fs, h, buf.as_mut_ptr(), buf.len()) }))?;
     Ok(unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned())
 }
 
 pub fn remove(c: &Cred, fs: i32, parent: u64, name: &str) -> R<()> {
     let n = cstr(name)?;
-    chk(unsafe { ofs_remove(c.p(), fs, parent, n.as_ptr()) })
+    chk(with_lib(|| unsafe { ofs_remove(c.p(), fs, parent, n.as_ptr()) }))
 }
 
 pub fn rename(c: &Cred, fs: i32, oldp: u64, oldname: &str, newp: u64, newname: &str) -> R<()> {
     let a = cstr(oldname)?;
     let b = cstr(newname)?;
-    chk(unsafe { ofs_rename(c.p(), fs, oldp, a.as_ptr(), newp, b.as_ptr()) })
+    chk(with_lib(|| unsafe { ofs_rename(c.p(), fs, oldp, a.as_ptr(), newp, b.as_ptr()) }))
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn setattr(c: &Cred, fs: i32, h: u64, mask: u32, mode: u32, uid: u32, gid: u32, atime: u64, mtime: u64) -> R<()> {
-    chk(unsafe { ofs_setattr(c.p(), fs, h, mask, mode, uid, gid, atime, mtime) })
+    chk(with_lib(|| unsafe { ofs_setattr(c.p(), fs, h, mask, mode, uid, gid, atime, mtime) }))
 }
 
 pub fn truncate(c: &Cred, fs: i32, h: u64, size: u64) -> R<()> {
-    chk(unsafe { ofs_truncate(c.p(), fs, h, size) })
+    chk(with_lib(|| unsafe { ofs_truncate(c.p(), fs, h, size) }))
 }
 
 pub fn statfs(c: &Cred, fs: i32) -> R<(u64, u64)> {
     let mut t = 0u64;
     let mut a = 0u64;
-    chk(unsafe { ofs_statfs(c.p(), fs, &mut t, &mut a) })?;
+    chk(with_lib(|| unsafe { ofs_statfs(c.p(), fs, &mut t, &mut a) }))?;
     Ok((t, a))
 }
 
@@ -266,9 +277,9 @@ pub fn masks() -> Masks {
 /// One chunk of I/O. Returns bytes transferred.
 pub fn io(c: &Cred, fs: i32, h: u64, is_write: bool, offset: u64, buf: &mut [u8]) -> R<u64> {
     let mut done = 0u64;
-    chk(unsafe {
+    chk(with_lib(|| unsafe {
         ofs_io(c.p(), fs, h, is_write as c_int, offset, buf.as_mut_ptr() as *mut c_void, buf.len() as u64, &mut done)
-    })?;
+    }))?;
     Ok(done)
 }
 
@@ -285,7 +296,7 @@ pub fn readdir_all(c: &Cred, fs: i32, dir: u64) -> R<Vec<DirEnt>> {
     loop {
         let mut arr: *mut OfsDirent = std::ptr::null_mut();
         let mut count = 0u32;
-        chk(unsafe { ofs_readdir(c.p(), fs, dir, &mut token, 256, &mut arr, &mut count) })?;
+        chk(with_lib(|| unsafe { ofs_readdir(c.p(), fs, dir, &mut token, 256, &mut arr, &mut count) }))?;
         if !arr.is_null() {
             for i in 0..count as usize {
                 let d = unsafe { &*arr.add(i) };

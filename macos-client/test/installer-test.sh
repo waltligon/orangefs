@@ -13,6 +13,9 @@ HOME_DIR="${HOME}"
 CONF="$HOME_DIR/Library/Application Support/OrangeFS/mac-nfs.conf"
 LOCAL="$HOME_DIR/ofs-installer-local"
 MNTBASE="$HOME_DIR/OrangeFS"
+AGENT="$HOME_DIR/Library/LaunchAgents/com.omnibond.orangefs-agent.plist"
+MOUNT_AGENT="$HOME_DIR/Library/LaunchAgents/com.omnibond.orangefs-mount.plist"
+LOGDIR="$HOME_DIR/Library/Logs/OrangeFS"
 
 cleanup_mounts() {
     /usr/local/orangefs/bin/ofs-mount.sh unmount >/dev/null 2>&1 || true
@@ -29,7 +32,10 @@ fi
 [ -x /usr/local/orangefs/bin/ofs-mount.sh ] && pass "pkg installed ofs-mount.sh" || fail "ofs-mount.sh missing"
 [ -x /usr/local/orangefs/bin/ofs-uninstall.sh ] && pass "pkg installed uninstaller" || fail "uninstaller missing"
 [ -f /usr/local/orangefs/share/mac-nfs.conf.example ] && pass "pkg installed sample config" || fail "sample config missing"
-[ -f "$HOME_DIR/Library/LaunchAgents/com.omnibond.orangefs-agent.plist" ] && pass "launchd agent installed" || fail "launchd agent missing"
+[ -f /usr/local/orangefs/lib/libpvfs2.dylib ] && pass "pkg bundled libpvfs2" || fail "libpvfs2 missing from pkg"
+[ -f "$AGENT" ] && pass "launchd agent installed" || fail "launchd agent missing"
+[ -f "$MOUNT_AGENT" ] && pass "launchd mount agent installed" || fail "launchd mount agent missing"
+[ -f "$CONF" ] && pass "installer wrote user config" || fail "user config missing"
 
 mkdir -p "$LOCAL"
 # Point the installed config at a local directory so the installer test
@@ -45,12 +51,28 @@ EOF
 
 launchctl bootout "gui/$(id -u)/com.omnibond.orangefs-mount" 2>/dev/null || true
 launchctl bootout "gui/$(id -u)/com.omnibond.orangefs-agent" 2>/dev/null || true
-launchctl bootstrap "gui/$(id -u)" "$HOME_DIR/Library/LaunchAgents/com.omnibond.orangefs-agent.plist" || true
+if launchctl bootstrap "gui/$(id -u)" "$AGENT"; then
+    pass "launchd start of ofs-mac-nfs agent"
+else
+    fail "launchd start"
+fi
+launchctl bootstrap "gui/$(id -u)" "$MOUNT_AGENT" 2>/dev/null || true
 sleep 1
+if /usr/local/orangefs/bin/ofs-mount.sh wait; then
+    pass "launchd daemon is listening"
+else
+    fail "launchd daemon did not listen"
+    cat "$LOGDIR/ofs-mac-nfs.log" 2>/dev/null || true
+fi
 if /usr/local/orangefs/bin/ofs-mount.sh mount local; then
     pass "installer mount local export"
 else
     fail "installer mount"
+fi
+if mount | grep -q "OrangeFS/local"; then
+    pass "auto-mount path is mounted"
+else
+    fail "auto-mount path is not mounted"
 fi
 echo installed > "$MNTBASE/local/from-installer.txt"
 if [ "$(cat "$MNTBASE/local/from-installer.txt")" = "installed" ]; then
@@ -60,7 +82,7 @@ else
 fi
 
 sudo /usr/local/orangefs/bin/ofs-uninstall.sh
-if [ ! -e /usr/local/orangefs/bin/ofs-mac-nfs ]; then
+if [ ! -e /usr/local/orangefs ]; then
     pass "uninstaller removed payload"
 else
     fail "uninstaller left payload"
@@ -69,6 +91,21 @@ if mount | grep -q "OrangeFS/local"; then
     fail "uninstaller left a mount"
 else
     pass "uninstaller left no mount"
+fi
+if [ ! -e "$AGENT" ] && [ ! -e "$MOUNT_AGENT" ]; then
+    pass "uninstaller removed launchd agents"
+else
+    fail "uninstaller left launchd agents"
+fi
+if pkgutil --pkg-info com.omnibond.orangefs-client >/dev/null 2>&1; then
+    fail "uninstaller left package receipt"
+else
+    pass "uninstaller forgot package receipt"
+fi
+if pgrep -f /usr/local/orangefs/bin/ofs-mac-nfs >/dev/null 2>&1; then
+    fail "uninstaller left ofs-mac-nfs running"
+else
+    pass "uninstaller left no daemon"
 fi
 
 echo "TOTAL PASS $PASS"

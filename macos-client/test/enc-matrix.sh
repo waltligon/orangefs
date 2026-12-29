@@ -110,6 +110,24 @@ else
   fail=1
 fi
 
+echo "--- OFSENC1 rewrite rotates key material ---"
+RAW1="$ROOT/raw-before-rewrite.bin"
+RAW2="$ROOT/raw-after-rewrite.bin"
+"$PREFIX/bin/pvfs2-cp" "/mnt/orangefs/$TREE/enc-a/secret.txt" "$RAW1"
+HDR1="$("$PREFIX/bin/pvfs2-xattr" -t -k user.ofs.enc.hdr "/mnt/orangefs/$TREE/enc-a/secret.txt" 2>/dev/null | tr '\n' ' ')"
+# The live test already appended and truncated; rewrite once more through pvfs2-enc
+# and confirm the stored header and ciphertext both change.
+echo -n "PLAINTEXT-MARKER-ofs-enc-bridge" > "$ROOT/rewrite.txt"
+"$ENC" put --kek-ring "$ROOT/ring" "$ROOT/rewrite.txt" "/mnt/orangefs/$TREE/enc-a/secret.txt"
+"$PREFIX/bin/pvfs2-cp" "/mnt/orangefs/$TREE/enc-a/secret.txt" "$RAW2"
+HDR2="$("$PREFIX/bin/pvfs2-xattr" -t -k user.ofs.enc.hdr "/mnt/orangefs/$TREE/enc-a/secret.txt" 2>/dev/null | tr '\n' ' ')"
+if [ -n "$HDR1" ] && [ "$HDR1" != "$HDR2" ] && ! cmp -s "$RAW1" "$RAW2"; then
+  echo "PASS OFSENC1 rewrite rotates header and ciphertext"
+else
+  echo "FAIL OFSENC1 rewrite reused header or ciphertext"
+  fail=1
+fi
+
 echo "--- reverse: pvfs2-enc put, bridge reads ---"
 echo -n "PLAINTEXT-MARKER-ofs-enc-bridge" > "$ROOT/in.txt"
 "$ENC" put --kek-ring "$ROOT/ring" "$ROOT/in.txt" "/mnt/orangefs/$TREE/enc-a/from-linux.txt"

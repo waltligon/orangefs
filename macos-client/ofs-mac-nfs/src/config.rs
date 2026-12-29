@@ -9,7 +9,7 @@
 //!   client_key = /path/to/client-key.pem
 //!   issuer_host = client-host     # "C:<host>" alias in the server keystore
 //!   cred_ttl = 3600
-//!   io_threads = 8                # bounded blocking pool for libpvfs2 calls
+//!   io_threads = 1                # bounded blocking pool for libpvfs2 calls
 //!
 //!   [export fs1]
 //!   backend = local
@@ -70,7 +70,7 @@ impl Default for Config {
             cred_refresh: true,
             kek_ring: None,
             kek_file: None,
-            io_threads: 8,
+            io_threads: 1,
             exports: Vec::new(),
         }
     }

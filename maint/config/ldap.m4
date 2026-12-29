@@ -89,7 +89,7 @@ AC_DEFUN([AX_LDAP],
 
        if test "x$found_ldap" != "xno" ; then
            if test "$_libldap_with" != "yes"; then
-                LDAP_CPPFLAGS="I$LDAP_INCDIR"
+                LDAP_CPPFLAGS="-I$LDAP_INCDIR"
                 LDAP_LDFLAGS="-L$LDAP_LIBDIR"
            fi
 

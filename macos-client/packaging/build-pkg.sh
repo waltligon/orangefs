@@ -114,6 +114,16 @@ if [ "$FEATURES" = "orangefs" ] || echo "$FEATURES" | grep -q orangefs; then
     bundle_dylibs "$ROOT/usr/local/orangefs/lib"
     retarget_binary "$ROOT/usr/local/orangefs/bin/ofs-mac-nfs" "$ROOT/usr/local/orangefs/lib"
 fi
+# launchd refuses a linker-signed binary (OS_REASON_CODESIGNING). An
+# ad-hoc signature is enough for a local install; Developer ID signing
+# stays optional and replaces this when SIGN_IDENTITY is set.
+if command -v codesign >/dev/null 2>&1; then
+    SIGN_ID="${SIGN_IDENTITY:--}"
+    for f in "$ROOT/usr/local/orangefs/lib/"*.dylib "$ROOT/usr/local/orangefs/bin/ofs-mac-nfs"; do
+        [ -f "$f" ] || continue
+        codesign --force --sign "$SIGN_ID" "$f"
+    done
+fi
 
 cat > "$SCRIPTS/postinstall" <<'EOF'
 #!/bin/bash

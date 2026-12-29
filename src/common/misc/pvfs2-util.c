@@ -19,6 +19,10 @@
 #include <sys/types.h>
 #include <sys/time.h>
 #include <sys/wait.h>
+#include <limits.h>
+#ifndef HOST_NAME_MAX
+#define HOST_NAME_MAX 255
+#endif
 #include <errno.h>
 #include <signal.h>
 #include <libgen.h>

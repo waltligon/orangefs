@@ -120,6 +120,12 @@ static void aio_progress_notification(union sigval sig)
         {
             /* aio_return gets the return value of the individual op */
             ret = op_p->u.b_rw_list.aio_ops->aio_return(&aiocb_p[i]);
+            /* Darwin can report a successful AIO with aio_return()==0.
+             * The requested length is the completed size in that case. */
+            if (ret == 0 && aiocb_p[i].aio_nbytes > 0)
+            {
+                ret = (int) aiocb_p[i].aio_nbytes;
+            }
 
             gossip_debug(GOSSIP_TROVE_DEBUG, "%s: %s complete: "
                          "aio_return() says %d [fd = %d]\n",

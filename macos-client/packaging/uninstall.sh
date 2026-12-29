@@ -29,6 +29,11 @@ if [ "$(id -u)" -eq 0 ]; then
         unmount_user "$USER_HOME" "$USER_NAME"
     fi
     rm -rf "$PREFIX"
+    if [ -n "${USER_HOME:-}" ]; then
+        rm -rf "$USER_HOME/Library/Application Support/OrangeFS" \
+               "$USER_HOME/Library/Logs/OrangeFS"
+        rmdir "$USER_HOME/OrangeFS" 2>/dev/null || true
+    fi
     pkgutil --forget "$IDENT" >/dev/null 2>&1 || true
     echo "OrangeFS client uninstalled"
 else
