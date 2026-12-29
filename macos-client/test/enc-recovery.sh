@@ -16,6 +16,7 @@ ISSUER="${OFS_ISSUER_HOST:?}"
 PREFIX="${OFS_PREFIX:?}"
 FS="${OFS_FS:-/mnt/orangefs}"
 ENC="$PREFIX/bin/pvfs2-enc"
+export PVFS2TAB_FILE="$TAB" PVFS2KEY_FILE="$KEY"
 WORKDIR="${TMPDIR:-/tmp}/ofs-enc-rec-$$"
 mkdir -p "$WORKDIR"
 KEK="$WORKDIR/kek"
@@ -129,7 +130,10 @@ finally:
 PY
 kill -9 "$DPID" 2>/dev/null || true
 DPID=""
+# Unmount needs a live daemon. Start the replacement first.
+start_bridge ""
 ofs_unmount "$MNT" || true
+stop_bridge
 start_bridge ""
 mount_bridge
 if [ "$(cat "$MNT/enc-rec-$$/base.txt")" = "CCCCCCCCCC" ] \
