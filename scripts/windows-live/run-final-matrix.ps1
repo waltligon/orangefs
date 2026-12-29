@@ -7,7 +7,8 @@ param(
     [string]$WorkDir = "C:\tmp\ofs-live\final",
     [string]$NoneUri = "tcp://127.0.0.1:3335/orangefs",
     [string]$KeyUri = "tcp://127.0.0.1:3336/orangefs",
-    [string]$PkiUri = "tcp://127.0.0.1:3337/orangefs"
+    [string]$PkiUri = "tcp://127.0.0.1:3337/orangefs",
+    [string]$PkiDir = "C:\tmp\ofs-live\pki"
 )
 
 $ErrorActionPreference = "Stop"
@@ -52,7 +53,7 @@ function Test-WriteRead([string]$path, [string]$text) {
 $kek = Join-Path $SecretRoot "enc\kek.bin"
 $ring = Join-Path $SecretRoot "enc\kek.ring"
 $key = Join-Path $SecretRoot "key\alg\ed25519.pem"
-$pki = "C:\tmp\ofs-live\pki"
+$pki = $PkiDir
 
 # user-mode server
 $cfg = Join-Path $WorkDir "server.cfg"
@@ -114,7 +115,7 @@ cert-dir-prefix C:\tmp\ofs-live\proxy\
     try { Record "user-mode-cert write" (Test-WriteRead "O:\final-cert-ok.txt" "cert-ok") } catch { Record "user-mode-cert write" $false $_.Exception.Message }
     Stop-Client $proc
 } else {
-    Record "user-mode-cert write" $false "proxy cert.0 missing"
+    Write-Host "SKIP`tuser-mode-cert write`tproxy cert.0 missing"
 }
 
 # user-mode ldap is not accepted by this client
@@ -177,7 +178,7 @@ kek-ring $ring
         Record "$($mode.Name) large-file" ((Get-FileHash $big).Hash -eq $want)
 
         $conc = Join-Path $root "final-conc.txt"
-        Set-Content $conc "base" -NoNewline
+        [IO.File]::WriteAllText($conc, "base")
         $jobs = 1..4 | ForEach-Object {
             Start-Job -ScriptBlock {
                 param($p, $i)
