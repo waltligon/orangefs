@@ -27,6 +27,14 @@ if [ "$(uname -s)" != "Darwin" ]; then
     exit 2
 fi
 
+# A previous run can leave a loopback NFS mount whose daemon is gone.
+# mkdir and umount then wait in U state until that daemon is back.
+for mnt in /tmp/ofs-mac-mnt; do
+    if mount | grep -q " on $mnt "; then
+        umount "$mnt" 2>/dev/null || diskutil unmount force "$mnt" 2>/dev/null || true
+    fi
+done
+
 echo "== dependencies"
 if ! command -v brew >/dev/null 2>&1; then
     echo "Homebrew is required" >&2
