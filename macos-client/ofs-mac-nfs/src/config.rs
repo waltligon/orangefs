@@ -143,6 +143,11 @@ pub fn parse(text: &str) -> Result<Config, String> {
             "kek_ring" => cfg.kek_ring = Some(PathBuf::from(v)),
             "kek_file" => cfg.kek_file = Some(PathBuf::from(v)),
             "io_threads" => cfg.io_threads = v.parse().map_err(|_| format!("line {}: invalid io_threads", lineno + 1))?,
+            "security" => {
+                if !matches!(v.as_str(), "none" | "key" | "pki") {
+                    return Err(format!("line {}: security must be none, key, or pki", lineno + 1));
+                }
+            }
             // Read by ofs-mount.sh; the daemon itself does not mount.
             "mount_base" => {}
             _ => return Err(format!("line {}: unknown key '{k}'", lineno + 1)),
