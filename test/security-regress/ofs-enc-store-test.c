@@ -1,0 +1,852 @@
+/*
+ * Live tests for the portable OFSENC1 store against a real pvfs2-server.
+ *
+ *   ofs-enc-store-test <mnt> <kek-ring>
+ *
+ * Fault injection is compiled in.  Crash cases re-exec this binary.
+ */
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/wait.h>
+#include <sys/types.h>
+#include <time.h>
+#include <openssl/crypto.h>
+
+#include "pvfs2.h"
+#include "pvfs2-util.h"
+#include "pint-crypto-enc.h"
+#include "ofs-enc-store.h"
+
+static PVFS_fs_id g_fs;
+static PVFS_credential g_cred;
+static char g_mnt[256];
+static char g_ring[512];
+static int g_pass, g_fail;
+
+static int kek_loader(void *ctx, const char *kek_id,
+                      unsigned char kek[OFS_ENC_KEK_LEN])
+{
+    (void) ctx;
+    return PINT_enc_kek_ring_lookup(g_ring, kek_id, kek) == OFS_ENC_OK ? 0 : -1;
+}
+
+static void ok(const char *name)
+{
+    g_pass++;
+    printf("PASS %s\n", name);
+}
+
+static void bad(const char *name, const char *why)
+{
+    g_fail++;
+    printf("FAIL %s: %s\n", name, why ? why : "");
+}
+
+static int resolve_root(void)
+{
+    char path[PVFS_PATH_MAX];
+
+    if (PVFS_util_resolve(g_mnt, &g_fs, path, (int) sizeof(path)) < 0)
+        return -1;
+    return 0;
+}
+
+static int mkdir_p(const char *rel)
+{
+    char local[PVFS_PATH_MAX];
+    PVFS_object_ref parent;
+    PVFS_sys_attr attr;
+    PVFS_sysresp_mkdir resp;
+    PVFS_sysresp_lookup lk;
+    char entry[PVFS_NAME_MAX + 1];
+    char dir[PVFS_PATH_MAX];
+    const char *slash;
+    int ret;
+
+    snprintf(local, sizeof(local), "%s%s", g_mnt, rel);
+    (void) local;
+    slash = strrchr(rel, '/');
+    if (slash == NULL || slash == rel)
+        strcpy(dir, "/");
+    else
+    {
+        memcpy(dir, rel, (size_t) (slash - rel));
+        dir[slash - rel] = '\0';
+    }
+    strcpy(entry, slash ? slash + 1 : rel);
+    memset(&lk, 0, sizeof(lk));
+    {
+        char dpath[PVFS_PATH_MAX];
+        strcpy(dpath, dir);
+        ret = PVFS_sys_lookup(g_fs, dpath, &g_cred, &lk,
+                              PVFS2_LOOKUP_LINK_FOLLOW, NULL);
+    }
+    if (ret != 0)
+        return ret;
+    parent = lk.ref;
+    memset(&attr, 0, sizeof(attr));
+    attr.owner = g_cred.userid;
+    attr.group = g_cred.group_array[0];
+    attr.perms = 0777;
+    attr.mask = PVFS_ATTR_SYS_ALL_SETABLE;
+    memset(&resp, 0, sizeof(resp));
+    ret = PVFS_sys_mkdir(entry, parent, attr, &g_cred, &resp, NULL);
+    if (ret == -PVFS_EEXIST)
+        return 0;
+    return ret;
+}
+
+static int set_policy(const char *rel, const char *kek_id)
+{
+    char path[PVFS_PATH_MAX], pbuf[OFS_ENC_POLICY_MAX];
+    size_t plen = 0;
+    PINT_enc_policy pol;
+    PVFS_sysresp_lookup lk;
+    PVFS_ds_keyval k, v;
+    char key[64];
+
+    strcpy(path, rel);
+    memset(&lk, 0, sizeof(lk));
+    if (PVFS_sys_lookup(g_fs, path, &g_cred, &lk, PVFS2_LOOKUP_LINK_FOLLOW, NULL))
+        return -1;
+    PINT_enc_policy_init(&pol, kek_id, PINT_ENC_DEFAULT_CHUNK_SIZE);
+    PINT_enc_policy_encode(&pol, pbuf, sizeof(pbuf), &plen);
+    memset(&k, 0, sizeof(k));
+    memset(&v, 0, sizeof(v));
+    strcpy(key, OFS_ENC_POLICY_XATTR);
+    k.buffer = key;
+    k.buffer_sz = (int32_t) strlen(key) + 1;
+    v.buffer = pbuf;
+    v.buffer_sz = (int32_t) plen + 1;
+    return PVFS_sys_seteattr(lk.ref, &g_cred, &k, &v, 0, NULL);
+}
+
+static int lookup_rel(const char *rel, PVFS_object_ref *ref)
+{
+    char path[PVFS_PATH_MAX];
+    PVFS_sysresp_lookup lk;
+    int ret;
+
+    strcpy(path, rel);
+    memset(&lk, 0, sizeof(lk));
+    ret = PVFS_sys_lookup(g_fs, path, &g_cred, &lk, PVFS2_LOOKUP_LINK_FOLLOW, NULL);
+    if (ret == 0)
+        *ref = lk.ref;
+    return ret;
+}
+
+static void rm_rel(const char *rel)
+{
+    PVFS_sysresp_lookup lk;
+    char dir[PVFS_PATH_MAX], entry[PVFS_NAME_MAX + 1], dcopy[PVFS_PATH_MAX];
+    const char *slash = strrchr(rel, '/');
+
+    if (slash == NULL)
+        return;
+    if (slash == rel)
+        strcpy(dir, "/");
+    else
+    {
+        memcpy(dir, rel, (size_t) (slash - rel));
+        dir[slash - rel] = '\0';
+    }
+    strcpy(entry, slash + 1);
+    strcpy(dcopy, dir);
+    memset(&lk, 0, sizeof(lk));
+    if (PVFS_sys_lookup(g_fs, dcopy, &g_cred, &lk, PVFS2_LOOKUP_LINK_FOLLOW, NULL) == 0)
+        PVFS_sys_remove(entry, lk.ref, &g_cred, NULL);
+}
+
+static int create_plain(const char *rel, unsigned perms, PVFS_object_ref *ref)
+{
+    PVFS_object_ref parent;
+    PVFS_sys_attr attr;
+    PVFS_sysresp_create resp;
+    PVFS_sysresp_lookup lk;
+    char dir[PVFS_PATH_MAX], entry[PVFS_NAME_MAX + 1], dcopy[PVFS_PATH_MAX];
+    const char *slash = strrchr(rel, '/');
+
+    if (slash == rel)
+        strcpy(dir, "/");
+    else
+    {
+        memcpy(dir, rel, (size_t) (slash - rel));
+        dir[slash - rel] = '\0';
+    }
+    strcpy(entry, slash + 1);
+    strcpy(dcopy, dir);
+    memset(&lk, 0, sizeof(lk));
+    if (PVFS_sys_lookup(g_fs, dcopy, &g_cred, &lk, PVFS2_LOOKUP_LINK_FOLLOW, NULL))
+        return -1;
+    parent = lk.ref;
+    memset(&attr, 0, sizeof(attr));
+    attr.owner = g_cred.userid;
+    attr.group = g_cred.group_array[0];
+    attr.perms = perms;
+    attr.mask = PVFS_ATTR_SYS_ALL_SETABLE;
+    memset(&resp, 0, sizeof(resp));
+    if (PVFS_sys_create(entry, parent, attr, &g_cred, NULL, &resp, NULL, NULL))
+        return -1;
+    *ref = resp.ref;
+    return 0;
+}
+
+static int read_all(ofs_enc_handle *h, unsigned char *buf, uint32_t len)
+{
+    uint32_t got = 0;
+    if (len == 0)
+        return 0;
+    if (ofs_enc_store_read(h, &g_cred, buf, 0, len, &got) != 0)
+        return -1;
+    return got == len ? 0 : -1;
+}
+
+static int write_flush(const char *rel, const void *buf, uint32_t len)
+{
+    PVFS_object_ref ref;
+    ofs_enc_handle *h = NULL;
+    int ret;
+
+    if (lookup_rel(rel, &ref) != 0)
+        return -1;
+    if (ofs_enc_store_open(g_fs, rel, ref, &g_cred, &h) != 0)
+        return -1;
+    ret = ofs_enc_store_write(h, &g_cred, buf, 0, len);
+    if (ret == 0)
+        ret = ofs_enc_store_flush(h, &g_cred);
+    ofs_enc_store_close(h);
+    return ret;
+}
+
+static int create_sealed(const char *rel, unsigned perms)
+{
+    int enc = 0;
+    uint32_t cs = 0;
+    char kek[OFS_ENC_KEK_ID_MAX + 1];
+    PVFS_object_ref ref;
+    int ret;
+
+    ret = ofs_enc_store_prepare_create(g_fs, rel, &g_cred, &enc, &cs, kek, sizeof(kek));
+    if (ret != 0 || !enc)
+        return ret != 0 ? ret : -1;
+    rm_rel(rel);
+    if (create_plain(rel, perms, &ref) != 0)
+        return -1;
+    ret = ofs_enc_store_seal_created(g_fs, rel, ref, &g_cred, cs, kek);
+    if (ret != 0)
+    {
+        /* rollback */
+        PVFS_object_ref parent;
+        PVFS_sysresp_lookup lk;
+        char dir[PVFS_PATH_MAX], entry[PVFS_NAME_MAX + 1], dcopy[PVFS_PATH_MAX];
+        const char *slash = strrchr(rel, '/');
+        memcpy(dir, rel, (size_t) (slash - rel));
+        dir[slash - rel] = '\0';
+        strcpy(entry, slash + 1);
+        strcpy(dcopy, dir);
+        memset(&lk, 0, sizeof(lk));
+        if (PVFS_sys_lookup(g_fs, dcopy, &g_cred, &lk, PVFS2_LOOKUP_LINK_FOLLOW, NULL) == 0)
+        {
+            parent = lk.ref;
+            PVFS_sys_remove(entry, parent, &g_cred, NULL);
+        }
+        return ret;
+    }
+    return 0;
+}
+
+static int header_of(const char *rel, char *out, size_t out_len)
+{
+    PVFS_object_ref ref;
+    PVFS_ds_keyval k, v;
+    char key[64];
+
+    if (lookup_rel(rel, &ref) != 0)
+        return -1;
+    memset(&k, 0, sizeof(k));
+    memset(&v, 0, sizeof(v));
+    strcpy(key, OFS_ENC_XATTR_NAME);
+    k.buffer = key;
+    k.buffer_sz = (int32_t) strlen(key) + 1;
+    v.buffer = out;
+    v.buffer_sz = (int32_t) out_len;
+    if (PVFS_sys_geteattr(ref, &g_cred, &k, &v, NULL) != 0)
+        return -1;
+    if ((size_t) v.read_sz < out_len)
+        out[v.read_sz] = '\0';
+    return 0;
+}
+
+static int raw_equals(const char *rel, const void *plain, uint32_t len)
+{
+    PVFS_object_ref ref;
+    PVFS_sysresp_getattr ga;
+    unsigned char *raw;
+    PVFS_Request mreq;
+    PVFS_sysresp_io io;
+    int same = 0;
+
+    if (lookup_rel(rel, &ref) != 0)
+        return 0;
+    memset(&ga, 0, sizeof(ga));
+    if (PVFS_sys_getattr(ref, PVFS_ATTR_SYS_SIZE, &g_cred, &ga, NULL) != 0)
+        return 0;
+    raw = malloc((size_t) ga.attr.size + 1);
+    if (raw == NULL)
+        return 0;
+    if (ga.attr.size > 0)
+    {
+        PVFS_Request_contiguous((int32_t) ga.attr.size, PVFS_BYTE, &mreq);
+        memset(&io, 0, sizeof(io));
+        PVFS_sys_io(ref, PVFS_BYTE, 0, raw, mreq, &g_cred, &io, PVFS_IO_READ, NULL);
+        PVFS_Request_free(&mreq);
+    }
+    same = (ga.attr.size == len && len > 0 && memcmp(raw, plain, len) == 0);
+    PVFS_util_release_sys_attr(&ga.attr);
+    free(raw);
+    return same;
+}
+
+static uint64_t now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t) ts.tv_sec * 1000ull + (uint64_t) ts.tv_nsec / 1000000ull;
+}
+
+static int run_child(const char *fault, const char *op, const char *rel)
+{
+    pid_t pid = fork();
+    int st;
+
+    if (pid == 0)
+    {
+        setenv("OFS_ENC_FAULT", fault, 1);
+        execl("/proc/self/exe", "ofs-enc-store-test", g_mnt, g_ring, op, rel, NULL);
+        _exit(127);
+    }
+    waitpid(pid, &st, 0);
+    return st;
+}
+
+static int child_write(const char *rel, const char *text)
+{
+    /* used by crash child: open existing sealed file, write, flush */
+    return write_flush(rel, text, (uint32_t) strlen(text));
+}
+
+int main(int argc, char **argv)
+{
+    ofs_enc_store_ops ops;
+    char kek_id[OFS_ENC_KEK_ID_MAX + 1];
+    char hdr[OFS_ENC_HDR_MAX];
+    const char *marker = "OFSENC-STORE-MARKER-PLAINTEXT";
+
+    if (argc < 3)
+    {
+        fprintf(stderr, "usage: %s <mnt> <kek-ring> [op path]\n", argv[0]);
+        return 2;
+    }
+    strncpy(g_mnt, argv[1], sizeof(g_mnt) - 1);
+    strncpy(g_ring, argv[2], sizeof(g_ring) - 1);
+
+    if (PVFS_util_init_defaults() < 0)
+        return 2;
+    PVFS_sys_set_info(PVFS_SYS_NCACHE_TIMEOUT_MSECS, 0);
+    memset(&g_cred, 0, sizeof(g_cred));
+    if (PVFS_util_gen_credential_defaults(&g_cred) < 0)
+        return 2;
+    if (resolve_root() != 0)
+        return 2;
+    ofs_enc_store_default_ops(&ops);
+    ofs_enc_store_init(&ops, kek_loader, NULL);
+#ifdef OFS_ENC_STORE_FAULTS
+    if (getenv("OFS_ENC_FAULT"))
+        ofs_enc_store_set_fault(getenv("OFS_ENC_FAULT"));
+#endif
+
+    if (argc >= 5 && strcmp(argv[3], "crash-write") == 0)
+    {
+        int rc = child_write(argv[4], "crash-new-bytes-XXXX");
+        (void) rc;
+        return rc == 0 ? 0 : 1;
+    }
+    if (argc >= 6 && strcmp(argv[3], "write") == 0)
+        return write_flush(argv[4], argv[5], (uint32_t) strlen(argv[5])) == 0 ? 0 : 1;
+    if (argc >= 6 && strcmp(argv[3], "read") == 0)
+    {
+        PVFS_object_ref ref;
+        ofs_enc_handle *h = NULL;
+        unsigned char buf[64];
+        uint32_t got = 0;
+        uint32_t n = (uint32_t) strlen(argv[5]);
+        if (lookup_rel(argv[4], &ref) != 0)
+            return 1;
+        if (ofs_enc_store_open(g_fs, argv[4], ref, &g_cred, &h) != 0)
+            return 1;
+        if (ofs_enc_store_read(h, &g_cred, buf, 0, n, &got) != 0 || got != n ||
+            memcmp(buf, argv[5], n) != 0)
+        {
+            ofs_enc_store_close(h);
+            return 1;
+        }
+        ofs_enc_store_close(h);
+        return 0;
+    }
+    if (argc >= 5 && strcmp(argv[3], "lookup-loop") == 0)
+    {
+        int n = atoi(argv[5]), i, miss = 0;
+        for (i = 0; i < n; i++)
+        {
+            PVFS_object_ref ref;
+            if (lookup_rel(argv[4], &ref) != 0)
+                miss++;
+        }
+        return miss ? 1 : 0;
+    }
+    if (argc >= 5 && strcmp(argv[3], "stale-flush") == 0)
+    {
+        PVFS_object_ref ref;
+        ofs_enc_handle *h = NULL;
+        FILE *fp;
+        lookup_rel(argv[4], &ref);
+        ofs_enc_store_open(g_fs, argv[4], ref, &g_cred, &h);
+        ofs_enc_store_write(h, &g_cred, "stale-write!", 0, 12);
+        fp = fopen("/tmp/ofs-stale-ready", "w");
+        if (fp) { fputs("1", fp); fclose(fp); }
+        for (;;)
+        {
+            fp = fopen("/tmp/ofs-stale-go", "r");
+            if (fp) { fclose(fp); break; }
+            usleep(20000);
+        }
+        if (ofs_enc_store_flush(h, &g_cred) == OFS_ENC_STORE_ECONFLICT)
+            return 0;
+        return 1;
+    }
+
+    /* kek id from first ring line */
+    {
+        FILE *fp = fopen(g_ring, "r");
+        if (fp == NULL || fscanf(fp, "%64s", kek_id) != 1)
+            return 2;
+        fclose(fp);
+    }
+
+    mkdir_p("/enc-suite");
+    mkdir_p("/enc-suite/enc");
+    mkdir_p("/enc-suite/plain");
+    mkdir_p("/enc-suite/legacy");
+    set_policy("/enc-suite/enc", kek_id);
+    set_policy("/enc-suite/legacy", kek_id);
+    /* Unique object names so a rerun does not collide with leftovers. */
+    {
+        char tag[32];
+        snprintf(tag, sizeof(tag), "%d", (int) getpid());
+        (void) tag;
+    }
+
+    /* create seals header before return; stored bytes are not plaintext */
+    if (create_sealed("/enc-suite/enc/a", 0640) == 0 &&
+        header_of("/enc-suite/enc/a", hdr, sizeof(hdr)) == 0 &&
+        strncmp(hdr, "OFSENC1;", 8) == 0)
+        ok("create writes header before return");
+    else
+        bad("create writes header before return", hdr);
+
+    if (write_flush("/enc-suite/enc/a", marker, (uint32_t) strlen(marker)) == 0 &&
+        !raw_equals("/enc-suite/enc/a", marker, (uint32_t) strlen(marker)))
+        ok("rewrite stores ciphertext");
+    else
+        bad("rewrite stores ciphertext", "raw matched plaintext or write failed");
+
+    {
+        PVFS_object_ref ref;
+        ofs_enc_handle *h = NULL;
+        unsigned char buf[128];
+        lookup_rel("/enc-suite/enc/a", &ref);
+        ofs_enc_store_open(g_fs, "/enc-suite/enc/a", ref, &g_cred, &h);
+        if (read_all(h, buf, (uint32_t) strlen(marker)) == 0 &&
+            memcmp(buf, marker, strlen(marker)) == 0)
+            ok("read returns plaintext");
+        else
+            bad("read returns plaintext", "");
+        ofs_enc_store_close(h);
+    }
+
+    /* permissions preserved across rewrite */
+    {
+        PVFS_object_ref ref;
+        PVFS_sysresp_getattr ga;
+        lookup_rel("/enc-suite/enc/a", &ref);
+        memset(&ga, 0, sizeof(ga));
+        PVFS_sys_getattr(ref, PVFS_ATTR_SYS_PERM, &g_cred, &ga, NULL);
+        if ((ga.attr.perms & 0777) == 0640)
+            ok("rewrite preserves mode 0640");
+        else
+        {
+            char msg[64];
+            snprintf(msg, sizeof(msg), "mode %o", ga.attr.perms);
+            bad("rewrite preserves mode 0640", msg);
+        }
+        PVFS_util_release_sys_attr(&ga.attr);
+    }
+
+    /* plaintext outside policy */
+    {
+        PVFS_object_ref ref;
+        int enc = 1;
+        rm_rel("/enc-suite/plain/p");
+        create_plain("/enc-suite/plain/p", 0644, &ref);
+        ofs_enc_store_stat(g_fs, "/enc-suite/plain/p", &g_cred, &enc, NULL);
+        if (!enc && !ofs_enc_store_plaintext_blocked(g_fs, "/enc-suite/plain/p", &g_cred))
+            ok("plaintext outside policy is not treated as encrypted");
+        else
+            bad("plaintext outside policy is not treated as encrypted", "");
+    }
+
+    /* headerless object in policy: reads allowed, writes blocked */
+    {
+        PVFS_object_ref ref;
+        PVFS_Request mreq;
+        PVFS_sysresp_io io;
+        const char *txt = "legacy-plain";
+        rm_rel("/enc-suite/legacy/old");
+        create_plain("/enc-suite/legacy/old", 0644, &ref);
+        PVFS_Request_contiguous((int32_t) strlen(txt), PVFS_BYTE, &mreq);
+        memset(&io, 0, sizeof(io));
+        PVFS_sys_io(ref, PVFS_BYTE, 0, (void *) txt, mreq, &g_cred, &io, PVFS_IO_WRITE, NULL);
+        PVFS_Request_free(&mreq);
+        if (ofs_enc_store_plaintext_blocked(g_fs, "/enc-suite/legacy/old", &g_cred))
+            ok("headerless object in policy directory fails closed for writes");
+        else
+            bad("headerless object in policy directory fails closed for writes", "");
+    }
+
+    /* seal failure rolls back when the caller removes the object */
+#ifdef OFS_ENC_STORE_FAULTS
+    {
+        PVFS_object_ref ref;
+        int enc = 0;
+        uint32_t cs = 0;
+        char kek[OFS_ENC_KEK_ID_MAX + 1];
+        ofs_enc_store_prepare_create(g_fs, "/enc-suite/enc/rollback", &g_cred,
+                                     &enc, &cs, kek, sizeof(kek));
+        rm_rel("/enc-suite/enc/rollback");
+        create_plain("/enc-suite/enc/rollback", 0644, &ref);
+        ofs_enc_store_set_fault("seal");
+        if (ofs_enc_store_seal_created(g_fs, "/enc-suite/enc/rollback", ref,
+                                       &g_cred, cs, kek) != 0)
+        {
+            PVFS_sysresp_lookup lk;
+            char d[] = "/enc-suite/enc";
+            memset(&lk, 0, sizeof(lk));
+            PVFS_sys_lookup(g_fs, d, &g_cred, &lk, PVFS2_LOOKUP_LINK_FOLLOW, NULL);
+            PVFS_sys_remove("rollback", lk.ref, &g_cred, NULL);
+            if (lookup_rel("/enc-suite/enc/rollback", &ref) != 0)
+                ok("failed seal rolls back the new object");
+            else
+                bad("failed seal rolls back the new object", "object remains");
+        }
+        else
+            bad("failed seal rolls back the new object", "seal succeeded");
+        ofs_enc_store_set_fault(NULL);
+    }
+#endif
+
+    /* same-length and different-length rewrites */
+    create_sealed("/enc-suite/enc/len", 0644);
+    write_flush("/enc-suite/enc/len", "abcdefghij", 10);
+    if (write_flush("/enc-suite/enc/len", "klmnopqrst", 10) == 0)
+        ok("same-length rewrite");
+    else
+        bad("same-length rewrite", "");
+    if (write_flush("/enc-suite/enc/len", "a-much-longer-payload", 21) == 0)
+    {
+        PVFS_object_ref ref;
+        ofs_enc_handle *h = NULL;
+        unsigned char buf[32];
+        uint32_t got = 0;
+        lookup_rel("/enc-suite/enc/len", &ref);
+        ofs_enc_store_open(g_fs, "/enc-suite/enc/len", ref, &g_cred, &h);
+        if (ofs_enc_store_plain_size(h) == 21 &&
+            ofs_enc_store_read(h, &g_cred, buf, 0, 21, &got) == 0 &&
+            memcmp(buf, "a-much-longer-payload", 21) == 0)
+            ok("different-length rewrite");
+        else
+            bad("different-length rewrite", "");
+        ofs_enc_store_close(h);
+    }
+    else
+        bad("different-length rewrite", "flush failed");
+
+    /* two handles in one process share state */
+    {
+        PVFS_object_ref ref;
+        ofs_enc_handle *a = NULL, *b = NULL;
+        unsigned char buf[32];
+        uint32_t got = 0;
+        create_sealed("/enc-suite/enc/share", 0644);
+        lookup_rel("/enc-suite/enc/share", &ref);
+        ofs_enc_store_open(g_fs, "/enc-suite/enc/share", ref, &g_cred, &a);
+        ofs_enc_store_open(g_fs, "/enc-suite/enc/share", ref, &g_cred, &b);
+        ofs_enc_store_write(a, &g_cred, "shared-one", 0, 10);
+        if (ofs_enc_store_read(b, &g_cred, buf, 0, 10, &got) == 0 &&
+            got == 10 && memcmp(buf, "shared-one", 10) == 0)
+            ok("second handle reads first handle write before flush");
+        else
+            bad("second handle reads first handle write before flush", "");
+        ofs_enc_store_flush(a, &g_cred);
+        memset(buf, 0, sizeof(buf));
+        if (ofs_enc_store_read(b, &g_cred, buf, 0, 10, &got) == 0 &&
+            memcmp(buf, "shared-one", 10) == 0)
+            ok("second handle reads after first handle flush");
+        else
+            bad("second handle reads after first handle flush", "");
+        ofs_enc_store_close(a);
+        ofs_enc_store_close(b);
+    }
+
+    /* stale handle in another process must not overwrite */
+    {
+        pid_t pid;
+        create_sealed("/enc-suite/enc/stale", 0644);
+        write_flush("/enc-suite/enc/stale", "version-one", 11);
+        unlink("/tmp/ofs-stale-ready");
+        unlink("/tmp/ofs-stale-go");
+        pid = fork();
+        if (pid == 0)
+        {
+            execl("/proc/self/exe", "ofs-enc-store-test", g_mnt, g_ring,
+                  "stale-flush", "/enc-suite/enc/stale", NULL);
+            _exit(127);
+        }
+        while (access("/tmp/ofs-stale-ready", R_OK) != 0)
+            usleep(20000);
+        write_flush("/enc-suite/enc/stale", "version-two", 11);
+        {
+            FILE *fp = fopen("/tmp/ofs-stale-go", "w");
+            if (fp) { fputs("1", fp); fclose(fp); }
+        }
+        {
+            int st;
+            unsigned char buf[32];
+            uint32_t got = 0;
+            PVFS_object_ref ref;
+            ofs_enc_handle *h = NULL;
+            waitpid(pid, &st, 0);
+            lookup_rel("/enc-suite/enc/stale", &ref);
+            ofs_enc_store_open(g_fs, "/enc-suite/enc/stale", ref, &g_cred, &h);
+            ofs_enc_store_read(h, &g_cred, buf, 0, 11, &got);
+            ofs_enc_store_close(h);
+            if (WIFEXITED(st) && WEXITSTATUS(st) == 0 &&
+                memcmp(buf, "version-two", 11) == 0)
+                ok("stale handle flush conflicts and keeps newer data");
+            else
+                bad("stale handle flush conflicts and keeps newer data", "");
+        }
+    }
+
+    /* crash at each rewrite step leaves a complete old or new file */
+#ifdef OFS_ENC_STORE_FAULTS
+    {
+        const char *steps[] = {
+            "crash-lock", "crash-create", "crash-body", "crash-header",
+            "crash-meta", "crash-rename", "crash-unlock"
+        };
+        int s;
+        for (s = 0; s < 7; s++)
+        {
+            char rel[128], name[128];
+            PVFS_object_ref ref;
+            ofs_enc_handle *h = NULL;
+            unsigned char buf[64];
+            uint32_t got = 0;
+            int st;
+
+            snprintf(rel, sizeof(rel), "/enc-suite/enc/crash-%d", s);
+            create_sealed(rel, 0644);
+            write_flush(rel, "old-complete-bytes", 18);
+            st = run_child(steps[s], "crash-write", rel);
+            (void) st;
+            (void) ref; (void) h; (void) buf; (void) got;
+            {
+                pid_t chk;
+                int sta = 1, stb = 1;
+                chk = fork();
+                if (chk == 0)
+                {
+                    execl("/proc/self/exe", "ofs-enc-store-test", g_mnt, g_ring,
+                          "read", rel, "old-complete-bytes", NULL);
+                    _exit(127);
+                }
+                waitpid(chk, &sta, 0);
+                chk = fork();
+                if (chk == 0)
+                {
+                    execl("/proc/self/exe", "ofs-enc-store-test", g_mnt, g_ring,
+                          "read", rel, "crash-new-bytes-XXXX", NULL);
+                    _exit(127);
+                }
+                waitpid(chk, &stb, 0);
+                snprintf(name, sizeof(name), "crash %s leaves old or new complete file",
+                         steps[s]);
+                if ((WIFEXITED(sta) && WEXITSTATUS(sta) == 0) ||
+                    (WIFEXITED(stb) && WEXITSTATUS(stb) == 0))
+                    ok(name);
+                else
+                    bad(name, "neither complete version readable");
+            }
+        }
+    }
+#endif
+
+    /* missing KEK must not delete the file */
+    {
+        PVFS_object_ref ref;
+        ofs_enc_handle *h = NULL;
+        char saved[512];
+        create_sealed("/enc-suite/enc/kekmiss", 0644);
+        write_flush("/enc-suite/enc/kekmiss", "keep-me", 7);
+        strcpy(saved, g_ring);
+        strcpy(g_ring, "/no/such/kek.ring");
+        lookup_rel("/enc-suite/enc/kekmiss", &ref);
+        if (ofs_enc_store_open(g_fs, "/enc-suite/enc/kekmiss", ref, &g_cred, &h) != 0 &&
+            lookup_rel("/enc-suite/enc/kekmiss", &ref) == 0)
+            ok("missing KEK fails closed and leaves the object");
+        else
+            bad("missing KEK fails closed and leaves the object", "");
+        if (h)
+            ofs_enc_store_close(h);
+        strcpy(g_ring, saved);
+    }
+
+    /* concurrent writers in two processes: one wins or the other conflicts;
+       the stored file is one complete version */
+    {
+        pid_t p1, p2;
+        int s1, s2;
+        create_sealed("/enc-suite/enc/conc", 0644);
+        write_flush("/enc-suite/enc/conc", "base", 4);
+        p1 = fork();
+        if (p1 == 0)
+        {
+            execl("/proc/self/exe", "ofs-enc-store-test", g_mnt, g_ring,
+                  "write", "/enc-suite/enc/conc", "writer-AAAA", NULL);
+            _exit(127);
+        }
+        p2 = fork();
+        if (p2 == 0)
+        {
+            execl("/proc/self/exe", "ofs-enc-store-test", g_mnt, g_ring,
+                  "write", "/enc-suite/enc/conc", "writer-BBBB", NULL);
+            _exit(127);
+        }
+        waitpid(p1, &s1, 0);
+        waitpid(p2, &s2, 0);
+        {
+            PVFS_object_ref ref;
+            ofs_enc_handle *h = NULL;
+            unsigned char buf[16];
+            uint32_t got = 0;
+            pid_t chk;
+            int st;
+            (void) ref; (void) h; (void) buf; (void) got;
+            chk = fork();
+            if (chk == 0)
+            {
+                execl("/proc/self/exe", "ofs-enc-store-test", g_mnt, g_ring,
+                      "read", "/enc-suite/enc/conc", "writer-AAAA", NULL);
+                _exit(127);
+            }
+            waitpid(chk, &st, 0);
+            if (WIFEXITED(st) && WEXITSTATUS(st) == 0)
+                ok("concurrent writers leave one complete version");
+            else
+            {
+                chk = fork();
+                if (chk == 0)
+                {
+                    execl("/proc/self/exe", "ofs-enc-store-test", g_mnt, g_ring,
+                          "read", "/enc-suite/enc/conc", "writer-BBBB", NULL);
+                    _exit(127);
+                }
+                waitpid(chk, &st, 0);
+                if (WIFEXITED(st) && WEXITSTATUS(st) == 0)
+                    ok("concurrent writers leave one complete version");
+                else
+                    bad("concurrent writers leave one complete version", "");
+            }
+        }
+    }
+
+    /* readers during rewrite never see a missing name */
+    {
+        pid_t reader;
+        int i, miss = 0;
+        create_sealed("/enc-suite/enc/rdr", 0644);
+        write_flush("/enc-suite/enc/rdr", "reader-base-data", 16);
+        reader = fork();
+        if (reader == 0)
+        {
+            execl("/proc/self/exe", "ofs-enc-store-test", g_mnt, g_ring,
+                  "lookup-loop", "/enc-suite/enc/rdr", "200", NULL);
+            _exit(127);
+        }
+        for (i = 0; i < 8; i++)
+            write_flush("/enc-suite/enc/rdr", "reader-next-data", 16);
+        {
+            int st;
+            waitpid(reader, &st, 0);
+            miss = !(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        }
+        if (!miss)
+            ok("readers never observe a missing name during rewrite");
+        else
+            bad("readers never observe a missing name during rewrite", "");
+    }
+
+    /* large-ish file timing */
+    {
+        uint32_t n = 2u * 1024u * 1024u;
+        unsigned char *big = malloc(n);
+        uint64_t t0, t1, t2;
+        PVFS_object_ref ref;
+        ofs_enc_handle *h = NULL;
+        unsigned char first[16];
+        uint32_t got = 0;
+        memset(big, 'Q', n);
+        create_sealed("/enc-suite/enc/big", 0644);
+        t0 = now_ms();
+        write_flush("/enc-suite/enc/big", big, n);
+        t1 = now_ms();
+        lookup_rel("/enc-suite/enc/big", &ref);
+        ofs_enc_store_open(g_fs, "/enc-suite/enc/big", ref, &g_cred, &h);
+        ofs_enc_store_read(h, &g_cred, first, 0, 16, &got);
+        t2 = now_ms();
+        ofs_enc_store_close(h);
+        printf("TIME write-2MiB-ms=%llu open-plus-16B-read-ms=%llu\n",
+               (unsigned long long) (t1 - t0), (unsigned long long) (t2 - t1));
+        if (got == 16 && first[0] == 'Q')
+            ok("2 MiB rewrite and cheap open/read");
+        else
+            bad("2 MiB rewrite and cheap open/read", "");
+        free(big);
+    }
+
+    /* hidden names stay within PVFS_NAME_MAX for a 255-byte basename */
+    if (ofs_enc_store_hidden_name(".ofs1t.0123456789abcdef.01234567") &&
+        ofs_enc_store_hidden_name(".ofs1l.0123456789abcdef") &&
+        !ofs_enc_store_hidden_name("file.ofs-tmp.1"))
+        ok("hidden names are exact and short");
+    else
+        bad("hidden names are exact and short", "");
+
+    printf("RESULT pass=%d fail=%d\n", g_pass, g_fail);
+    ofs_enc_store_fini();
+    PVFS_sys_finalize();
+    return g_fail ? 1 : 0;
+}

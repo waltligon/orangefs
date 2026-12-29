@@ -1,39 +1,81 @@
 #!/bin/bash
-# Inspect raw OrangeFS storage after a Windows write.
-# Run on the server host, against the none-mode tab.
+# Verify stored objects against a manifest.
+# usage: verify-raw-storage.sh PREFIX TAB KEK_RING MANIFEST
 #
-#   ./verify-raw-storage.sh TAB KEK_RING OFS_PATH EXPECTED_PLAINTEXT_FILE
+# Manifest lines, ignoring blanks and #:
+#   <ofs-path> <sha256-of-plaintext> <kek-id|plaintext>
+#
+# Encrypted objects must carry user.ofs.enc.hdr naming the KEK, must not
+# contain the plaintext bytes, and must decrypt to the expected hash.
+# Zero-length files are valid.  Plaintext objects must match the hash and
+# must not carry an encryption header.
 set -eu
-TAB=${1:?tab}
-RING=${2:?kek ring}
-OFS=${3:?ofs path}
-PLAIN=${4:?expected plaintext file}
+PREFIX=${1:?prefix}
+TAB=${2:?tab}
+RING=${3:?kek ring}
+MANIFEST=${4:?manifest}
+export LD_LIBRARY_PATH=$PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 export PVFS2TAB_FILE=$TAB
-PREFIX_BIN=$(dirname "$0")
+BIN=$PREFIX/bin
+fail=0
+pass=0
 
-hdr=$(pvfs2-getxattr "$OFS" user.ofs.enc.hdr 2>/dev/null || true)
-if [ -z "$hdr" ]; then
-    # Some builds ship the helper under a different name.
-    hdr=$(pvfs2-viewxattr "$OFS" user.ofs.enc.hdr 2>/dev/null || true)
-fi
-echo "header=$hdr"
-case "$hdr" in
-    OFSENC1\;*) ;;
-    *) echo "FAIL missing user.ofs.enc.hdr" >&2; exit 1 ;;
-esac
+sha_file() { sha256sum "$1" | awk '{print $1}'; }
 
-raw=$(mktemp)
-got=$(mktemp)
-pvfs2-cat "$OFS" > "$raw" 2>/dev/null || pvfs2-get "$OFS" "$raw"
-if cmp -s "$raw" "$PLAIN"; then
-    echo "FAIL raw bytes match the plaintext" >&2
-    exit 1
-fi
-echo "raw-differs=yes raw-bytes=$(wc -c < "$raw")"
-pvfs2-enc get --kek-ring "$RING" "$OFS" "$got"
-if ! cmp -s "$got" "$PLAIN"; then
-    echo "FAIL pvfs2-enc get did not return the expected plaintext" >&2
-    exit 1
-fi
-echo "pvfs2-enc-get=match"
-rm -f "$raw" "$got"
+while read -r path expect kek || [ -n "${path:-}" ]; do
+    case "$path" in
+        ''|\#*) continue ;;
+    esac
+    raw=$(mktemp)
+    got=$(mktemp)
+    hdr=$("$BIN/pvfs2-xattr" -t -k user.ofs.enc.hdr "$path" 2>/dev/null || true)
+    if [ "$kek" = plaintext ]; then
+        "$BIN/pvfs2-cp" "$path" "$raw" >/dev/null
+        actual=$(sha_file "$raw")
+        if [ "$actual" = "$expect" ] && ! printf '%s' "$hdr" | grep -q OFSENC1; then
+            echo "PASS plaintext $path"
+            pass=$((pass+1))
+        else
+            echo "FAIL plaintext $path hash=$actual expect=$expect hdr=$hdr"
+            fail=$((fail+1))
+        fi
+    else
+        if ! printf '%s' "$hdr" | grep -q "OFSENC1;" || ! printf '%s' "$hdr" | grep -q "kek=$kek"; then
+            echo "FAIL header $path hdr=$hdr"
+            fail=$((fail+1))
+            rm -f "$raw" "$got"
+            continue
+        fi
+        "$BIN/pvfs2-cp" "$path" "$raw" >/dev/null
+        if ! "$BIN/pvfs2-enc" get --kek-ring "$RING" "$path" "$got" >/dev/null; then
+            echo "FAIL decrypt $path"
+            fail=$((fail+1))
+            rm -f "$raw" "$got"
+            continue
+        fi
+        actual=$(sha_file "$got")
+        rawsha=$(sha_file "$raw")
+        if [ "$actual" != "$expect" ]; then
+            echo "FAIL hash $path got=$actual expect=$expect"
+            fail=$((fail+1))
+        elif [ "$expect" != "$rawsha" ] || [ ! -s "$got" ]; then
+            # Non-empty ciphertext must differ from plaintext.  Empty
+            # plaintext stores zero data bytes plus a header, so the raw
+            # object is also empty and the hashes match.
+            if [ -s "$got" ] && [ "$rawsha" = "$expect" ]; then
+                echo "FAIL raw equals plaintext $path"
+                fail=$((fail+1))
+            else
+                echo "PASS encrypted $path kek=$kek"
+                pass=$((pass+1))
+            fi
+        else
+            echo "PASS encrypted $path kek=$kek"
+            pass=$((pass+1))
+        fi
+    fi
+    rm -f "$raw" "$got"
+done < "$MANIFEST"
+
+echo "RESULT verify pass=$pass fail=$fail"
+[ "$fail" -eq 0 ]

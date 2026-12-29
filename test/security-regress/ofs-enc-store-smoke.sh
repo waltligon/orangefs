@@ -1,0 +1,52 @@
+#!/bin/bash
+# Live OFSENC1 store tests against a running server.
+# usage: ofs-enc-store-smoke.sh <install-prefix> <mnt-prefix> <tab> <kek-ring>
+set -eu
+INST=${1:?prefix}
+MNT=${2:?mnt prefix}
+TAB=${3:?tab}
+RING=${4:?kek ring}
+ROOT=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
+BINDIR=$INST/bin
+LIBDIR=$INST/lib
+export LD_LIBRARY_PATH=$LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+export PVFS2TAB_FILE=$TAB
+CC=${CC:-gcc}
+TEST=/tmp/ofs-enc-store-test.$$
+
+$CC -std=gnu99 -O2 -Wall -DOFS_ENC_STORE_FAULTS \
+  -I"$INST/include" -I"$ROOT/include" -I"$ROOT/src/common/misc" \
+  -I"$ROOT/src/common/security" -I"$ROOT/src/client/enc" -I"$ROOT" \
+  "$ROOT/test/security-regress/ofs-enc-store-test.c" \
+  "$ROOT/src/client/enc/ofs-enc-store.c" \
+  -o "$TEST" -L"$LIBDIR" -lpvfs2 -lcrypto -lpthread
+
+"$TEST" "$MNT" "$RING"
+rc=$?
+
+# Independent verification of one rewritten object.
+OBJ=$MNT/enc-suite/enc/a
+HDR=$("$BINDIR/pvfs2-xattr" -t -k user.ofs.enc.hdr "$OBJ" 2>/dev/null || true)
+echo "verify-header=$HDR"
+case "$HDR" in
+  *OFSENC1\;*) echo "verify-xattr=ok" ;;
+  *) echo "FAIL verify xattr header" >&2; rc=1 ;;
+esac
+RAW=$(mktemp)
+PLAIN=$(mktemp)
+"$BINDIR/pvfs2-cp" "$OBJ" "$RAW" >/dev/null
+if grep -qa 'OFSENC-STORE-MARKER-PLAINTEXT' "$RAW"; then
+  echo "FAIL plaintext marker present in raw object" >&2
+  rc=1
+else
+  echo "verify-raw-ciphertext=ok"
+fi
+"$BINDIR/pvfs2-enc" get --kek-ring "$RING" "$OBJ" "$PLAIN" >/dev/null
+if [ "$(cat "$PLAIN")" = "OFSENC-STORE-MARKER-PLAINTEXT" ]; then
+  echo "verify-pvfs2-enc-get=ok"
+else
+  echo "FAIL pvfs2-enc get mismatch" >&2
+  rc=1
+fi
+rm -f "$RAW" "$PLAIN" "$TEST"
+exit $rc

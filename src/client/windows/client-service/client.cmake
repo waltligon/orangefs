@@ -240,12 +240,14 @@ endif()
 set(CS_STRICT winfsp-interface.c fs.c config.c service-main.c cred.c)
 add_executable(orangefs-client-winfsp
     ${CS_STRICT} cert.c io-cache.c user-cache.c winfsp-enc.c
+    ${OFS_TOP}/src/client/enc/ofs-enc-store.c
     openssl-applink.c ${CS_RES})
 if (MSG_DIR)
     target_include_directories(orangefs-client-winfsp BEFORE PRIVATE ${MSG_DIR})
 endif()
 target_include_directories(orangefs-client-winfsp PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR} ${OFS_PVFS_INCLUDES}
+    ${OFS_TOP}/src/client/enc
     ${OPENSSL_INCLUDE_DIR} "${WINFSP_ROOT}/inc")
 target_compile_definitions(orangefs-client-winfsp PRIVATE
     ${OFS_PVFS_DEFINES} ORANGEFS_WINFSP __PVFS2_CLIENT__)

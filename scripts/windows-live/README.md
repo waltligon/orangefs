@@ -1,35 +1,93 @@
 # Windows live checks
 
-These scripts stand up the none, key, and PKI test servers and run the
-checks that still need a stable LAN. They do not use a tunnel.
+These scripts build the three compile-time security modes, stand up the
+none, key and PKI test servers, and run the checks that still need a
+stable LAN. They do not use a tunnel.
+
+## Build
+
+Security mode is fixed at configure time, so each mode needs its own
+prefix:
+
+    bash scripts/windows-live/build-modes.sh /path/to/orangefs /var/tmp/ofs-modes
+
+That writes `/var/tmp/ofs-modes/inst-none`, `inst-key` and `inst-pki`.
 
 ## Linux servers
 
-Build OrangeFS with key and PKI security enabled, then:
+    bash scripts/windows-live/start-test-servers.sh /var/tmp/ofs-live 192.168.1.10 3335 C:WINDOWS-HOSTNAME docker
 
-    bash scripts/windows-live/start-test-servers.sh /opt/orangefs /var/tmp/ofs-live C:WINDOWS-HOSTNAME 192.168.1.10 Docker
+`SERVER_ADDR` is the address Windows uses to reach this host, not
+`127.0.0.1`. `BASE_PORT` defaults to 3335. Additional arguments are
+Windows user names; the default is `docker`. Certificates are also
+written for `SYSTEM` and `ofs-admin`.
 
-`C:WINDOWS-HOSTNAME` is case-sensitive and must equal `C:` followed by
-the Windows `gethostname()` output. The fourth argument is the address
-Windows uses to reach this host. The script writes throwaway keys under
-`/var/tmp/ofs-live/client-secrets`, including two KEKs. `enc-a` uses the
-first KEK and `enc-b` uses the second. The key-mode trust store includes
-both the Windows issuer and `C:` plus this Linux host's `hostname`.
-The servers listen on 3335 (none), 3336 (key), and 3337 (PKI).
+The script writes throwaway keys under the work directory, including two
+KEKs. `enc-a` uses the first KEK and `enc-b` uses the second. Each mode
+is seeded with the mixed tree, Linux-written sample files, a zero-length
+encrypted file, and a damaged policy directory.
 
-PKI with `user-mode server` needs a server built with
-`--enable-security=cert`. The server checks the user certificate against
-`TrustStore`/`CAFile` and signs with `ServerKey`. LDAP is not required
-for `user-mode server`. The WinFsp client does not implement
-`user-mode ldap`.
+Key mode uses `CryptoProfile modern` and `LegacyCryptoCompat no`.
 
-After a Windows write, check raw storage on the server:
+PKI maps the certificate CN through LDAP. The script starts a throwaway
+user-space slapd on `127.0.0.1:3389` with anonymous bind, base
+`ou=people,dc=ofs,dc=test`, naming attribute `cn`, and
+`uidNumber`/`gidNumber`. The first Windows user CN maps to uid 1001.
+`AdminIssuers` is
+`/O=OrangeFS-WinFsp/CN=SYSTEM,/O=OrangeFS-WinFsp/CN=ofs-admin`.
+If slapd is missing, the script stops unless `OFS_PKI_LDAP_FALLBACK=1`.
 
-    bash scripts/windows-live/verify-raw-storage.sh /var/tmp/ofs-live/none/tab \
-      /var/tmp/ofs-live/client-secrets/enc/kek.ring /mixed/enc-a/file.bin /tmp/expected.bin
+Generated Windows configuration:
 
+    mount O: tcp://SERVER:3335/orangefs
+    user-mode list
+    security-mode none
+    kek-ring C:\ofs-live\client-secrets\enc\kek.ring
 
-Stop them by killing the pid files under `/var/tmp/ofs-live/*/server.pid`.
+    mount P: tcp://SERVER:3336/orangefs
+    user-mode list
+    security-mode key
+    key-file C:\ofs-live\client-secrets\key\alg\ed25519.pem
+    signing-alg ed25519
+    security-timeout 3600
+    kek-ring C:\ofs-live\client-secrets\enc\kek.ring
+
+    mount Q: tcp://SERVER:3337/orangefs
+    user-mode server
+    security-mode pki
+    security-timeout 3600
+    ca-file C:\ofs-live\client-secrets\pki\ca.pem
+    cert-dir-prefix C:\ofs-live\client-secrets\pki\%USERNAME%.pem
+    key-file C:\ofs-live\client-secrets\pki\%USERNAME%.key
+    kek-ring C:\ofs-live\client-secrets\enc\kek.ring
+
+The exact lines, including the address and port used for that run, are
+written to `$WORKDIR/cfg/windows-none.cfg`, `windows-key.cfg` and
+`windows-pki.cfg`.
+
+Stop the servers and slapd with:
+
+    bash scripts/windows-live/stop-test-servers.sh /var/tmp/ofs-live
+
+## Verify raw storage
+
+After a Windows write, `run-enc-checks.ps1` writes a manifest of
+`path`, SHA-256 of the plaintext, and KEK id or `plaintext`. On the
+server:
+
+    bash scripts/windows-live/verify-raw-storage.sh \
+      /var/tmp/ofs-modes/inst-none \
+      /var/tmp/ofs-live/none/tab \
+      /var/tmp/ofs-live/client-secrets/enc/kek.ring \
+      /path/to/manifest.txt
+
+Paths in the manifest are OrangeFS paths under the tab mount prefix,
+for example `/mnt/ofs-live-none/mixed/enc-a/file.bin` when the tab
+mount point is `/mnt/ofs-live-none`. Zero-length files are accepted.
+
+## Linux encryption suite
+
+    bash scripts/windows-live/run-linux-enc-suite.sh /var/tmp/ofs-live
 
 ## Windows checks
 
@@ -39,7 +97,7 @@ Stop them by killing the pid files under `/var/tmp/ofs-live/*/server.pid`.
       -PkiDir C:\ofs-live\client-secrets\pki `
       -ServerHost 192.168.1.10
 
-Add `-IncludeService` from an elevated shell to repeat the service
-start and stop cycles. The script runs three console stop cycles under
-load in each security mode, then `run-final-matrix.ps1` and
-`run-move-boundary.ps1`.
+`run-enc-checks.ps1` covers WriteAllBytes, WriteAllText, CreateNew with
+Flush, cmd copy, zero-length files, overwrite, append, robocopy /MOV
+across a policy boundary, and a process kill during rewrites. It writes
+the manifest used by `verify-raw-storage.sh`.

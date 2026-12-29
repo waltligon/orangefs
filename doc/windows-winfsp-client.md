@@ -131,16 +131,26 @@ change of a headerless plaintext object in a policy directory fails
 closed and does not convert that object. Reads of plaintext that another
 client already stored may continue.
 
-A flush creates a new object in the same directory, encrypts the cached
-plaintext under a fresh data key bound to that new object's handle, and
-checks every chunk. It then renames the current name to a hidden backup
-and renames the new object onto the original name. The flushing handle
-switches to the new object. Readers see either the previous complete
-object or the new complete object. Recovery accepts a sibling only after
-GCM authentication, not from the stored size alone. Hidden names contain
-`.ofs-tmp.`, `.ofs-bak.`, or `.ofs-lock.`. `OFS_ENC_FAULT` names one
-step and makes that step fail; a value that starts with `crash-` stops
-the process at that step.
+Storage and rewrite live in `src/client/enc/ofs-enc-store.c`, which the
+Linux test suite and the WinFsp client share. A flush takes a sibling
+lock, writes a new object in the same directory under a fresh data key
+bound to that object's handle, copies mode and other xattrs, and
+publishes with one `PVFS_sys_rename` onto the existing name. When the
+destination exists, OrangeFS replaces that directory entry and returns
+the old handle; concurrent lookups of the name do not see `ENOENT`.
+A crash leaves the old complete object or the new complete object.
+Hidden names are `.ofs1l.<hash>` for the lock and
+`.ofs1t.<hash>.<nonce>` for a staged object. Fault injection is compiled
+only when `OFS_ENC_STORE_FAULTS` is defined.
+
+`Flush` returns a rewrite failure to the caller. WinFsp `Cleanup` cannot
+return a status, so a failure that happens only on close is logged and
+the stored object stays at the previous complete version. Applications
+that need the error must call `FlushFileBuffers`.
+
+A rewrite keeps the original mode. Ownership is copied when the server
+allows the writer to set it; otherwise the new object stays owned by
+the writer. Other xattrs are copied. The encryption header is replaced.
 
 An encrypted file is held in memory while it is written. The limit is
 256 MiB of plaintext per open file. A larger write fails with an out of

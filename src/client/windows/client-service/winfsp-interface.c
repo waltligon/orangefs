@@ -1099,6 +1099,7 @@ static NTSTATUS ofs_Rename(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext,
     /* WinFsp serializes rename against other operations on the volume */
     strncpy(f->fs_path, new_path, PVFS_PATH_MAX - 1);
     f->fs_path[PVFS_PATH_MAX - 1] = '\0';
+    ofs_enc_set_path(&f->enc, f->fs_path);
     return STATUS_SUCCESS;
 }
 

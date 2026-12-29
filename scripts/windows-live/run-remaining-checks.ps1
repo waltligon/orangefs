@@ -134,6 +134,11 @@ if ($IncludeService) {
     }
 }
 
+& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "run-enc-checks.ps1") `
+    -Root "O:\mixed" -Manifest (Join-Path $WorkDir "manifest-none.txt") `
+    -KekFile (Join-Path $SecretRoot "enc\kek.id")
+Record "enc checks none" ($LASTEXITCODE -eq 0) "exit=$LASTEXITCODE"
+
 & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "run-final-matrix.ps1") `
     -ClientExe $ClientExe -SecretRoot $SecretRoot -WorkDir (Join-Path $WorkDir "matrix") `
     -NoneUri $noneUri -KeyUri $keyUri -PkiUri $pkiUri -PkiDir $PkiDir
