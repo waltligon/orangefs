@@ -25,6 +25,8 @@ if [ -x /opt/ofs-pki/sbin/pvfs2-server ]; then
   run "pki revocation live" "$HERE/tests/pki-revoke-live.sh" /opt/ofs-pki 3434 3435
   cargo build --workspace --exclude ofs-panel
   run "linux e2e" "$HERE/tests/e2e-linux.sh"
+  run "sidecar revocation e2e" "$HERE/tests/e2e-sidecar.sh"
+  run "panel agent socket" "$HERE/tests/panel-agent.sh"
 else
   echo "skip live OrangeFS tests: /opt/ofs-pki is not installed"
 fi

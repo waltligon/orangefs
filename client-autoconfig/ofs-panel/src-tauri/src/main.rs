@@ -13,7 +13,16 @@ fn agent_rpc(method: String, params: Option<Value>) -> Result<Value, String> {
         "method": method,
         "params": params.unwrap_or(json!({}))
     });
-    let resp = ofs_agent::rpc::handle(&req);
+    let endpoint = std::env::var("ORANGEFS_AGENT_SOCKET").unwrap_or_else(|_| {
+        ofs_agent::join::state_dir()
+            .join("agent.sock")
+            .display()
+            .to_string()
+    });
+    let resp = match ofs_agent::ipc::client_call(&endpoint, &req) {
+        Ok(v) => v,
+        Err(_) => ofs_agent::rpc::handle(&req),
+    };
     if let Some(err) = resp.get("error") {
         return Err(err
             .get("message")

@@ -13,8 +13,10 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -23,6 +25,8 @@ pub struct AppState {
     pub ca: Arc<Ca>,
     pub audit: Arc<Mutex<AuditLog>>,
     pub www: PathBuf,
+    pub seen_jti: Arc<Mutex<HashMap<String, Instant>>>,
+    pub rate: Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -148,6 +152,8 @@ fn enroll_inner(st: &AppState, headers: &HeaderMap, body: EnrollBody, renew: boo
         };
         verify_dpop(&proof, "POST", &alt, &token, now)
     })?;
+    remember_jti(st, &proof)?;
+    rate_limit(st, &access.sub)?;
 
     if body.profile_id != st.cfg.profile_id {
         anyhow::bail!("profile_id mismatch");
@@ -218,6 +224,43 @@ fn enroll_inner(st: &AppState, headers: &HeaderMap, body: EnrollBody, renew: boo
         "kid": kid,
         "cert_exp": exp
     }))
+}
+
+fn remember_jti(st: &AppState, proof: &str) -> Result<()> {
+    let parts: Vec<&str> = proof.split('.').collect();
+    if parts.len() != 3 {
+        anyhow::bail!("DPoP proof is malformed");
+    }
+    let payload: Value = serde_json::from_slice(
+        &ofs_profile::b64::decode(parts[1]).map_err(|e| anyhow::anyhow!("{e}"))?,
+    )?;
+    let jti = payload
+        .get("jti")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("DPoP proof missing jti"))?
+        .to_string();
+    let mut seen = st.seen_jti.lock().unwrap();
+    let now = Instant::now();
+    seen.retain(|_, t| now.duration_since(*t) < Duration::from_secs(600));
+    if seen.contains_key(&jti) {
+        anyhow::bail!("DPoP jti replay");
+    }
+    seen.insert(jti, now);
+    Ok(())
+}
+
+fn rate_limit(st: &AppState, sub: &str) -> Result<()> {
+    let mut rate = st.rate.lock().unwrap();
+    let q = rate.entry(sub.to_string()).or_default();
+    let now = Instant::now();
+    while q.front().is_some_and(|t| now.duration_since(*t) > Duration::from_secs(60)) {
+        q.pop_front();
+    }
+    if q.len() >= 20 {
+        anyhow::bail!("enrollment rate limit exceeded");
+    }
+    q.push_back(now);
+    Ok(())
 }
 
 fn write_kid_map(cfg: &EnrollConfig, store: &Store) -> Result<()> {

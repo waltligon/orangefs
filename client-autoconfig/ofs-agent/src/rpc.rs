@@ -122,37 +122,10 @@ pub fn serve_stdio() -> Result<()> {
 
 #[cfg(unix)]
 pub fn serve_unix(path: &std::path::Path) -> Result<()> {
-    use std::os::unix::net::UnixListener;
-    if path.exists() {
-        std::fs::remove_file(path)?;
-    }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let listener = UnixListener::bind(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
-    }
-    for stream in listener.incoming() {
-        let stream = stream?;
-        let mut reader = BufReader::new(stream.try_clone()?);
-        let mut writer = stream;
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
-            continue;
-        }
-        let req: Value = serde_json::from_str(&line)?;
-        let resp = handle(&req);
-        writeln!(writer, "{}", serde_json::to_string(&resp)?)?;
-    }
-    Ok(())
+    crate::ipc::serve_unix(path)
 }
 
 #[cfg(windows)]
 pub fn serve_pipe() -> Result<()> {
-    // Named pipe \\.\pipe\orangefs-agent. A full Win32 implementation is
-    // registered by the installer; this process also accepts stdio JSON-RPC.
-    serve_stdio()
+    crate::ipc::serve_pipe()
 }

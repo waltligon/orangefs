@@ -32,6 +32,7 @@ refresh tokens, and RFC 8693 token exchange.
 ```
 ./scripts/build.sh
 ./scripts/test.sh
+./scripts/lab-up.sh /tmp/ofs-lab
 ```
 
 Windows: `scripts/test-windows.ps1`  

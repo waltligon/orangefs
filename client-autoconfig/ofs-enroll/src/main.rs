@@ -56,6 +56,8 @@ async fn main() -> Result<()> {
                 ca: Arc::new(ca),
                 audit: Arc::new(Mutex::new(audit)),
                 www,
+                seen_jti: Arc::new(Mutex::new(std::collections::HashMap::new())),
+                rate: Arc::new(Mutex::new(std::collections::HashMap::new())),
             };
             let listener = tokio::net::TcpListener::bind(&listen).await?;
             tracing::info!("ofs-enroll listening on {listen}");

@@ -35,11 +35,7 @@ impl DeviceKey {
             .to_pkcs8_pem(LineEnding::LF)
             .map_err(|e| anyhow!("pkcs8: {e}"))?;
         std::fs::write(path, pem.as_bytes())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-        }
+        crate::protect::protect_key_file(path)?;
         Ok(())
     }
 

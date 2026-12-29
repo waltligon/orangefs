@@ -24,6 +24,9 @@ struct Cli {
     issuer: String,
     #[arg(long, default_value = "user-1")]
     subject: String,
+    /// Write the public JWK used by the revocation sidecar.
+    #[arg(long)]
+    jwk_out: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone)]
@@ -57,10 +60,15 @@ async fn main() -> anyhow::Result<()> {
         refresh: Arc::new(Mutex::new(HashMap::new())),
         revoked: Arc::new(Mutex::new(Vec::new())),
     };
+    if let Some(path) = &cli.jwk_out {
+        let jwk = app.key.to_jwk(&app.kid);
+        std::fs::write(path, serde_json::to_vec_pretty(&jwk)?)?;
+    }
     let router = Router::new()
         .route("/.well-known/openid-configuration", get(discovery))
         .route("/jwks", get(jwks))
         .route("/authorize", get(authorize))
+        .route("/par", post(par))
         .route("/token", post(token))
         .route("/.well-known/revoked-subjects", get(revoked_subjects))
         .route("/revoke-subject", post(revoke_subject))
@@ -84,7 +92,8 @@ async fn discovery(State(app): State<App>) -> Json<Value> {
             "urn:ietf:params:oauth:grant-type:token-exchange"
         ],
         "code_challenge_methods_supported": ["S256"],
-        "token_endpoint_auth_methods_supported": ["none"]
+        "token_endpoint_auth_methods_supported": ["none"],
+        "pushed_authorization_request_endpoint": format!("{}/par", app.issuer)
     }))
 }
 
@@ -96,6 +105,16 @@ async fn jwks(State(app): State<App>) -> Json<JwkSet> {
 
 #[derive(Deserialize)]
 struct AuthQuery {
+    redirect_uri: Option<String>,
+    state: Option<String>,
+    code_challenge: Option<String>,
+    code_challenge_method: Option<String>,
+    client_id: Option<String>,
+    request_uri: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ParForm {
     redirect_uri: String,
     state: Option<String>,
     code_challenge: Option<String>,
@@ -103,21 +122,48 @@ struct AuthQuery {
     client_id: Option<String>,
 }
 
+async fn par(State(app): State<App>, Form(form): Form<ParForm>) -> impl IntoResponse {
+    let uri = format!("urn:ietf:params:oauth:request_uri:{}", hex::encode(rand::random::<[u8; 8]>()));
+    app.codes.lock().unwrap().insert(
+        uri.clone(),
+        AuthCode {
+            challenge: form.code_challenge.unwrap_or_default(),
+            redirect: form.redirect_uri,
+            sub: form.state.unwrap_or_default(),
+        },
+    );
+    let _ = (form.code_challenge_method, form.client_id);
+    Json(json!({"request_uri": uri, "expires_in": 90}))
+}
+
 async fn authorize(State(app): State<App>, Query(q): Query<AuthQuery>) -> impl IntoResponse {
-    if q.code_challenge_method.as_deref() != Some("S256") || q.code_challenge.is_none() {
-        return (StatusCode::BAD_REQUEST, "PKCE S256 required").into_response();
-    }
+    let (redirect, challenge, state) = if let Some(request_uri) = q.request_uri.clone() {
+        let stored = app.codes.lock().unwrap().remove(&request_uri);
+        match stored {
+            Some(p) => (p.redirect, p.challenge, Some(p.sub)),
+            None => return (StatusCode::BAD_REQUEST, "unknown request_uri").into_response(),
+        }
+    } else {
+        if q.code_challenge_method.as_deref() != Some("S256") || q.code_challenge.is_none() {
+            return (StatusCode::BAD_REQUEST, "PKCE S256 required").into_response();
+        }
+        (
+            q.redirect_uri.clone().unwrap_or_default(),
+            q.code_challenge.clone().unwrap(),
+            q.state.clone(),
+        )
+    };
     let code = hex::encode(rand::random::<[u8; 16]>());
     app.codes.lock().unwrap().insert(
         code.clone(),
         AuthCode {
-            challenge: q.code_challenge.unwrap(),
-            redirect: q.redirect_uri.clone(),
+            challenge,
+            redirect: redirect.clone(),
             sub: app.subject.clone(),
         },
     );
-    let mut loc = format!("{}?code={}", q.redirect_uri, code);
-    if let Some(state) = q.state {
+    let mut loc = format!("{}?code={}", redirect, code);
+    if let Some(state) = state {
         loc.push_str(&format!("&state={}", urlencoding::encode(&state)));
     }
     let _ = q.client_id;

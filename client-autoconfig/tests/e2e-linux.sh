@@ -189,7 +189,7 @@ res "join issued a lease username" ok "$(grep -q '"username"' "$ROOT/join.json" 
 USER=$(python3 -c 'import json; print(json.load(open("'"$ROOT"'/join.json"))["username"])')
 KID=$(python3 -c 'import json; print(json.load(open("'"$ROOT"'/join.json"))["kid"])')
 UIDN=$(python3 -c 'import json; print(json.load(open("'"$ROOT"'/join.json"))["uid"])')
-CERT=$(find "$ROOT/agent/certs" -name "$USER.pem" | head -1)
+CERT=$(find "$ROOT/agent/certs" -name "orangefs-cert.pem" | head -1)
 KEY=$ROOT/agent/device.key
 res "LDAP exported lease uid $UIDN" "$UIDN" "$(ldapsearch -x -LLL -H ldap://127.0.0.1:$LPORT -D cn=admin,dc=ofs,dc=test -w admin -b ou=people,dc=ofs,dc=test "(uid=$USER)" uidNumber | awk '/^uidNumber:/{print $2}')"
 res "kid map contains issued kid" ok "$(grep -q "$KID" "$ROOT/subject-kids.json" && echo ok || echo no)"
@@ -237,7 +237,7 @@ io ok "enrolled certificate read/write through libpvfs2"
 
 "$HERE/target/debug/orangefs-client" renew >"$ROOT/renew.json"
 res "renew issued a certificate" ok "$(grep -q '"kid"' "$ROOT/renew.json" && echo ok || echo no)"
-CERT=$(find "$ROOT/agent/certs" -name "$USER.pem" | head -1)
+CERT=$(find "$ROOT/agent/certs" -name "orangefs-cert.pem" | head -1)
 io ok "I/O after renew"
 
 # Revoke: write kid the way the sidecar does, SIGHUP, access stops.

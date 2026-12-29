@@ -175,6 +175,11 @@ pub fn join(url: &str, mounts: &[String], headless: bool) -> Result<AgentState> 
     std::fs::write(&cert_path, cert)?;
     std::fs::write(dir.join("ca-bundle.pem"), &verified.ca_bundle_pem)?;
 
+    let user_cert_dir = cert_dir.join(local_user_name());
+    std::fs::create_dir_all(&user_cert_dir)?;
+    std::fs::write(user_cert_dir.join("orangefs-cert.pem"), cert)?;
+    std::fs::copy(&key_path, user_cert_dir.join("orangefs-cert-key.pem"))?;
+    let tab_path = dir.join(format!("managed-{}.tab", host_of(&verified.entity_id)));
     let generated = generate(
         &verified.profile,
         &verified.entity_id,
@@ -182,6 +187,8 @@ pub fn join(url: &str, mounts: &[String], headless: bool) -> Result<AgentState> 
         &cert_dir,
         &key_path,
         &cert_path,
+        &dir.join("ca-bundle.pem"),
+        &tab_path,
     );
     write_managed(&dir, &host_of(&verified.entity_id), &generated)?;
 
@@ -251,6 +258,9 @@ pub fn renew() -> Result<AgentState> {
     let entity = state.entity_id.clone().unwrap_or_default();
     let cert_dir = dir.join("certs").join(host_of(&entity));
     std::fs::create_dir_all(&cert_dir)?;
+    let user_cert_dir = cert_dir.join(local_user_name());
+    std::fs::create_dir_all(&user_cert_dir)?;
+    std::fs::write(user_cert_dir.join("orangefs-cert.pem"), cert)?;
     std::fs::write(cert_dir.join(format!("{username}.pem")), cert)?;
     state.cert_exp = enrolled["cert_exp"].as_i64();
     state.next_renew = enrolled["renew_after"].as_i64();
@@ -296,6 +306,7 @@ struct Idp {
     issuer: String,
     authorization_endpoint: String,
     token_endpoint: String,
+    par_endpoint: Option<String>,
 }
 
 struct Tokens {
@@ -328,6 +339,9 @@ fn discover_idp(verified: &ofs_profile::VerifiedProfile) -> Result<Idp> {
             .as_str()
             .ok_or_else(|| anyhow!("IdP missing token_endpoint"))?
             .to_string(),
+        par_endpoint: disc["pushed_authorization_request_endpoint"]
+            .as_str()
+            .map(|s| s.to_string()),
     })
 }
 
@@ -338,13 +352,36 @@ fn sign_in(idp: &Idp, headless: bool) -> Result<Tokens> {
     let verifier = b64_random();
     let challenge = ofs_profile::b64::encode(&Sha256::digest(verifier.as_bytes()));
     let state = b64_random();
-    let auth_url = format!(
-        "{}?response_type=code&client_id=orangefs-agent&redirect_uri={}&state={}&code_challenge={}&code_challenge_method=S256&scope=openid",
-        idp.authorization_endpoint,
-        urlencoding(&redirect),
-        urlencoding(&state),
-        urlencoding(&challenge)
-    );
+    let auth_url = if let Some(par) = &idp.par_endpoint {
+        let pushed = http::post_form(
+            par,
+            &[
+                ("response_type", "code"),
+                ("client_id", "orangefs-agent"),
+                ("redirect_uri", &redirect),
+                ("state", &state),
+                ("code_challenge", &challenge),
+                ("code_challenge_method", "S256"),
+                ("scope", "openid"),
+            ],
+        )?;
+        let request_uri = pushed["request_uri"]
+            .as_str()
+            .ok_or_else(|| anyhow!("PAR response missing request_uri"))?;
+        format!(
+            "{}?client_id=orangefs-agent&request_uri={}",
+            idp.authorization_endpoint,
+            urlencoding(request_uri)
+        )
+    } else {
+        format!(
+            "{}?response_type=code&client_id=orangefs-agent&redirect_uri={}&state={}&code_challenge={}&code_challenge_method=S256&scope=openid",
+            idp.authorization_endpoint,
+            urlencoding(&redirect),
+            urlencoding(&state),
+            urlencoding(&challenge)
+        )
+    };
     if headless {
         // Follow the IdP redirect ourselves; the test IdP auto-approves.
         let client = reqwest::blocking::Client::builder()
@@ -359,8 +396,27 @@ fn sign_in(idp: &Idp, headless: bool) -> Result<Tokens> {
             .to_string();
         return finish_code(idp, &listener, &redirect, &verifier, &state, Some(loc));
     }
-    eprintln!("Open this URL to sign in:\n{auth_url}");
+    // Interactive sign-in: print the URL and open the system browser.
+    // RFC 8252: native apps use the system browser, not an embedded webview.
+    println!("OPEN_BROWSER {auth_url}");
+    let _ = std::fs::write(state_dir().join("pending-auth.url"), &auth_url);
+    open_system_browser(&auth_url);
     finish_code(idp, &listener, &redirect, &verifier, &state, None)
+}
+
+fn open_system_browser(url: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
 }
 
 fn finish_code(
@@ -460,6 +516,12 @@ fn b64_random() -> String {
 
 fn urlencoding(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+fn local_user_name() -> String {
+    std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "user".into())
 }
 
 fn pin_from_url(url: &str) -> Option<String> {

@@ -14,6 +14,10 @@ enum Cmd {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
+    /// Windows Service Control Manager entry point.
+    Service,
+    /// Register the Windows service. Requires Administrator.
+    InstallService,
     Rpc,
 }
 
@@ -21,6 +25,26 @@ fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
     match Cli::parse().cmd {
         Cmd::Rpc => ofs_agent::rpc::serve_stdio(),
+        Cmd::Service => {
+            #[cfg(windows)]
+            {
+                windows_service_main()
+            }
+            #[cfg(not(windows))]
+            {
+                anyhow::bail!("service mode is Windows only")
+            }
+        }
+        Cmd::InstallService => {
+            #[cfg(windows)]
+            {
+                install_windows_service()
+            }
+            #[cfg(not(windows))]
+            {
+                anyhow::bail!("InstallService is Windows only")
+            }
+        }
         Cmd::Serve { socket } => {
             #[cfg(unix)]
             {
@@ -31,13 +55,105 @@ fn main() -> Result<()> {
                         ofs_agent::join::state_dir().join("agent.sock")
                     }
                 });
-                ofs_agent::rpc::serve_unix(&path)
+                ofs_agent::ipc::serve_unix(&path)
             }
             #[cfg(windows)]
             {
                 let _ = socket;
-                ofs_agent::rpc::serve_pipe()
+                ofs_agent::ipc::serve_pipe()
             }
         }
     }
+}
+
+#[cfg(windows)]
+fn windows_service_main() -> Result<()> {
+    windows_service::service_dispatcher::start("OrangeFSAgent", ffi_service_main)
+        .map_err(|e| anyhow::anyhow!("service dispatcher: {e}"))
+}
+
+#[cfg(windows)]
+windows_service::define_windows_service!(ffi_service_main, service_main);
+
+#[cfg(windows)]
+fn service_main(_args: Vec<std::ffi::OsString>) {
+    let _ = run_windows_service();
+}
+
+#[cfg(windows)]
+fn run_windows_service() -> windows_service::Result<()> {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use windows_service::service::{
+        ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus,
+        ServiceType,
+    };
+    use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
+
+    let (tx, rx) = mpsc::channel();
+    let status_handle = service_control_handler::register("OrangeFSAgent", move |event| {
+        match event {
+            ServiceControl::Stop | ServiceControl::Shutdown => {
+                let _ = tx.send(());
+                ServiceControlHandlerResult::NoError
+            }
+            ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+            _ => ServiceControlHandlerResult::NotImplemented,
+        }
+    })?;
+    status_handle.set_service_status(ServiceStatus {
+        service_type: ServiceType::OWN_PROCESS,
+        current_state: ServiceState::Running,
+        controls_accepted: ServiceControlAccept::STOP,
+        exit_code: ServiceExitCode::Win32(0),
+        checkpoint: 0,
+        wait_hint: Duration::default(),
+        process_id: None,
+    })?;
+    std::thread::spawn(|| {
+        let _ = ofs_agent::ipc::serve_pipe();
+    });
+    let _ = rx.recv();
+    status_handle.set_service_status(ServiceStatus {
+        service_type: ServiceType::OWN_PROCESS,
+        current_state: ServiceState::Stopped,
+        controls_accepted: ServiceControlAccept::empty(),
+        exit_code: ServiceExitCode::Win32(0),
+        checkpoint: 0,
+        wait_hint: Duration::default(),
+        process_id: None,
+    })?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn install_windows_service() -> Result<()> {
+    use std::ffi::OsString;
+    use windows_service::service::{
+        ServiceAccess, ServiceErrorControl, ServiceInfo, ServiceStartType, ServiceType,
+    };
+    use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+    let manager = ServiceManager::local_computer(
+        None::<&str>,
+        ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let path = std::env::current_exe()?;
+    let info = ServiceInfo {
+        name: OsString::from("OrangeFSAgent"),
+        display_name: OsString::from("OrangeFS Agent"),
+        service_type: ServiceType::OWN_PROCESS,
+        start_type: ServiceStartType::AutoStart,
+        error_control: ServiceErrorControl::Normal,
+        executable_path: path,
+        launch_arguments: vec![OsString::from("service")],
+        dependencies: vec![],
+        account_name: None,
+        account_password: None,
+    };
+    let service = manager
+        .create_service(&info, ServiceAccess::START | ServiceAccess::CHANGE_CONFIG)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    service.start::<&str>(&[]).ok();
+    Ok(())
 }

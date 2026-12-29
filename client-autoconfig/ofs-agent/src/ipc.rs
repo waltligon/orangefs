@@ -1,0 +1,213 @@
+//! Local JSON-RPC transport with caller authorization.
+//! Unix: socket mode 0660, peer uid must be root or the socket owner.
+//! Windows: named pipe `\\.\pipe\orangefs-agent` with SYSTEM, Administrators,
+//! and Interactive users.
+
+use crate::rpc::handle;
+use anyhow::{anyhow, Result};
+use serde_json::Value;
+#[cfg(unix)]
+use std::io::{BufRead, BufReader, Write};
+
+#[cfg(unix)]
+pub fn serve_unix(path: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::net::UnixListener;
+    if path.exists() {
+        std::fs::remove_file(path)?;
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let listener = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
+    let owner = std::fs::metadata(path)?.uid();
+    for stream in listener.incoming() {
+        let stream = stream?;
+        if let Err(e) = authorize_unix(&stream, owner) {
+            let mut writer = stream;
+            let _ = writeln!(
+                writer,
+                "{}",
+                serde_json::json!({"jsonrpc":"2.0","error":{"code":-32001,"message": e.to_string()}})
+            );
+            continue;
+        }
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let mut writer = stream;
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            continue;
+        }
+        let req: Value = serde_json::from_str(&line)?;
+        let resp = handle(&req);
+        writeln!(writer, "{}", serde_json::to_string(&resp)?)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn authorize_unix(stream: &std::os::unix::net::UnixStream, owner: u32) -> Result<()> {
+    let cred = peer_cred(stream)?;
+    if cred == 0 || cred == owner {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "local control socket refused uid {cred}; only the agent owner or root may call"
+        ))
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn peer_cred(stream: &std::os::unix::net::UnixStream) -> Result<u32> {
+    use std::os::fd::AsRawFd;
+    #[repr(C)]
+    struct Ucred {
+        pid: i32,
+        uid: u32,
+        gid: u32,
+    }
+    let mut cred = Ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let mut len = std::mem::size_of::<Ucred>() as u32;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut cred as *mut _ as *mut _,
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(anyhow!("SO_PEERCRED failed"));
+    }
+    Ok(cred.uid)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+fn peer_cred(stream: &std::os::unix::net::UnixStream) -> Result<u32> {
+    use std::os::fd::AsRawFd;
+    let mut uid: u32 = u32::MAX;
+    let mut gid: u32 = u32::MAX;
+    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
+    if rc != 0 {
+        return Err(anyhow!("getpeereid failed"));
+    }
+    Ok(uid)
+}
+
+#[cfg(windows)]
+pub fn serve_pipe() -> Result<()> {
+    windows_pipe::serve()
+}
+
+#[cfg(windows)]
+mod windows_pipe {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows_sys::Win32::Storage::FileSystem::{
+        ReadFile, WriteFile, PIPE_ACCESS_DUPLEX,
+    };
+    use windows_sys::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+        PIPE_TYPE_BYTE, PIPE_WAIT,
+    };
+
+    pub fn serve() -> Result<()> {
+        let name: Vec<u16> = OsStr::new(r"\\.\pipe\orangefs-agent")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SYSTEM, Administrators, Interactive users.
+        let sddl: Vec<u16> = OsStr::new("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        loop {
+            unsafe {
+                let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+                if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    1,
+                    &mut sd,
+                    std::ptr::null_mut(),
+                ) == 0
+                {
+                    return Err(anyhow!("pipe security descriptor failed"));
+                }
+                let mut sa = SECURITY_ATTRIBUTES {
+                    nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                    lpSecurityDescriptor: sd,
+                    bInheritHandle: 0,
+                };
+                let pipe = CreateNamedPipeW(
+                    name.as_ptr(),
+                    PIPE_ACCESS_DUPLEX,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                    1,
+                    65536,
+                    65536,
+                    0,
+                    &mut sa,
+                );
+                if pipe == INVALID_HANDLE_VALUE {
+                    return Err(anyhow!("CreateNamedPipe failed"));
+                }
+                let connected = ConnectNamedPipe(pipe, std::ptr::null_mut());
+                if connected == 0 && GetLastError() != ERROR_PIPE_CONNECTED {
+                    CloseHandle(pipe);
+                    continue;
+                }
+                let mut buf = vec![0u8; 65536];
+                let mut read = 0u32;
+                if ReadFile(pipe, buf.as_mut_ptr(), buf.len() as u32, &mut read, std::ptr::null_mut())
+                    != 0
+                {
+                    let line = String::from_utf8_lossy(&buf[..read as usize]);
+                    let req: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+                    let resp = handle(&req).to_string() + "\n";
+                    let mut written = 0u32;
+                    WriteFile(
+                        pipe,
+                        resp.as_ptr(),
+                        resp.len() as u32,
+                        &mut written,
+                        std::ptr::null_mut(),
+                    );
+                }
+                DisconnectNamedPipe(pipe);
+                CloseHandle(pipe);
+            }
+        }
+    }
+}
+
+pub fn client_call(endpoint: &str, req: &Value) -> Result<Value> {
+    #[cfg(windows)]
+    let _ = (endpoint, req);
+    #[cfg(unix)]
+    {
+        use std::os::unix::net::UnixStream;
+        let mut stream = UnixStream::connect(endpoint)?;
+        writeln!(stream, "{}", serde_json::to_string(req)?)?;
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        Ok(serde_json::from_str(&line)?)
+    }
+    #[cfg(windows)]
+    {
+        let _ = endpoint;
+        Err(anyhow!("use the named pipe client on Windows"))
+    }
+}

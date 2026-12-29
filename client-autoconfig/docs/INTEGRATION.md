@@ -1,149 +1,135 @@
 # Client and installer integration contract
 
 This branch implements profile verification, enrollment, the client agent,
-and the control panel. The Windows client (`feat/windows-winfsp-client`) and
-Mac client (`feat/macos-nfs-client`) are owned by other work and are not
-modified here. Wire them using the contract below.
+and the control panel. The Windows client branch
+`cursor/windows-winfsp-security-985b` and the Mac client branch
+`feat/macos-nfs-client` are not modified here.
 
-## Shared agent state
+## What the clients accept today
 
-| Item | Windows | macOS | Linux test default |
-|---|---|---|---|
-| Agent state | `C:\ProgramData\OrangeFS` | `/Library/Application Support/OrangeFS` | `$HOME/.orangefs` or `ORANGEFS_AGENT_STATE` |
-| Device key | `...\device.key` (ACL + DPAPI wrap in the installer) | `.../device.key` (mode 0600, Keychain wrap in the installer) | `device.key` mode 0600 |
-| User certificate | `...\certs\<entity-host>\<lease-username>.pem` | same layout under the Mac state dir | same |
-| CA bundle | `...\ca-bundle.pem` (OrangeFS only; never the OS trust store) | same | same |
-| Managed config | `C:\ProgramData\OrangeFS\managed.d\<entity-host>.cfg` | `managed-<entity-host>.conf` | written under the agent state dir |
+Windows security branch:
 
-Override the state directory with `ORANGEFS_AGENT_STATE`.
+- `user-mode certificate`
+- `security-mode certificate` (also `cert` and `pki`)
+- per-mount `security-mode=certificate`
+- `cert-dir-prefix`, with `%USERNAME%` expansion; the client then opens
+  `<expanded-prefix>\orangefs-cert.pem`
+- `key-file`, with the same `%USERNAME%` expansion
+- `ca-file`
+- quoted arguments, so paths with spaces are valid when quoted
+- `user-mode`, `security-mode`, `cert-dir-prefix`, and `key-file` are global
 
-## Windows client (`orangefs.cfg`)
+Mac client:
 
-Hand-written `orangefs.cfg` stays first-class. The agent writes only files
-under `managed.d`. The client parser needs:
+- `client_key`, `client_cert`, `signing_alg`, `cred_ttl`
+- `[export]` with `backend`, `tabfile`, and `fs`
+- quoted values
+- unknown keys are rejected, including `security_mode` and export `root`
 
-```
-include-dir C:\ProgramData\OrangeFS\managed.d
-```
+## Generated files
 
-Each managed file contains:
+Windows managed file (`managed.d\<entity-host>.cfg`):
 
 ```
 user-mode certificate
-cert-dir-prefix C:\ProgramData\OrangeFS\certs\<entity-host>
 security-mode certificate
-mount S: tcp://meta1.example:3334/scratch root=/ label=Scratch security-mode=cert
+signing-alg ecdsa-p256-sha256
+security-timeout 300
+cert-dir-prefix "C:\ProgramData\OrangeFS\certs\<entity-host>\%USERNAME%"
+key-file "C:\ProgramData\OrangeFS\certs\<entity-host>\%USERNAME%\orangefs-cert-key.pem"
+ca-file "C:\ProgramData\OrangeFS\ca-bundle.pem"
+mount S: tcp://meta1.example:3334/scratch root=/ label=Scratch security-mode=certificate
 ```
 
-The current Windows branch still keeps `security-mode`, `user-mode certificate`,
-and `cert-dir-prefix` in a disabled keyword block, and it does not yet parse
-`include-dir`. Re-enable those keywords and add `include-dir` before the
-generated file can be consumed. Hand-written mount lines win on drive-letter
-conflicts; the agent then falls back to a folder under the user profile.
+The agent writes:
 
-Certificate lookup: `cert-dir-prefix` plus the interactive user, matching the
-existing `user-mode certificate` design. The client-service reloads the key
-file when it changes, so renewal needs no service restart.
+- `certs\<entity-host>\<Windows user>\orangefs-cert.pem`
+- `certs\<entity-host>\<Windows user>\orangefs-cert-key.pem`
 
-Service registration:
-
-- `OrangeFS Client` — existing WinFsp client-service
-- `OrangeFS Agent` — `ofs-agent serve` (named pipe `\\.\pipe\orangefs-agent`, ACL: SYSTEM, Administrators, interactive user)
-- Control panel — tray app, started at logon, talks JSON-RPC to the agent
-
-## Mac client (`mac-nfs.conf`)
-
-Hand-written `mac-nfs.conf` stays first-class. The agent writes
-`managed-<entity-host>.conf`. The Mac parser needs an `include` line:
+Mac managed file (`managed-<entity-host>.conf`) plus a generated tabfile:
 
 ```
-include = /Library/Application Support/OrangeFS/managed-<entity-host>.conf
-```
-
-Generated keys the Mac client must accept:
-
-```
-security_mode = certificate
-client_key = /Library/Application Support/OrangeFS/device.key
-client_cert = /Library/Application Support/OrangeFS/certs/<entity-host>/<lease-username>.pem
+client_key = "/Library/Application Support/OrangeFS/device.key"
+client_cert = "/Library/Application Support/OrangeFS/certs/<entity-host>/<user>.pem"
+signing_alg = ecdsa-p256-sha256
 cred_ttl = 300
 
 [export Scratch]
 backend = orangefs
-fs = scratch
-root = /
+tabfile = "/Library/Application Support/OrangeFS/managed-<entity-host>.tab"
+fs = /Scratch
 ```
 
-The current Mac parser accepts `client_key` and `[export]` sections, and
-rejects unknown keys. Add `include`, `security_mode`, `client_cert`, and
-export `root` before the generated file can be consumed.
+The tabfile line is the server endpoint:
 
-launchd:
+```
+tcp://meta1.example:3334/scratch /Scratch pvfs2 defaults 0 0
+```
 
-- `/Library/LaunchDaemons/org.orangefs.agent.plist` — `ofs-agent serve --socket /var/run/orangefs/agent.sock` (mode 0660)
-- existing per-user `ofs-mac-nfs` agent reads the managed export file
-- control panel — menu-bar app
+## Multiple organizations
+
+The current Windows client has one global `user-mode`, `security-mode`,
+`cert-dir-prefix`, and `key-file`. The Mac client has one global
+`client_key` and `client_cert`. One managed organization can be active in
+each client process. Joining a second organization replaces the managed
+certificate pointer. Simultaneous multi-organization certificate mounts
+need a later per-mount certificate path in the clients. That is not
+requested for this wiring step.
+
+## Minimal client changes still required
+
+Windows:
+
+1. Add `include-dir` so `orangefs.cfg` can load `managed.d` without editing
+   hand-written lines.
+
+Mac:
+
+1. Add `include = <path>` so `mac-nfs.conf` can load the managed file.
+2. Add export `root` if subtree mounts from a profile must be honored.
+   Until then the generated export serves the file-system root named in
+   the tabfile.
+
+No other keyword changes are required. Generated files already use
+keywords those branches accept.
+
+## Agent service
+
+Windows:
+
+- Service name `OrangeFSAgent`, installed with `ofs-agent install-service`
+  and started by the Service Control Manager through `ofs-agent service`
+- Named pipe `\\.\pipe\orangefs-agent`
+- Pipe ACL: SYSTEM, Administrators, Interactive users
+- Policy from `HKLM\Software\Policies\OrangeFS\Client`
+- Device key: file ACL restricted to SYSTEM and Administrators, plus a
+  DPAPI blob
+
+macOS:
+
+- launchd daemon `packaging/org.orangefs.agent.plist`
+- socket `/var/run/orangefs/agent.sock`, mode 0660, peer uid checked
+- managed preferences domain `org.orangefs.client`
+- device key mode 0600, with a Keychain generic-password wrap secret
+
+Linux test socket: `$ORANGEFS_AGENT_STATE/agent.sock`. A caller whose uid
+is neither root nor the socket owner is refused, so one local user cannot
+drive another user's agent.
 
 ## Local control interface
 
-JSON-RPC 2.0, one request per line.
+JSON-RPC 2.0, one request per line: `profiles.list`, `join.begin`,
+`join.confirm`, `mounts.set`, `status.get`, `events.subscribe`,
+`diag.export`, `leave`, `renew`.
 
-| Method | Purpose |
-|---|---|
-| `profiles.list` | joined profiles |
-| `join.begin` | fetch and verify a profile; returns organization, trust chain, mounts, warnings |
-| `join.confirm` | system-browser sign-in, enroll, write managed config |
-| `mounts.set` | enable or disable a managed mount |
-| `status.get` | certificate expiry, next renewal, revocation, lease |
-| `events.subscribe` | expiry, revocation, renewal failure, profile change |
-| `diag.export` | redacted bundle; never keys, tokens, or CSRs |
-| `leave` | revoke the device, delete managed files, keys, and certificates |
-| `renew` | refresh the certificate |
+`join.confirm` with `headless: false` opens the system browser. The panel
+talks to the running agent socket; it does not hold keys or tokens.
 
-Linux tests also accept the same methods on stdin (`ofs-agent rpc`) and on
-`$ORANGEFS_AGENT_STATE/agent.sock`.
-
-## Installer properties and policy
-
-Windows MSI / Burn:
+## Lab
 
 ```
-PROFILE_URL, TRUST_ANCHOR, TRUST_ANCHOR_JWK_SHA256,
-AUTO_JOIN, ALLOW_USER_JOIN, MIN_SECURITY_MODE
+client-autoconfig/scripts/lab-up.sh /tmp/ofs-lab
 ```
 
-These map to `HKLM\Software\Policies\OrangeFS\Client` and to the ADMX
-template in `fleet/windows/OrangeFS.admx`. The agent also reads
-`ORANGEFS_PROFILE_URL`, `ORANGEFS_TRUST_ANCHOR`,
-`ORANGEFS_TRUST_ANCHOR_JWK_SHA256`, `ORANGEFS_AUTO_JOIN`,
-`ORANGEFS_ALLOW_USER_JOIN`, and `ORANGEFS_MIN_SECURITY_MODE`.
-
-macOS `.pkg` takes no install-time arguments. Jamf or Intune delivers
-`fleet/macos/org.orangefs.client.mobileconfig` for the managed-preferences
-domain `org.orangefs.client`.
-
-A person still signs in once. MDM can preset the profile URL and pin the
-trust anchor.
-
-## Server configuration (no pvfs2-server code change)
-
-- Build `--enable-security=pki`
-- `TrustStore` holds the enrollment CA bundle
-- LDAP points at the tree `ofs-enroll` exports (`posixAccount` CN = lease username)
-- `RevokedKeyIDsFile` is fed by the revocation sidecar using `subject_kid_map`
-- `MaxCredentialTimeoutSecs` stays at 3600 or lower
-- `CryptoProfile` is `modern` or `strict`
-
-Live test on this branch: `RevokedKeyIDsFile` revocation **does** block
-pki-mode user-certificate keys. `pvfs2-server` is unchanged.
-
-## subject_kid_map
-
-`ofs-enroll` writes JSON compatible with `feat/revocation-sidecar`:
-
-```json
-{ "user-1": ["d339884bc3ad62a26fa727cbde502d5a"] }
-```
-
-The map key is the federated `sub` from the revoked-subjects feed. Kids are
-kept until certificate expiry plus 300 s skew.
+prints a join URL for later Windows and Mac integration tests. The lab
+uses a local test IdP, not TrustEdge.
