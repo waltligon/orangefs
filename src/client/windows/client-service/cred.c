@@ -24,6 +24,7 @@
 
 #include "client-service.h"
 #include "cred.h"
+#include "cert.h"
 
 extern PORANGEFS_OPTIONS goptions;
 
@@ -46,6 +47,16 @@ int get_system_credential(PVFS_credential *credential)
 {
     int ret = 0;
     PVFS_gid group_array[] = { 0 };
+
+    /* certificate mode signs with the SYSTEM user certificate and key */
+    if (goptions->security_mode == SECURITY_MODE_CERT)
+    {
+        ASN1_UTCTIME *expires = NULL;
+        ret = get_user_cert_credential(NULL, "SYSTEM", credential, &expires);
+        if (expires != NULL)
+            ASN1_UTCTIME_free(expires);
+        return ret;
+    }
 
     /* fill in "root" credential for client-side user mapping */
     ret = init_credential(0, group_array, 1, NULL, NULL, credential);
