@@ -302,10 +302,10 @@ int init_credential(PVFS_uid uid,
     memcpy(cred->group_array, group_array, sizeof(PVFS_gid) * num_groups);
     cred->userid = uid;
 
-    /* use the configured credential lifetime when set */
+    /* match the Linux client default of one hour unless configured */
     cred->timeout = time(NULL) +
         (goptions->security_timeout > 0 ? goptions->security_timeout
-                                        : PVFS2_SECURITY_TIMEOUT_MAX);
+                                        : PVFS2_DEFAULT_CREDENTIAL_TIMEOUT);
 
     /* append certificate if necessary */
     if (cert != NULL)
