@@ -599,10 +599,10 @@
 #define PVFS2_VERSION_MAJOR 2
 
 /* minor version number */
-#define PVFS2_VERSION_MINOR 9
+#define PVFS2_VERSION_MINOR 10
 
 /* sub version number */
-#define PVFS2_VERSION_SUB 8
+#define PVFS2_VERSION_SUB 0
 
 /* Should we have malloc zero freed memory */
 #define PVFS_MALLOC_FREE_ZERO 0

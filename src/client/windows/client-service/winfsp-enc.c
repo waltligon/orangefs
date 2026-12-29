@@ -124,6 +124,30 @@ int ofs_enc_prepare_create(PVFS_fs_id fs_id, const char *fs_path,
     return 0;
 }
 
+int ofs_enc_dir_policy(PVFS_fs_id fs_id, const char *dir_path,
+                       PVFS_credential *cred, char *kek_id, size_t kek_id_len)
+{
+    char pbuf[OFS_ENC_POLICY_MAX];
+    size_t plen = 0;
+    PINT_enc_policy pol;
+    int ret;
+
+    if (kek_id == NULL || kek_id_len == 0)
+        return -PVFS_EINVAL;
+    kek_id[0] = '\0';
+    ret = fs_geteattr_on(fs_id, (char *) dir_path, cred, OFS_ENC_POLICY_XATTR,
+                         pbuf, sizeof(pbuf), &plen);
+    if (ret == 1)
+        return 0;
+    if (ret != 0)
+        return ret;
+    if (PINT_enc_policy_decode(pbuf, plen, &pol) != OFS_ENC_OK)
+        return -PVFS_EINVAL;
+    strncpy(kek_id, pol.kek_id, kek_id_len - 1);
+    kek_id[kek_id_len - 1] = '\0';
+    return 0;
+}
+
 int ofs_enc_plain_size(PVFS_fs_id fs_id, const char *fs_path,
                        PVFS_credential *cred, uint64_t *plain_size)
 {
@@ -168,6 +192,22 @@ int ofs_enc_inherit_dir(PVFS_fs_id fs_id, const char *fs_path,
                           pbuf);
 }
 
+static int cache_reserve(struct ofs_enc_file *ef, uint64_t need)
+{
+    unsigned char *grown;
+
+    if (need <= ef->cache_cap)
+        return 0;
+    grown = (unsigned char *) realloc(ef->cache, (size_t) (need ? need : 1));
+    if (grown == NULL)
+        return -PVFS_ENOMEM;
+    if (need > ef->cache_cap)
+        memset(grown + ef->cache_cap, 0, (size_t) (need - ef->cache_cap));
+    ef->cache = grown;
+    ef->cache_cap = need;
+    return 0;
+}
+
 int ofs_enc_read(PVFS_object_ref ref, PVFS_credential *cred,
                  struct ofs_enc_file *ef, void *buf, uint64_t off,
                  uint32_t len, uint32_t *done)
@@ -184,6 +224,12 @@ int ofs_enc_read(PVFS_object_ref ref, PVFS_credential *cred,
         return 0;
     if (off + len > ef->plain_size)
         len = (uint32_t) (ef->plain_size - off);
+    if (ef->cache != NULL)
+    {
+        memcpy(buf, ef->cache + off, len);
+        *done = len;
+        return 0;
+    }
 
     if (PINT_enc_range(ef->plain_size, ef->chunk_size, off, len,
                        &first, &nchunks, &disk_off, &disk_len) != OFS_ENC_OK)
@@ -229,21 +275,50 @@ int ofs_enc_read(PVFS_object_ref ref, PVFS_credential *cred,
     return 0;
 }
 
+static int cache_load(PVFS_object_ref ref, PVFS_credential *cred,
+                      struct ofs_enc_file *ef)
+{
+    unsigned char *plain;
+    uint32_t got = 0;
+    int ret;
+
+    if (ef->cache != NULL)
+        return 0;
+    plain = (unsigned char *) calloc(1, (size_t) (ef->plain_size ? ef->plain_size : 1));
+    if (plain == NULL)
+        return -PVFS_ENOMEM;
+    if (ef->plain_size > 0 && ef->ctx.ready)
+    {
+        ret = ofs_enc_read(ref, cred, ef, plain, 0, (uint32_t) ef->plain_size,
+                           &got);
+        if (ret != 0 || got != (uint32_t) ef->plain_size)
+        {
+            free(plain);
+            return ret != 0 ? ret : -PVFS_EIO;
+        }
+    }
+    ef->cache = plain;
+    ef->cache_cap = ef->plain_size ? ef->plain_size : 1;
+    return 0;
+}
+
+int ofs_enc_prefetch(PVFS_object_ref ref, PVFS_credential *cred,
+                     struct ofs_enc_file *ef)
+{
+    if (ef == NULL || !ef->encrypted)
+        return 0;
+    if (ef->plain_size > (64u * 1024u * 1024u))
+        return 0;
+    return cache_load(ref, cred, ef);
+}
+
 int ofs_enc_write(PVFS_fs_id fs_id, const char *fs_path,
                   PVFS_object_ref ref, PVFS_credential *cred,
                   struct ofs_enc_file *ef, const void *buf, uint64_t off,
                   uint32_t len)
 {
-    unsigned char kek[OFS_ENC_KEK_LEN], oid[OFS_ENC_OID_LEN];
-    unsigned char *plain = NULL, *ct = NULL;
-    PINT_enc_header hdr;
-    char hbuf[OFS_ENC_HDR_MAX];
-    size_t hlen = 0;
-    uint64_t new_size, n, i, disk;
-    uint32_t cs, done = 0;
-    PVFS_size wrote = 0;
-    PVFS_ds_keyval k, v;
-    char key[64];
+    uint64_t new_size;
+    uint32_t cs;
     int ret;
 
     (void) fs_id;
@@ -254,45 +329,64 @@ int ofs_enc_write(PVFS_fs_id fs_id, const char *fs_path,
     if (off + len > new_size)
         new_size = off + len;
 
-    plain = (unsigned char *) calloc(1, (size_t) (new_size ? new_size : 1));
-    if (plain == NULL)
+    ret = cache_load(ref, cred, ef);
+    if (ret != 0)
+        return ret;
+    if (cache_reserve(ef, new_size ? new_size : 1) != 0)
         return -PVFS_ENOMEM;
+    if (len > 0)
+        memcpy(ef->cache + off, buf, len);
+    ef->plain_size = new_size;
+    ef->chunk_size = cs;
+    ef->dirty = 1;
+    ef->encrypted = 1;
+    return 0;
+}
 
-    if (ef->plain_size > 0 && ef->ctx.ready)
-    {
-        ret = ofs_enc_read(ref, cred, ef, plain, 0, (uint32_t) ef->plain_size,
-                           &done);
-        if (ret != 0)
-        {
-            free(plain);
-            return ret;
-        }
-    }
+int ofs_enc_flush(PVFS_fs_id fs_id, const char *fs_path,
+                  PVFS_object_ref ref, PVFS_credential *cred,
+                  struct ofs_enc_file *ef)
+{
+    unsigned char kek[OFS_ENC_KEK_LEN], oid[OFS_ENC_OID_LEN];
+    unsigned char *ct = NULL;
+    PINT_enc_header hdr;
+    char hbuf[OFS_ENC_HDR_MAX];
+    size_t hlen = 0;
+    uint64_t n, i, disk, new_size;
+    uint32_t cs;
+    PVFS_size wrote = 0;
+    PVFS_ds_keyval k, v;
+    char key[64];
+    int ret;
 
-    memcpy(plain + off, buf, len);
+    (void) fs_id;
+    (void) fs_path;
+
+    if (ef == NULL || !ef->dirty)
+        return 0;
+
+    new_size = ef->plain_size;
+    cs = ef->chunk_size ? ef->chunk_size : PINT_ENC_DEFAULT_CHUNK_SIZE;
+    if (ef->cache == NULL && cache_load(ref, cred, ef) != 0)
+        return -PVFS_EIO;
 
     if (ef->kek_id[0] == '\0')
     {
         if (ofs_enc_load_kek(NULL, kek) != 0)
-        {
-            free(plain);
             return -PVFS_EACCES;
-        }
         PINT_enc_kek_default_id(kek, ef->kek_id);
     }
     else if (ofs_enc_load_kek(ef->kek_id, kek) != 0)
-    {
-        free(plain);
         return -PVFS_EACCES;
-    }
 
+    /* Fresh DEK on every flush so a rewritten chunk never reuses the
+       previous AES-GCM nonce under the same key. */
     PINT_enc_oid_from_handle((uint32_t) ref.fs_id, (uint64_t) ref.handle, oid);
     PINT_enc_ctx_cleanse(&ef->ctx);
     if (PINT_enc_ctx_create(&ef->ctx, oid, new_size, cs, kek, ef->kek_id, &hdr)
         != OFS_ENC_OK)
     {
         OPENSSL_cleanse(kek, sizeof(kek));
-        free(plain);
         return -PVFS_EIO;
     }
     OPENSSL_cleanse(kek, sizeof(kek));
@@ -301,18 +395,14 @@ int ofs_enc_write(PVFS_fs_id fs_id, const char *fs_path,
     disk = PINT_enc_disk_size(new_size, cs);
     ct = (unsigned char *) malloc((size_t) (disk ? disk : 1));
     if (ct == NULL)
-    {
-        free(plain);
         return -PVFS_ENOMEM;
-    }
     for (i = 0; i < n; i++)
     {
         uint32_t plen = PINT_enc_chunk_plain_len(new_size, cs, i);
-        if (PINT_enc_encrypt_chunk(&ef->ctx, i, plain + i * cs, plen,
+        if (PINT_enc_encrypt_chunk(&ef->ctx, i, ef->cache + i * cs, plen,
                                    ct + i * (cs + OFS_ENC_TAG_LEN))
             != OFS_ENC_OK)
         {
-            free(plain);
             free(ct);
             return -PVFS_EIO;
         }
@@ -321,19 +411,12 @@ int ofs_enc_write(PVFS_fs_id fs_id, const char *fs_path,
     ret = PVFS_sys_truncate(ref, 0, cred, NULL);
     if (ret == 0 && disk > 0)
         ret = fs_io2(PVFS_IO_WRITE, ref, ct, (size_t) disk, 0, &wrote, cred);
+    free(ct);
     if (ret != 0 || (disk > 0 && wrote != (PVFS_size) disk))
-    {
-        free(plain);
-        free(ct);
         return ret != 0 ? ret : -PVFS_EIO;
-    }
 
     if (PINT_enc_header_encode(&hdr, hbuf, sizeof(hbuf), &hlen) != OFS_ENC_OK)
-    {
-        free(plain);
-        free(ct);
         return -PVFS_EIO;
-    }
 
     memset(&k, 0, sizeof(k));
     memset(&v, 0, sizeof(v));
@@ -343,12 +426,8 @@ int ofs_enc_write(PVFS_fs_id fs_id, const char *fs_path,
     v.buffer = hbuf;
     v.buffer_sz = (int32_t) strlen(hbuf) + 1;
     ret = PVFS_sys_seteattr(ref, cred, &k, &v, 0, NULL);
-
-    ef->encrypted = 1;
-    ef->plain_size = new_size;
-    ef->chunk_size = cs;
-    free(plain);
-    free(ct);
+    if (ret == 0)
+        ef->dirty = 0;
     return ret;
 }
 
@@ -356,45 +435,36 @@ int ofs_enc_truncate(PVFS_fs_id fs_id, const char *fs_path,
                      PVFS_object_ref ref, PVFS_credential *cred,
                      struct ofs_enc_file *ef, uint64_t new_size)
 {
-    unsigned char *plain = NULL;
-    uint32_t done = 0;
     int ret;
 
     if (!ef->encrypted)
         return -PVFS_EINVAL;
-    if (new_size == ef->plain_size)
+    if (new_size == ef->plain_size && !ef->dirty)
         return 0;
 
-    plain = (unsigned char *) calloc(1, (size_t) (new_size ? new_size : 1));
-    if (plain == NULL)
+    ret = cache_load(ref, cred, ef);
+    if (ret != 0)
+        return ret;
+    if (cache_reserve(ef, new_size ? new_size : 1) != 0)
         return -PVFS_ENOMEM;
-
-    if (ef->plain_size > 0 && ef->ctx.ready && new_size > 0)
-    {
-        uint32_t keep = (uint32_t) ((new_size < ef->plain_size) ?
-                                    new_size : ef->plain_size);
-        ret = ofs_enc_read(ref, cred, ef, plain, 0, keep, &done);
-        if (ret != 0)
-        {
-            free(plain);
-            return ret;
-        }
-    }
-
-    /* rewrite through the normal encrypted write path */
-    ef->plain_size = 0;
-    ef->ctx.ready = 0;
-    if (new_size == 0)
-        ret = ofs_enc_write(fs_id, fs_path, ref, cred, ef, "", 0, 0);
-    else
-        ret = ofs_enc_write(fs_id, fs_path, ref, cred, ef, plain, 0,
-                            (uint32_t) new_size);
-    free(plain);
-    return ret;
+    if (new_size > ef->plain_size)
+        memset(ef->cache + ef->plain_size, 0,
+               (size_t) (new_size - ef->plain_size));
+    ef->plain_size = new_size;
+    ef->dirty = 1;
+    return ofs_enc_flush(fs_id, fs_path, ref, cred, ef);
 }
 
 void ofs_enc_close(struct ofs_enc_file *ef)
 {
-    if (ef != NULL)
-        PINT_enc_ctx_cleanse(&ef->ctx);
+    if (ef == NULL)
+        return;
+    if (ef->cache != NULL)
+    {
+        OPENSSL_cleanse(ef->cache, (size_t) ef->cache_cap);
+        free(ef->cache);
+        ef->cache = NULL;
+        ef->cache_cap = 0;
+    }
+    PINT_enc_ctx_cleanse(&ef->ctx);
 }

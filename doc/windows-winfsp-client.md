@@ -127,6 +127,19 @@ policy xattr. A nested directory with no policy of its own stays
 unencrypted. Without the matching KEK the client fails closed and writes
 nothing.
 
+Moves follow the directory policy, not the file's current encryption
+state. A rename is allowed only when the source and destination
+directories have the same effective policy: both have no
+`user.ofs.enc.policy`, or both name the same KEK id. Any other move,
+including a move between two different KEK ids, is refused with
+`STATUS_NOT_SAME_DEVICE` (Win32 error 17). The source is left unchanged.
+A directory move across a policy boundary is refused the same way and is
+not converted.
+
+The client does not convert a refused move. Some Windows callers treat
+error 17 as a cue to copy and then delete the source. The live check
+records what Explorer, `robocopy /MOV`, and PowerShell `Move-Item` do.
+
 Example:
 
     mount O:
@@ -150,13 +163,23 @@ with that single mount.
 
 ## Installer
 
-The GitHub Actions `windows-msvc` job builds `orangefs-client-winfsp-x64.msi`.
-The package installs the client, OpenSSL 3 and VC++ runtime DLLs, writes a
-sample `orangefs.cfg`, registers the `OrangeFS Client` service, and installs
-the WinFsp runtime MSI when WinFsp is not already present.
+`installer\build-setup.ps1` builds `orangefs-client-winfsp-setup.exe`.
+That setup chains the unmodified WinFsp 2.2 runtime MSI
+(`winfsp-2.2.26323.msi`, SHA-256
+`36CE01F9EEDBBE6842B7FB4BEDC79D7D4F71983E8ACEB6877B46A07B331C7E19`)
+and then `orangefs-client-winfsp-x64.msi`. The client MSI installs the
+executable, OpenSSL 3 and VC++ runtime DLLs, writes a sample
+`orangefs.cfg`, and registers the `OrangeFS Client` service.
 
-    msiexec /i orangefs-client-winfsp-x64.msi
+    orangefs-client-winfsp-setup.exe
     msiexec /x orangefs-client-winfsp-x64.msi
+
+WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos,
+https://github.com/winfsp/winfsp. WinFsp is GPLv3 with a FLOSS exception
+that permits distributing the unmodified WinFsp installer with software
+under an OSD-compatible license, provided this notice is included.
+OrangeFS is LGPL. A proprietary redistribution of WinFsp needs a
+commercial WinFsp license.
 
 ## Prerequisites
 
@@ -220,7 +243,12 @@ A Linux job runs the same unit tests with gcc under ASan and UBSan.
 * Directory mount points: Dokan needed an existing empty NTFS directory.
   WinFsp creates the mount directory itself, so remove the empty
   directory before starting the service.
-* User mapping (`user-mode list|certificate|ldap|server`), `user` lines,
+* User mapping in the WinFsp backend is `user-mode list|certificate|server`.
+  `user-mode ldap` is not implemented in this backend: the LDAP sources are
+  not linked, and the config parser rejects `ldap`. Client-side LDAP mapping
+  should be added if a deployment needs the Windows client, rather than the
+  server, to look up uid and gid. Server-side LDAP mapping still works with
+  `user-mode server`. `user` lines,
   permissions (`new-file-perms`, `new-dir-perms`) and debug options keep
   their meaning.
 * Behavior changes:

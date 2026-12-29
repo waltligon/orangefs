@@ -864,10 +864,22 @@ DWORD WINAPI main_loop(LPVOID poptions)
             if (options->mounts.mounts[i].fs_kind != OFS_FS_SPEC_URI)
                 uri_only = 0;
         }
-        /* URI mounts add their file systems themselves; a tabfile is
-           only required for legacy or named file-system mounts */
+        /* URI mounts derive their tab entries from the mount lines.
+           A missing orangefstab/pvfs2tab is not an error in that case. */
         if (uri_only)
         {
+            for (i = 0; i < options->mounts.count; i++)
+            {
+                const ofs_mount_config_t *mc = &options->mounts.mounts[i];
+                PVFS_fs_id fs_id = PVFS_FS_ID_NULL;
+                ret = fs_add_uri(mc->server, mc->fs_name, mc->mount_point,
+                                 &fs_id, error_msg, sizeof(error_msg));
+                if (ret != 0)
+                {
+                    report_startup_error(error_msg, 0);
+                    return 1;
+                }
+            }
             ret = 0;
             goto fs_ready;
         }
@@ -1005,6 +1017,29 @@ static int check_config(void)
                    m->server[0] ? " server=" : "", m->server,
                    m->root[0] ? m->root : "/", m->volume_label,
                    m->security_mode, m->read_only ? " read-only" : "");
+            if (m->fs_kind == OFS_FS_SPEC_URI)
+                printf("derived-tab %s/%s %s\n", m->server, m->fs_name,
+                       m->mount_point);
+            else
+            {
+                char exe_path[MAX_PATH], *slash;
+                FILE *tab;
+                GetModuleFileNameA(NULL, exe_path, MAX_PATH);
+                slash = strrchr(exe_path, '\\');
+                if (slash != NULL)
+                    *slash = '\0';
+                strcat(exe_path, "\\orangefstab");
+                tab = fopen(exe_path, "r");
+                if (tab == NULL)
+                {
+                    fprintf(stderr, "config error: mount %s needs orangefstab "
+                            "or pvfs2tab because the mount line does not name "
+                            "a server\n", m->mount_point);
+                    ret = 1;
+                }
+                else
+                    fclose(tab);
+            }
         }
     }
     printf("config: %s\n", ret == 0 ? "ok" : "invalid");

@@ -101,6 +101,9 @@ typedef struct {
     int is_dir;
     PVOID dir_buffer;
     struct ofs_enc_file enc;
+    unsigned char *ra_buf;
+    uint64_t ra_off;
+    uint32_t ra_len;
 } ofs_file_t;
 
 static ofs_mount_table_t g_mounts;    /* process-wide table of mounts */
@@ -304,6 +307,7 @@ static void free_file_context(ofs_file_t *f)
     if (f == NULL)
         return;
     FspFileSystemDeleteDirectoryBuffer(&f->dir_buffer);
+    free(f->ra_buf);
     ofs_enc_close(&f->enc);
     cleanup_credential(&f->credential);
     free(f);
@@ -649,6 +653,14 @@ static VOID ofs_Cleanup(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext,
         if (ret != 0)
             client_debug("winfsp: delete %s failed (%d)\n", f->fs_path, ret);
     }
+    else if (f->enc.dirty)
+    {
+        ret = ofs_enc_flush(f->mount->fs_id, f->fs_path, f->ref,
+                            &f->credential, &f->enc);
+        if (ret != 0)
+            client_debug("winfsp: encrypted flush %s failed (%d)\n",
+                         f->fs_path, ret);
+    }
     /* timestamps are maintained by the OrangeFS servers on write */
 }
 
@@ -677,6 +689,9 @@ static NTSTATUS ofs_Read(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext,
     if (f->enc.encrypted)
     {
         uint32_t got = 0;
+        ret = ofs_enc_prefetch(f->ref, &f->credential, &f->enc);
+        if (ret != 0)
+            return pvfs_status(ret);
         ret = ofs_enc_read(f->ref, &f->credential, &f->enc, Buffer, Offset,
                            Length, &got);
         if (ret != 0)
@@ -687,6 +702,41 @@ static NTSTATUS ofs_Read(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext,
         return STATUS_SUCCESS;
     }
 
+    /* Small reads, including Get-FileHash, are served from a 1 MiB
+       read-ahead window so each request is not a separate server I/O. */
+    if (Length < (1024u * 1024u))
+    {
+        if (f->ra_buf == NULL || Offset < f->ra_off ||
+            Offset + Length > f->ra_off + f->ra_len)
+        {
+            PVFS_size got = 0;
+            uint32_t want = 1024u * 1024u;
+            if (f->ra_buf == NULL)
+            {
+                f->ra_buf = (unsigned char *) malloc(want);
+                if (f->ra_buf == NULL)
+                    return STATUS_INSUFFICIENT_RESOURCES;
+            }
+            ret = fs_io2(PVFS_IO_READ, f->ref, f->ra_buf, want, Offset, &got,
+                         &f->credential);
+            if (ret != 0)
+                return pvfs_status(ret);
+            if (got <= 0)
+                return STATUS_END_OF_FILE;
+            f->ra_off = Offset;
+            f->ra_len = (uint32_t) got;
+        }
+        if (Offset >= f->ra_off + f->ra_len)
+            return STATUS_END_OF_FILE;
+        done = f->ra_len - (uint32_t) (Offset - f->ra_off);
+        if (done > Length)
+            done = Length;
+        memcpy(Buffer, f->ra_buf + (Offset - f->ra_off), (size_t) done);
+        *PBytesTransferred = (ULONG) done;
+        return STATUS_SUCCESS;
+    }
+
+    f->ra_len = 0;
     ret = fs_io2(PVFS_IO_READ, f->ref, Buffer, Length, Offset, &done,
                  &f->credential);
     if (ret != 0)
@@ -747,6 +797,7 @@ static NTSTATUS ofs_Write(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext,
         }
         else
         {
+            f->ra_len = 0;
             ret = fs_io2(PVFS_IO_WRITE, f->ref, Buffer, Length, Offset, &done,
                          &f->credential);
             if (ret != 0)
@@ -773,6 +824,14 @@ static NTSTATUS ofs_Flush(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext,
         return STATUS_SUCCESS;     /* volume flush */
     if (f->is_dir)
         return context_info(f, FileInfo);
+
+    if (f->enc.dirty)
+    {
+        ret = ofs_enc_flush(f->mount->fs_id, f->fs_path, f->ref,
+                            &f->credential, &f->enc);
+        if (ret != 0)
+            return pvfs_status(ret);
+    }
 
     ret = PVFS_sys_flush(f->ref, &f->credential, NULL);
     if (ret != 0)
@@ -939,6 +998,53 @@ static NTSTATUS ofs_Rename(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext,
     }
     else if (ret != -PVFS_ENOENT)
         return pvfs_status(ret);
+
+    /* Rename only when both directories have the same effective policy.
+       A cross-boundary move returns the cross-device error so the file
+       cannot keep a state that contradicts its destination. */
+    {
+        char old_parent[PVFS_PATH_MAX], new_parent[PVFS_PATH_MAX];
+        char old_kek[OFS_ENC_KEK_ID_MAX + 1], new_kek[OFS_ENC_KEK_ID_MAX + 1];
+        const char *slash;
+
+        slash = strrchr(old_path, '/');
+        if (slash == NULL || slash == old_path)
+            strcpy(old_parent, "/");
+        else
+        {
+            memcpy(old_parent, old_path, (size_t) (slash - old_path));
+            old_parent[slash - old_path] = '\0';
+        }
+        slash = strrchr(new_path, '/');
+        if (slash == NULL || slash == new_path)
+            strcpy(new_parent, "/");
+        else
+        {
+            memcpy(new_parent, new_path, (size_t) (slash - new_path));
+            new_parent[slash - new_path] = '\0';
+        }
+        if (f->is_dir)
+            ret = ofs_enc_dir_policy(m->fs_id, old_path, &f->credential,
+                                     old_kek, sizeof(old_kek));
+        else
+            ret = ofs_enc_dir_policy(m->fs_id, old_parent, &f->credential,
+                                     old_kek, sizeof(old_kek));
+        if (ret == 0)
+            ret = ofs_enc_dir_policy(m->fs_id, new_parent, &f->credential,
+                                     new_kek, sizeof(new_kek));
+        if (ret != 0)
+            return pvfs_status(ret);
+        if (strcmp(old_kek, new_kek) != 0)
+            return STATUS_NOT_SAME_DEVICE;
+    }
+
+    if (f->enc.dirty)
+    {
+        ret = ofs_enc_flush(m->fs_id, f->fs_path, f->ref, &f->credential,
+                            &f->enc);
+        if (ret != 0)
+            return pvfs_status(ret);
+    }
 
     ret = fs_rename_on(m->fs_id, old_path, new_path, &f->credential);
     if (ret != 0)

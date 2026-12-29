@@ -4,7 +4,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$StageDir,
     [string]$OutDir = "dist",
-    [string]$ProductVersion = "2.9.8",
+    [string]$ProductVersion = "2.10.0",
     [string]$WinFspMsi = ""
 )
 # WinFspMsi is copied beside the product MSI as the runtime prerequisite.
