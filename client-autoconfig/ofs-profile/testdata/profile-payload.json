@@ -1,0 +1,34 @@
+{
+  "iss": "https://fs.org-b.example",
+  "profile_id": "fs.org-b.example/main",
+  "seq": 42,
+  "iat": 1798500000,
+  "exp": 1801092000,
+  "prev_hash": "sha256:9f2c",
+  "min_client_version": "2.11.0",
+  "servers": [
+    { "uri": "tcp://meta1.fs.org-b.example:3334", "fs": "scratch", "fs_id": 1944989574 }
+  ],
+  "transport": { "mode": "open-lan" },
+  "security": {
+    "mode": "pki",
+    "crypto_profile": "modern",
+    "client_key_alg": "ecdsa-p256-sha256",
+    "credential_ttl_secs": 300,
+    "cert_ttl_secs": 28800,
+    "agent_cert_ttl_secs": 900,
+    "ca_bundle_sha256": ["sha256:41ab"]
+  },
+  "ca_bundle_uri": "https://fs.org-b.example/orangefs/ca-bundle.pem",
+  "identity": {
+    "uid_authority": "lease",
+    "uid_pool": [500000, 999999],
+    "internal_issuers": ["https://login.org-b.example"]
+  },
+  "mounts": [
+    { "id": "scratch", "fs": "scratch", "root": "/", "label": "Scratch",
+      "windows": { "drive": "S:" }, "mac": { "dir": "Scratch" } }
+  ],
+  "encryption": [],
+  "revocation": { "feeds": [], "ssf_stream": null }
+}

@@ -1,0 +1,37 @@
+[package]
+name = "ofs-enroll"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OrangeFS enrollment service: profile publishing, CSR enrollment, UID leases, LDAP export"
+
+[[bin]]
+name = "ofs-enroll"
+path = "src/main.rs"
+
+[dependencies]
+ofs-profile.workspace = true
+anyhow.workspace = true
+axum = "0.8"
+base64.workspace = true
+hex.workspace = true
+rand.workspace = true
+rcgen = { version = "0.13", default-features = false, features = ["pem", "crypto", "ring", "x509-parser"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml = "0.8"
+tower-http = { version = "0.6", features = ["trace"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+x509-parser = "0.16"
+clap = { version = "4", features = ["derive"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[dev-dependencies]
+tempfile = "3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

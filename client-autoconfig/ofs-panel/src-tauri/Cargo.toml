@@ -1,0 +1,19 @@
+[package]
+name = "ofs-panel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OrangeFS tray and menu-bar control panel"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+ofs-agent.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = ["tray-icon"] }
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]

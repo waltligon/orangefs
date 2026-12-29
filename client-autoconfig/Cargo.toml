@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "ofs-profile",
+    "ofs-enroll",
+    "ofs-agent",
+    "ofs-test-idp",
+    "ofs-panel/src-tauri",
+]
+
+[workspace.package]
+version = "2.11.0"
+edition = "2021"
+license = "LGPL-2.1"
+repository = "https://github.com/omnibond/orangefs"
+
+[workspace.dependencies]
+ofs-profile = { path = "ofs-profile" }
+ofs-agent = { path = "ofs-agent" }
+anyhow = "1"
+base64 = "0.22"
+hex = "0.4"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+time = { version = "0.3", features = ["formatting", "parsing", "serde"] }
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"

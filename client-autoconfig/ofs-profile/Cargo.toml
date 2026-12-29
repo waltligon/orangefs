@@ -1,0 +1,24 @@
+[package]
+name = "ofs-profile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Signed OrangeFS client profile verification, OpenID Federation trust, and local policy"
+
+[dependencies]
+base64.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+url.workspace = true
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
+p384 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
+ed25519-dalek = { version = "2", features = ["pkcs8", "pem", "rand_core"] }
+rand.workspace = true
+x509-parser = "0.16"
+
+[dev-dependencies]
+tempfile = "3"
+rcgen = { version = "0.13", default-features = false, features = ["pem", "crypto", "ring"] }
