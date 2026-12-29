@@ -124,13 +124,23 @@ the shared `pint-crypto-enc` helpers. Writes update an in-memory copy.
 The object is rewritten once when the handle is flushed or closed, not
 once per write. Each rewrite uses a new data key.
 
-A flush writes the new ciphertext and header to a sibling in the same
-directory, copies the previous body and header to a backup sibling, then
-replaces the original object. If the replace fails, the backup is copied
-back. If the client stops between the body write and the header write,
-the next open restores the backup. The open handle stays on the same
-object. Sibling names end in `.ofs-new` or `.ofs-bak` and are omitted
-from directory listings.
+A new file in a policy directory gets `user.ofs.enc.hdr` before the
+create returns. If that header cannot be stored, the client removes the
+object and fails the create. A later write, overwrite, truncate, or size
+change of a headerless plaintext object in a policy directory fails
+closed and does not convert that object. Reads of plaintext that another
+client already stored may continue.
+
+A flush creates a new object in the same directory, encrypts the cached
+plaintext under a fresh data key bound to that new object's handle, and
+checks every chunk. It then renames the current name to a hidden backup
+and renames the new object onto the original name. The flushing handle
+switches to the new object. Readers see either the previous complete
+object or the new complete object. Recovery accepts a sibling only after
+GCM authentication, not from the stored size alone. Hidden names contain
+`.ofs-tmp.`, `.ofs-bak.`, or `.ofs-lock.`. `OFS_ENC_FAULT` names one
+step and makes that step fail; a value that starts with `crash-` stops
+the process at that step.
 
 An encrypted file is held in memory while it is written. The limit is
 256 MiB of plaintext per open file. A larger write fails with an out of

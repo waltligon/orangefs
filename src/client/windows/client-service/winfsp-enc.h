@@ -32,8 +32,16 @@ int ofs_enc_inherit_dir(PVFS_fs_id fs_id, const char *fs_path,
 int ofs_enc_dir_policy(PVFS_fs_id fs_id, const char *dir_path,
                        PVFS_credential *cred, char *kek_id, size_t kek_id_len);
 int ofs_enc_truncate(PVFS_fs_id fs_id, const char *fs_path,
-                     PVFS_object_ref ref, PVFS_credential *cred,
+                     PVFS_object_ref *ref, PVFS_credential *cred,
                      struct ofs_enc_file *ef, uint64_t new_size);
+/* Persist an empty encrypted object and its header on a newly created file. */
+int ofs_enc_seal_created(PVFS_fs_id fs_id, const char *fs_path,
+                         PVFS_object_ref ref, PVFS_credential *cred,
+                         struct ofs_enc_file *ef);
+/* 1 when a write must not store plaintext: the parent has a policy and
+   the object has no encryption header. */
+int ofs_enc_plaintext_blocked(PVFS_fs_id fs_id, const char *fs_path,
+                              PVFS_credential *cred);
 int ofs_enc_read(PVFS_object_ref ref, PVFS_credential *cred,
                  struct ofs_enc_file *ef, void *buf, uint64_t off,
                  uint32_t len, uint32_t *done);
@@ -44,8 +52,9 @@ int ofs_enc_write(PVFS_fs_id fs_id, const char *fs_path,
                   struct ofs_enc_file *ef, const void *buf, uint64_t off,
                   uint32_t len);
 int ofs_enc_flush(PVFS_fs_id fs_id, const char *fs_path,
-                  PVFS_object_ref ref, PVFS_credential *cred,
+                  PVFS_object_ref *ref, PVFS_credential *cred,
                   struct ofs_enc_file *ef);
 void ofs_enc_close(struct ofs_enc_file *ef);
+int ofs_enc_hidden_name(const char *name);
 
 #endif

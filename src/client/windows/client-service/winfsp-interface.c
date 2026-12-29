@@ -338,8 +338,23 @@ static NTSTATUS refresh_context(ofs_file_t *f, FSP_FSCTL_FILE_INFO *info)
             PVFS_util_release_sys_attr(&attr);
             return pvfs_status(eret);
         }
+        /* Recovery may have renamed a staged object onto this path. */
+        ret = sys_lookup_follow_links(f->mount->fs_id, f->fs_path,
+                                      &f->credential, &resp, &attr);
+        if (ret != 0)
+            return pvfs_status(ret);
+        f->ref = resp.ref;
         if (f->enc.encrypted)
+        {
+            eret = ofs_enc_detect(f->mount->fs_id, f->fs_path, &f->credential,
+                                  f->ref, &f->enc);
+            if (eret != 0)
+            {
+                PVFS_util_release_sys_attr(&attr);
+                return pvfs_status(eret);
+            }
             attr.size = (PVFS_size) f->enc.plain_size;
+        }
     }
     if (info != NULL)
         attr_to_file_info(f->mount, &attr, resp.ref.handle,
@@ -539,11 +554,40 @@ static NTSTATUS ofs_Create(FSP_FILE_SYSTEM *FileSystem,
         return pvfs_status(ret);
     }
 
+    /* Persist the header before any other opener can see the new object.
+       refresh_context used to clear the prepared encryption state because
+       the new object had no header yet. */
+    if ((CreateOptions & FILE_DIRECTORY_FILE) == 0 && f->enc.encrypted)
+    {
+        PVFS_object_ref created;
+        int eret;
+
+        created.fs_id = m->fs_id;
+        created.handle = handle;
+        eret = ofs_enc_seal_created(m->fs_id, fs_path, created, &f->credential,
+                                    &f->enc);
+        if (eret != 0)
+        {
+            fs_remove_on(m->fs_id, fs_path, &f->credential);
+            free_file_context(f);
+            return pvfs_status(eret);
+        }
+    }
+
     status = refresh_context(f, FileInfo);
     if (!NT_SUCCESS(status))
     {
+        if ((CreateOptions & FILE_DIRECTORY_FILE) == 0)
+            fs_remove_on(m->fs_id, fs_path, &f->credential);
         free_file_context(f);
         return status;
+    }
+    if ((CreateOptions & FILE_DIRECTORY_FILE) == 0 &&
+        ofs_enc_plaintext_blocked(m->fs_id, fs_path, &f->credential))
+    {
+        fs_remove_on(m->fs_id, fs_path, &f->credential);
+        free_file_context(f);
+        return STATUS_ACCESS_DENIED;
     }
 
     if (CreateOptions & FILE_DIRECTORY_FILE)
@@ -555,22 +599,8 @@ static NTSTATUS ofs_Create(FSP_FILE_SYSTEM *FileSystem,
             return pvfs_status(eret);
         }
     }
-    else
-    {
-        int eret = 0;
-        if (f->enc.encrypted)
-        {
-            eret = ofs_enc_write(m->fs_id, fs_path, f->ref, &f->credential,
-                                 &f->enc, "", 0, 0);
-            if (eret != 0)
-            {
-                free_file_context(f);
-                return pvfs_status(eret);
-            }
-            if (FileInfo != NULL)
-                FileInfo->FileSize = 0;
-        }
-    }
+    else if (f->enc.encrypted && FileInfo != NULL)
+        FileInfo->FileSize = 0;
 
     *PFileContext = f;
     return STATUS_SUCCESS;
@@ -630,8 +660,11 @@ static NTSTATUS ofs_Overwrite(FSP_FILE_SYSTEM *FileSystem,
     if (f->mount->cfg.read_only)
         return STATUS_MEDIA_WRITE_PROTECTED;
 
+    if (!f->enc.encrypted &&
+        ofs_enc_plaintext_blocked(f->mount->fs_id, f->fs_path, &f->credential))
+        return STATUS_ACCESS_DENIED;
     if (f->enc.encrypted)
-        ret = ofs_enc_truncate(f->mount->fs_id, f->fs_path, f->ref,
+        ret = ofs_enc_truncate(f->mount->fs_id, f->fs_path, &f->ref,
                                &f->credential, &f->enc, 0);
     else
         ret = fs_truncate_on(f->mount->fs_id, f->fs_path, 0, &f->credential);
@@ -661,7 +694,7 @@ static VOID ofs_Cleanup(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext,
     }
     else if (f->enc.dirty)
     {
-        ret = ofs_enc_flush(f->mount->fs_id, f->fs_path, f->ref,
+        ret = ofs_enc_flush(f->mount->fs_id, f->fs_path, &f->ref,
                             &f->credential, &f->enc);
         if (ret != 0)
             client_debug("winfsp: encrypted flush %s failed (%d)\n",
@@ -793,6 +826,10 @@ static NTSTATUS ofs_Write(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext,
 
     if (Length > 0)
     {
+        if (!f->enc.encrypted &&
+            ofs_enc_plaintext_blocked(f->mount->fs_id, f->fs_path,
+                                      &f->credential))
+            return STATUS_ACCESS_DENIED;
         if (f->enc.encrypted)
         {
             ret = ofs_enc_write(f->mount->fs_id, f->fs_path, f->ref,
@@ -833,7 +870,7 @@ static NTSTATUS ofs_Flush(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext,
 
     if (f->enc.dirty)
     {
-        ret = ofs_enc_flush(f->mount->fs_id, f->fs_path, f->ref,
+        ret = ofs_enc_flush(f->mount->fs_id, f->fs_path, &f->ref,
                             &f->credential, &f->enc);
         if (ret != 0)
             return pvfs_status(ret);
@@ -922,8 +959,11 @@ static NTSTATUS ofs_SetFileSize(FSP_FILE_SYSTEM *FileSystem,
         }
     }
 
+    if (!f->enc.encrypted &&
+        ofs_enc_plaintext_blocked(f->mount->fs_id, f->fs_path, &f->credential))
+        return STATUS_ACCESS_DENIED;
     if (f->enc.encrypted)
-        ret = ofs_enc_truncate(f->mount->fs_id, f->fs_path, f->ref,
+        ret = ofs_enc_truncate(f->mount->fs_id, f->fs_path, &f->ref,
                                &f->credential, &f->enc, NewSize);
     else
         ret = fs_truncate_on(f->mount->fs_id, f->fs_path, (PVFS_size) NewSize,
@@ -1046,7 +1086,7 @@ static NTSTATUS ofs_Rename(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext,
 
     if (f->enc.dirty)
     {
-        ret = ofs_enc_flush(m->fs_id, f->fs_path, f->ref, &f->credential,
+        ret = ofs_enc_flush(m->fs_id, f->fs_path, &f->ref, &f->credential,
                             &f->enc);
         if (ret != 0)
             return pvfs_status(ret);
@@ -1180,10 +1220,9 @@ static NTSTATUS fill_directory(ofs_file_t *f)
             size_t nlen = strlen(names[i]);
 
             /* Crash-recovery siblings stay out of directory listings. */
-            if (names[i][0] == '.' &&
-                ((nlen > 8 && strcmp(names[i] + nlen - 8, ".ofs-bak") == 0) ||
-                 (nlen > 8 && strcmp(names[i] + nlen - 8, ".ofs-new") == 0)))
+            if (ofs_enc_hidden_name(names[i]))
                 continue;
+            (void) nlen;
             /* handle is not returned per entry; 0 lets Windows treat the
                IndexNumber as unknown */
             if ((attrs[i].objtype & PVFS_TYPE_DIRECTORY) == 0)

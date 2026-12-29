@@ -7,12 +7,27 @@ checks that still need a stable LAN. They do not use a tunnel.
 
 Build OrangeFS with key and PKI security enabled, then:
 
-    bash scripts/windows-live/start-test-servers.sh /opt/orangefs /var/tmp/ofs-live C:WINDOWS-HOSTNAME
+    bash scripts/windows-live/start-test-servers.sh /opt/orangefs /var/tmp/ofs-live C:WINDOWS-HOSTNAME 192.168.1.10 Docker
 
-`C:WINDOWS-HOSTNAME` is the Windows computer name with a `C:` prefix. The
-script writes throwaway keys under `/var/tmp/ofs-live/client-secrets`.
-Copy that directory to the Windows machine. The servers listen on
-3335 (none), 3336 (key), and 3337 (PKI).
+`C:WINDOWS-HOSTNAME` is case-sensitive and must equal `C:` followed by
+the Windows `gethostname()` output. The fourth argument is the address
+Windows uses to reach this host. The script writes throwaway keys under
+`/var/tmp/ofs-live/client-secrets`, including two KEKs. `enc-a` uses the
+first KEK and `enc-b` uses the second. The key-mode trust store includes
+both the Windows issuer and `C:` plus this Linux host's `hostname`.
+The servers listen on 3335 (none), 3336 (key), and 3337 (PKI).
+
+PKI with `user-mode server` needs a server built with
+`--enable-security=cert`. The server checks the user certificate against
+`TrustStore`/`CAFile` and signs with `ServerKey`. LDAP is not required
+for `user-mode server`. The WinFsp client does not implement
+`user-mode ldap`.
+
+After a Windows write, check raw storage on the server:
+
+    bash scripts/windows-live/verify-raw-storage.sh /var/tmp/ofs-live/none/tab \
+      /var/tmp/ofs-live/client-secrets/enc/kek.ring /mixed/enc-a/file.bin /tmp/expected.bin
+
 
 Stop them by killing the pid files under `/var/tmp/ofs-live/*/server.pid`.
 
