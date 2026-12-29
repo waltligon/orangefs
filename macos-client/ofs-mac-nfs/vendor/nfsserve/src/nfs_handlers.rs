@@ -1209,8 +1209,21 @@ pub async fn nfsproc3_write(
         Err(_) => nfs::pre_op_attr::Void,
     };
 
+    let stable = args.stable != stable_how::UNSTABLE as u32;
     match context.vfs.write(id, args.offset, &args.data).await {
-        Ok(fattr) => {
+        Ok(mut fattr) => {
+            if stable {
+                match context.vfs.commit(id).await {
+                    Ok(v) => fattr = v,
+                    Err(stat) => {
+                        error!("stable write commit error {:?} --> {:?}", xid, stat);
+                        make_success_reply(xid).serialize(output)?;
+                        stat.serialize(output)?;
+                        nfs::wcc_data::default().serialize(output)?;
+                        return Ok(());
+                    }
+                }
+            }
             debug!("write success {:?} --> {:?}", xid, fattr);
             let res = WRITE3resok {
                 file_wcc: nfs::wcc_data {
@@ -1218,7 +1231,7 @@ pub async fn nfsproc3_write(
                     after: nfs::post_op_attr::attributes(fattr),
                 },
                 count: args.count,
-                committed: stable_how::FILE_SYNC,
+                committed: if stable { stable_how::FILE_SYNC } else { stable_how::UNSTABLE },
                 verf: context.vfs.serverid(),
             };
             make_success_reply(xid).serialize(output)?;
@@ -2185,7 +2198,7 @@ pub async fn nfsproc3_commit(
             return Ok(());
         },
     };
-    match context.vfs.getattr(id).await {
+    match context.vfs.commit(id).await {
         Ok(v) => {
             let res = COMMIT3resok {
                 file_wcc: nfs::wcc_data {

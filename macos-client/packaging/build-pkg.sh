@@ -83,43 +83,68 @@ retarget_binary() {
     fi
 }
 
-cd "$CRATE"
-if [ "$UNIVERSAL" = 1 ]; then
-    rustup target add aarch64-apple-darwin x86_64-apple-darwin >/dev/null
-    cargo build --release --features "$FEATURES" --target aarch64-apple-darwin
-    cargo build --release --features "$FEATURES" --target x86_64-apple-darwin
-    mkdir -p target/universal
-    lipo -create -output target/universal/ofs-mac-nfs \
-        target/aarch64-apple-darwin/release/ofs-mac-nfs \
-        target/x86_64-apple-darwin/release/ofs-mac-nfs
-    BIN=target/universal/ofs-mac-nfs
-    ARCH=universal
-else
-    cargo build --release --features "$FEATURES"
-    BIN=target/release/ofs-mac-nfs
-fi
+build_mode() {
+    local mode="$1" prefix="$2"
+    local extra=()
+    [ "$mode" = "none" ] && extra+=(OFS_NO_SECURITY=1)
+    (
+        cd "$CRATE"
+        env OFS_PREFIX="$prefix" OFS_SRC="${OFS_SRC:-$HERE/../..}" "${extra[@]}" \
+            cargo build --release --features orangefs
+        cp target/release/ofs-mac-nfs "$DIST/ofs-mac-nfs-$mode"
+    )
+}
 
 ROOT="$DIST/pkgroot"
 SCRIPTS="$DIST/pkgscripts"
-rm -rf "$ROOT" "$SCRIPTS"
+rm -rf "$ROOT" "$SCRIPTS" "$DIST"/ofs-mac-nfs-none "$DIST"/ofs-mac-nfs-key "$DIST"/ofs-mac-nfs-pki
 mkdir -p "$ROOT/usr/local/orangefs/bin" "$ROOT/usr/local/orangefs/lib" \
-         "$ROOT/usr/local/orangefs/share" "$SCRIPTS"
-install -m 0755 "$BIN" "$ROOT/usr/local/orangefs/bin/ofs-mac-nfs"
+         "$ROOT/usr/local/orangefs/share" "$SCRIPTS" "$DIST"
+
+KEY_PREFIX="${OFS_PREFIX_KEY:-${OFS_PREFIX:-}}"
+NONE_PREFIX="${OFS_PREFIX_NONE:-}"
+PKI_PREFIX="${OFS_PREFIX_PKI:-}"
+[ -n "$KEY_PREFIX" ] && [ -f "$KEY_PREFIX/lib/libpvfs2.dylib" ] || { echo "OFS_PREFIX_KEY/OFS_PREFIX must contain libpvfs2" >&2; exit 1; }
+[ -n "$NONE_PREFIX" ] && [ -f "$NONE_PREFIX/lib/libpvfs2.dylib" ] || { echo "OFS_PREFIX_NONE must contain the none-mode libpvfs2" >&2; exit 1; }
+[ -n "$PKI_PREFIX" ] && [ -f "$PKI_PREFIX/lib/libpvfs2.dylib" ] || { echo "OFS_PREFIX_PKI must contain the pki-mode libpvfs2" >&2; exit 1; }
+
+build_mode key "$KEY_PREFIX"
+build_mode none "$NONE_PREFIX"
+build_mode pki "$PKI_PREFIX"
+
+install -m 0755 "$HERE/ofs-mac-nfs-launch.sh" "$ROOT/usr/local/orangefs/bin/ofs-mac-nfs"
 install -m 0755 "$HERE/ofs-mount.sh" "$ROOT/usr/local/orangefs/bin/ofs-mount.sh"
 install -m 0755 "$HERE/uninstall.sh" "$ROOT/usr/local/orangefs/bin/ofs-uninstall.sh"
 install -m 0644 "$HERE/com.omnibond.orangefs-agent.plist" "$ROOT/usr/local/orangefs/share/"
 install -m 0644 "$HERE/com.omnibond.orangefs-mount.plist" "$ROOT/usr/local/orangefs/share/"
 install -m 0644 "$HERE/mac-nfs.conf.example" "$ROOT/usr/local/orangefs/share/"
-if [ "$FEATURES" = "orangefs" ] || echo "$FEATURES" | grep -q orangefs; then
-    bundle_dylibs "$ROOT/usr/local/orangefs/lib"
-    retarget_binary "$ROOT/usr/local/orangefs/bin/ofs-mac-nfs" "$ROOT/usr/local/orangefs/lib"
-fi
+
+bundle_mode() {
+    local mode="$1" prefix="$2"
+    local libdir="$ROOT/usr/local/orangefs/lib/$mode"
+    local bin="$ROOT/usr/local/orangefs/bin/ofs-mac-nfs-$mode"
+    mkdir -p "$libdir"
+    OFS_PREFIX="$prefix" bundle_dylibs "$libdir"
+    install -m 0755 "$DIST/ofs-mac-nfs-$mode" "$bin"
+    retarget_binary "$bin" "$libdir"
+    install_name_tool -delete_rpath @executable_path/../lib "$bin" 2>/dev/null || true
+    install_name_tool -add_rpath "@executable_path/../lib/$mode" "$bin" 2>/dev/null || true
+    # Drop build and Homebrew paths left by the link step.
+    if otool -L "$bin" "$libdir/libpvfs2.dylib" | grep -E '/opt/homebrew|/usr/local/opt|opt-orangefs|/repos/'; then
+        echo "bundled $mode binary depends on a build or Homebrew path" >&2
+        exit 1
+    fi
+}
+bundle_mode key "$KEY_PREFIX"
+bundle_mode none "$NONE_PREFIX"
+bundle_mode pki "$PKI_PREFIX"
+
 # launchd refuses a linker-signed binary (OS_REASON_CODESIGNING). An
 # ad-hoc signature is enough for a local install; Developer ID signing
 # stays optional and replaces this when SIGN_IDENTITY is set.
 if command -v codesign >/dev/null 2>&1; then
     SIGN_ID="${SIGN_IDENTITY:--}"
-    for f in "$ROOT/usr/local/orangefs/lib/"*.dylib "$ROOT/usr/local/orangefs/bin/ofs-mac-nfs"; do
+    for f in "$ROOT/usr/local/orangefs/lib/"*/*.dylib "$ROOT/usr/local/orangefs/bin/ofs-mac-nfs-"*; do
         [ -f "$f" ] || continue
         codesign --force --sign "$SIGN_ID" "$f"
     done

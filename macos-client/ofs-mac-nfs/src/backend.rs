@@ -148,6 +148,11 @@ pub trait FsBackend: Send + Sync {
 
     async fn write(&self, id: ObjId, offset: u64, data: &[u8]) -> FsResult<Attr>;
 
+    /// Flush buffered writes for this object. Default is a no-op.
+    async fn commit(&self, _id: ObjId) -> FsResult<()> {
+        Ok(())
+    }
+
     /// Create a regular file. "exclusive": fail with Exist if present.
     async fn create(
         &self,

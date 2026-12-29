@@ -196,7 +196,12 @@ probe_mount() {
         else
             ofs_unmount "$MNT"
             if [ "$expect" = "deny" ]; then
-                pass "$label"
+                if grep -Eiq 'permission|credential|certificate|signature|expired|revok|untrusted|denied|not permitted|auth' "$log" /tmp/ofs-mac-sec-server.log 2>/dev/null; then
+                    pass "$label"
+                else
+                    fail "$label (denied without an authentication error)"
+                    cat "$log" || true
+                fi
             else
                 fail "$label (mounted but I/O failed)"
                 cat "$log" || true
@@ -204,7 +209,12 @@ probe_mount() {
         fi
     else
         if [ "$expect" = "deny" ]; then
-            pass "$label"
+            if grep -Eiq 'permission|credential|certificate|signature|expired|revok|untrusted|denied|not permitted|auth' "$log" /tmp/ofs-mac-sec-server.log 2>/dev/null; then
+                pass "$label"
+            else
+                fail "$label (mount failed without an authentication error)"
+                cat "$log" || true
+            fi
         else
             fail "$label (mount_nfs failed)"
             cat "$log" || true

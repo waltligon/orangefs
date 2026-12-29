@@ -284,6 +284,16 @@ impl NFSFileSystem for MultiExport {
         }
     }
 
+    async fn commit(&self, id: fileid3) -> Result<fattr3, nfsstat3> {
+        match self.resolve(id)? {
+            None => Err(nfsstat3::NFS3ERR_ISDIR),
+            Some((ex, obj)) => {
+                self.exports[ex].backend.commit(obj).await.map_err(nfs_err)?;
+                self.attr_of(ex, obj).await
+            }
+        }
+    }
+
     async fn getattr(&self, id: fileid3) -> Result<fattr3, nfsstat3> {
         match self.resolve(id)? {
             None => Ok(synth_attr(SYNTH_ROOT, self.exports.len())),

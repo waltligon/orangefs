@@ -16,6 +16,7 @@ SERVERSRC += \
 	$(DIR)/dbpf-sync.c \
 	$(DIR)/dbpf-alt-aio.c \
 	$(DIR)/dbpf-null-aio.c \
+	$(DIR)/dbpf-aio-status.c \
 	$(DIR)/dbpf-bstream-direct.c
 
 ifeq ($(DATABASE_BACKEND),bdb)

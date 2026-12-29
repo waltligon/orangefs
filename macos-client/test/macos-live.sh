@@ -296,7 +296,7 @@ PY
     else
         fail "cross-policy rename mutated the tree"
     fi
-    mv "$MNT/mix/plain/note.txt" "$MNT/mix/enc-a/moved-in.txt"
+    mv "$MNT/mix/plain/note.txt" "$MNT/mix/enc-a/moved-in.txt" || fail "mv into encrypted folder exited nonzero"
     if PVFS2TAB_FILE="$TAB" PVFS2KEY_FILE="$KEY" "$PREFIX/bin/pvfs2-cp" "$FS/mix/enc-a/moved-in.txt" "$WORKDIR/raw-moved.bin" \
         && ! grep -q PLAINTEXT-MARKER-mac "$WORKDIR/raw-moved.bin" \
         && [ "$(cat "$MNT/mix/enc-a/moved-in.txt")" = "PLAINTEXT-MARKER-mac" ]; then
@@ -304,7 +304,7 @@ PY
     else
         fail "mv copy into encrypted folder"
     fi
-    mv "$MNT/mix/enc-a/moved-in.txt" "$MNT/mix/plain/moved-out.txt"
+    mv "$MNT/mix/enc-a/moved-in.txt" "$MNT/mix/plain/moved-out.txt" || fail "mv out of encrypted folder exited nonzero"
     if [ "$(cat "$MNT/mix/plain/moved-out.txt")" = "PLAINTEXT-MARKER-mac" ] \
         && PVFS2TAB_FILE="$TAB" PVFS2KEY_FILE="$KEY" "$PREFIX/bin/pvfs2-cp" "$FS/mix/plain/moved-out.txt" "$WORKDIR/raw-moved-out.bin" \
         && grep -q PLAINTEXT-MARKER-mac "$WORKDIR/raw-moved-out.bin"; then
@@ -352,18 +352,19 @@ do {
         fail "FileManager move did not fall back after EXDEV"
     fi
     rm -rf /tmp/ofs-mix-copy
-    cp -R "$MNT/mix" /tmp/ofs-mix-copy
-    if [ "$(cat /tmp/ofs-mix-copy/enc-a/secret.txt)" = "PLAINTEXT-MARKER-mac" ]; then
+    if cp -R "$MNT/mix" /tmp/ofs-mix-copy && diff -rq "$MNT/mix" /tmp/ofs-mix-copy >/tmp/ofs-mix-copy.diff; then
         pass "cp -R of mixed tree"
     else
         fail "cp -R mixed tree"
+        cat /tmp/ofs-mix-copy.diff 2>/dev/null || true
     fi
     rm -rf /tmp/ofs-mix-rsync
-    rsync -a "$MNT/mix/" /tmp/ofs-mix-rsync/
-    if [ "$(cat /tmp/ofs-mix-rsync/enc-b/other.txt)" = "PLAINTEXT-MARKER-mac" ]; then
+    if perl -e 'alarm 60; exec @ARGV' rsync -a "$MNT/mix/" /tmp/ofs-mix-rsync/ \
+        && diff -rq "$MNT/mix" /tmp/ofs-mix-rsync >/tmp/ofs-mix-rsync.diff; then
         pass "rsync of mixed tree"
     else
         fail "rsync mixed tree"
+        cat /tmp/ofs-mix-rsync.diff 2>/dev/null || true
     fi
     got="$(PVFS2TAB_FILE="$TAB" PVFS2KEY_FILE="$KEY" "$ENC" get --kek-ring "$WORKDIR/kek.ring" "$FS/mix/enc-a/secret.txt" -)"
     if [ "$got" = "PLAINTEXT-MARKER-mac" ]; then

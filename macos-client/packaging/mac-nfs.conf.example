@@ -14,6 +14,8 @@ mount_base = __HOME__/OrangeFS
 # client_key = __HOME__/Library/Application Support/OrangeFS/client-key.pem
 # issuer_host = mac-client
 cred_ttl = 3600
+# Security mode of the installed client: none, key, or pki.
+# security = key
 # One libpvfs2 caller at a time. Concurrent sysint calls abort the
 # Darwin server and can crash the client completion queue.
 io_threads = 1

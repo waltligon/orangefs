@@ -80,16 +80,21 @@ A rename is a normal rename only when the source and destination
 directories have the same effective policy: both have no policy, or both
 name the same KEK id. Any other move, including a move between different
 KEK ids and a move of a whole directory, is refused with `EXDEV`
-(`NFS3ERR_XDEV`). Tools that understand `EXDEV`, such as `mv` and Finder,
-fall back to copy-then-delete. The copy is written under the destination
-directory policy. A caller that issues `rename(2)` itself and does not
-fall back sees `EXDEV`.
+(`NFS3ERR_XDEV`). `mv` and `FileManager` fall back to copy-then-delete after `EXDEV`.
+The copy is written under the destination directory policy. A caller
+that issues `rename(2)` itself and does not fall back sees `EXDEV`.
+Finder fallback is recorded only after a same-volume control move.
 
-In-place writes, appends and truncates of an `OFSENC1` object rewrite the
-whole object under a fresh DEK, so a (key, nonce) pair is not reused.
+Writes, appends and truncates of an `OFSENC1` object stage a new
+ciphertext under a fresh DEK and replace the header. The name, mode,
+and other attributes stay on the original object. The header is never
+removed. A missing key or a transient error leaves the previous
+authenticated version in place. Encrypted files are limited to 256 MiB.
 
 ## Current limits
 
+- Encrypted objects larger than 256 MiB are refused with `EFBIG`.
+- `io_threads` must be 1.
 - NFSv3 only; no NLM locking (mount with `nolocks`).
 - LOOKUP `..` inside an OrangeFS export relies on parents learned while
   walking the tree; an unknown parent resolves to the directory itself.

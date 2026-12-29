@@ -194,8 +194,8 @@ impl Config {
                 return Err(format!("duplicate export name '{}'", e.name));
             }
         }
-        if self.io_threads == 0 {
-            return Err("io_threads must be >= 1".into());
+        if self.io_threads != 1 {
+            return Err("io_threads must be 1; concurrent libpvfs2 calls are unsafe on Darwin".into());
         }
         Ok(())
     }

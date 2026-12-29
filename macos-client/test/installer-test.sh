@@ -32,7 +32,14 @@ fi
 [ -x /usr/local/orangefs/bin/ofs-mount.sh ] && pass "pkg installed ofs-mount.sh" || fail "ofs-mount.sh missing"
 [ -x /usr/local/orangefs/bin/ofs-uninstall.sh ] && pass "pkg installed uninstaller" || fail "uninstaller missing"
 [ -f /usr/local/orangefs/share/mac-nfs.conf.example ] && pass "pkg installed sample config" || fail "sample config missing"
-[ -f /usr/local/orangefs/lib/libpvfs2.dylib ] && pass "pkg bundled libpvfs2" || fail "libpvfs2 missing from pkg"
+[ -f /usr/local/orangefs/lib/key/libpvfs2.dylib ] && pass "pkg bundled key libpvfs2" || fail "key libpvfs2 missing from pkg"
+[ -f /usr/local/orangefs/lib/none/libpvfs2.dylib ] && pass "pkg bundled none libpvfs2" || fail "none libpvfs2 missing from pkg"
+[ -f /usr/local/orangefs/lib/pki/libpvfs2.dylib ] && pass "pkg bundled pki libpvfs2" || fail "pki libpvfs2 missing from pkg"
+if otool -L /usr/local/orangefs/bin/ofs-mac-nfs-key /usr/local/orangefs/lib/key/libpvfs2.dylib | grep -E '/opt/homebrew|/usr/local/opt|opt-orangefs'; then
+    fail "bundled binary depends on a build or Homebrew path"
+else
+    pass "bundled binaries have no Homebrew or build-path dependencies"
+fi
 [ -f "$AGENT" ] && pass "launchd agent installed" || fail "launchd agent missing"
 [ -f "$MOUNT_AGENT" ] && pass "launchd mount agent installed" || fail "launchd mount agent missing"
 [ -f "$CONF" ] && pass "installer wrote user config" || fail "user config missing"

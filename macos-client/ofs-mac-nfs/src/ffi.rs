@@ -62,6 +62,7 @@ extern "C" {
     fn ofs_free(p: *mut c_void);
     fn ofs_setattr(cred: *const c_void, fs: i32, h: u64, mask: u32, mode: u32, uid: u32, gid: u32, atime: u64, mtime: u64) -> c_int;
     fn ofs_truncate(cred: *const c_void, fs: i32, h: u64, size: u64) -> c_int;
+    fn ofs_commit(cred: *const c_void, fs: i32, h: u64) -> c_int;
     fn ofs_symlink(cred: *const c_void, fs: i32, parent: u64, name: *const c_char, target: *const c_char, uid: u32, gid: u32, out: *mut u64) -> c_int;
     fn ofs_readlink(cred: *const c_void, fs: i32, h: u64, buf: *mut c_char, buflen: usize) -> c_int;
     fn ofs_statfs(cred: *const c_void, fs: i32, total: *mut u64, avail: *mut u64) -> c_int;
@@ -247,6 +248,10 @@ pub fn truncate(c: &Cred, fs: i32, h: u64, size: u64) -> R<()> {
     chk(with_lib(|| unsafe { ofs_truncate(c.p(), fs, h, size) }))
 }
 
+pub fn commit(c: &Cred, fs: i32, h: u64) -> R<()> {
+    chk(with_lib(|| unsafe { ofs_commit(c.p(), fs, h) }))
+}
+
 pub fn statfs(c: &Cred, fs: i32) -> R<(u64, u64)> {
     let mut t = 0u64;
     let mut a = 0u64;
@@ -301,6 +306,9 @@ pub fn readdir_all(c: &Cred, fs: i32, dir: u64) -> R<Vec<DirEnt>> {
             for i in 0..count as usize {
                 let d = unsafe { &*arr.add(i) };
                 let name = unsafe { CStr::from_ptr(d.name.as_ptr()) }.to_string_lossy().into_owned();
+                if name.is_empty() {
+                    continue;
+                }
                 out.push(DirEnt { name, kind: d.kind, handle: d.handle });
             }
             unsafe { ofs_free(arr as *mut c_void) };

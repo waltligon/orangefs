@@ -326,6 +326,12 @@ impl FsBackend for OrangeFsBackend {
         self.getattr(id).await
     }
 
+    async fn commit(&self, id: ObjId) -> FsResult<()> {
+        let c = self.creds.get()?;
+        let fs = self.fs;
+        self.pool.run(move || ffi::commit(&c, fs, id)).await.map_err(map_err)
+    }
+
     async fn create(&self, dir: ObjId, name: &str, set: &SetAttr, exclusive: bool) -> FsResult<(ObjId, Attr)> {
         check_name(name)?;
         if !exclusive {
