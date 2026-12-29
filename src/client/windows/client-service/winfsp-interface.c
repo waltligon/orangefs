@@ -1177,6 +1177,13 @@ static NTSTATUS fill_directory(ofs_file_t *f)
             break;
         for (i = 0; i < count; i++)
         {
+            size_t nlen = strlen(names[i]);
+
+            /* Crash-recovery siblings stay out of directory listings. */
+            if (names[i][0] == '.' &&
+                ((nlen > 8 && strcmp(names[i] + nlen - 8, ".ofs-bak") == 0) ||
+                 (nlen > 8 && strcmp(names[i] + nlen - 8, ".ofs-new") == 0)))
+                continue;
             /* handle is not returned per entry; 0 lets Windows treat the
                IndexNumber as unknown */
             if ((attrs[i].objtype & PVFS_TYPE_DIRECTORY) == 0)

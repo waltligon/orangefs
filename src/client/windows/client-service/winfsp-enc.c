@@ -3,6 +3,7 @@
  * Uses the same header, policy xattr and chunk format as pvfs2-enc.
  */
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -15,6 +16,9 @@
 #include "winfsp-enc.h"
 
 extern PORANGEFS_OPTIONS goptions;
+
+static int enc_recover(PVFS_fs_id fs_id, const char *fs_path,
+                       PVFS_object_ref ref, PVFS_credential *cred);
 
 int ofs_enc_load_kek(const char *kek_id, unsigned char kek[OFS_ENC_KEK_LEN])
 {
@@ -68,6 +72,12 @@ int ofs_enc_detect(PVFS_fs_id fs_id, const char *fs_path,
     int ret;
 
     memset(ef, 0, sizeof(*ef));
+    ret = fs_geteattr_on(fs_id, (char *) fs_path, cred, OFS_ENC_XATTR_NAME,
+                         hbuf, sizeof(hbuf), &hlen);
+    if (ret != 0 && ret != 1)
+        return ret;
+    if (enc_recover(fs_id, fs_path, ref, cred) != 0)
+        return -PVFS_EIO;
     ret = fs_geteattr_on(fs_id, (char *) fs_path, cred, OFS_ENC_XATTR_NAME,
                          hbuf, sizeof(hbuf), &hlen);
     if (ret == 1)
@@ -196,6 +206,8 @@ static int cache_reserve(struct ofs_enc_file *ef, uint64_t need)
 {
     unsigned char *grown;
 
+    if (need > OFS_ENC_CACHE_MAX)
+        return -PVFS_ENOMEM;
     if (need <= ef->cache_cap)
         return 0;
     grown = (unsigned char *) realloc(ef->cache, (size_t) (need ? need : 1));
@@ -284,6 +296,8 @@ static int cache_load(PVFS_object_ref ref, PVFS_credential *cred,
 
     if (ef->cache != NULL)
         return 0;
+    if (ef->plain_size > OFS_ENC_CACHE_MAX)
+        return -PVFS_ENOMEM;
     plain = (unsigned char *) calloc(1, (size_t) (ef->plain_size ? ef->plain_size : 1));
     if (plain == NULL)
         return -PVFS_ENOMEM;
@@ -343,6 +357,278 @@ int ofs_enc_write(PVFS_fs_id fs_id, const char *fs_path,
     return 0;
 }
 
+static int sibling_path(const char *fs_path, const char *suffix,
+                        char *out, size_t out_len)
+{
+    char parent[PVFS_PATH_MAX];
+    const char *base;
+
+    if (parent_path(fs_path, parent, sizeof(parent)) != 0)
+        return -1;
+    base = strrchr(fs_path, '/');
+    base = (base == NULL) ? fs_path : base + 1;
+    if (base[0] == '\0')
+        return -1;
+    if (strcmp(parent, "/") == 0)
+        _snprintf(out, out_len, "/.%s%s", base, suffix);
+    else
+        _snprintf(out, out_len, "%s/.%s%s", parent, base, suffix);
+    out[out_len - 1] = '\0';
+    return 0;
+}
+
+static int ref_of(PVFS_fs_id fs_id, const char *path, PVFS_credential *cred,
+                  PVFS_object_ref *ref)
+{
+    PVFS_handle handle = 0;
+    int ret = fs_lookup_on(fs_id, (char *) path, cred, &handle);
+
+    if (ret != 0)
+        return ret;
+    ref->fs_id = fs_id;
+    ref->handle = handle;
+    return 0;
+}
+
+static int object_bytes(PVFS_object_ref ref, PVFS_credential *cred,
+                        uint64_t *size)
+{
+    PVFS_sysresp_getattr resp;
+    int ret;
+
+    memset(&resp, 0, sizeof(resp));
+    ret = PVFS_sys_getattr(ref, PVFS_ATTR_SYS_SIZE, cred, &resp, NULL);
+    if (ret != 0)
+        return ret;
+    *size = (uint64_t) resp.attr.size;
+    PVFS_util_release_sys_attr(&resp.attr);
+    return 0;
+}
+
+static int set_header_ref(PVFS_object_ref ref, PVFS_credential *cred,
+                          const char *hbuf)
+{
+    PVFS_ds_keyval k, v;
+    char key[64];
+
+    memset(&k, 0, sizeof(k));
+    memset(&v, 0, sizeof(v));
+    strncpy(key, OFS_ENC_XATTR_NAME, sizeof(key) - 1);
+    k.buffer = key;
+    k.buffer_sz = (int32_t) strlen(key) + 1;
+    v.buffer = (char *) hbuf;
+    v.buffer_sz = (int32_t) strlen(hbuf) + 1;
+    return PVFS_sys_seteattr(ref, cred, &k, &v, 0, NULL);
+}
+
+static int copy_ref_bytes(PVFS_object_ref src, PVFS_object_ref dst,
+                          uint64_t size, PVFS_credential *cred)
+{
+    unsigned char buf[64 * 1024];
+    uint64_t off = 0;
+    int ret;
+
+    ret = PVFS_sys_truncate(dst, 0, cred, NULL);
+    if (ret != 0)
+        return ret;
+    while (off < size)
+    {
+        size_t chunk = (size - off) > sizeof(buf) ? sizeof(buf)
+                                                  : (size_t) (size - off);
+        PVFS_size got = 0, wrote = 0;
+
+        ret = fs_io2(PVFS_IO_READ, src, buf, chunk, off, &got, cred);
+        if (ret != 0 || got != (PVFS_size) chunk)
+            return ret != 0 ? ret : -PVFS_EIO;
+        ret = fs_io2(PVFS_IO_WRITE, dst, buf, chunk, off, &wrote, cred);
+        if (ret != 0 || wrote != (PVFS_size) chunk)
+            return ret != 0 ? ret : -PVFS_EIO;
+        off += chunk;
+    }
+    return 0;
+}
+
+static int write_staged(PVFS_fs_id fs_id, const char *path,
+                        PVFS_credential *cred, const unsigned char *ct,
+                        uint64_t disk, const char *hbuf)
+{
+    PVFS_object_ref ref;
+    PVFS_handle handle = 0;
+    PVFS_size wrote = 0;
+    int ret;
+
+    fs_remove_on(fs_id, (char *) path, cred);
+    ret = fs_create_on(fs_id, (char *) path, cred, &handle, 0600);
+    if (ret != 0)
+        return ret;
+    ref.fs_id = fs_id;
+    ref.handle = handle;
+    if (disk > 0)
+    {
+        ret = fs_io2(PVFS_IO_WRITE, ref, (void *) ct, (size_t) disk, 0,
+                     &wrote, cred);
+        if (ret != 0 || wrote != (PVFS_size) disk)
+            return ret != 0 ? ret : -PVFS_EIO;
+    }
+    return set_header_ref(ref, cred, hbuf);
+}
+
+static int header_matches(PVFS_fs_id fs_id, const char *path,
+                          PVFS_credential *cred, PVFS_object_ref ref)
+{
+    char hbuf[OFS_ENC_HDR_MAX];
+    size_t hlen = 0;
+    PINT_enc_header hdr;
+    uint64_t size = 0;
+    int ret;
+
+    ret = fs_geteattr_on(fs_id, (char *) path, cred, OFS_ENC_XATTR_NAME,
+                         hbuf, sizeof(hbuf), &hlen);
+    if (ret != 0)
+        return 0;
+    if (PINT_enc_header_decode(hbuf, hlen, &hdr) != OFS_ENC_OK)
+        return 0;
+    if (object_bytes(ref, cred, &size) != 0)
+        return 0;
+    return size == PINT_enc_disk_size(hdr.plaintext_size, hdr.chunk_size);
+}
+
+static int restore_backup(PVFS_fs_id fs_id, const char *fs_path,
+                          const char *bak, PVFS_object_ref ref,
+                          PVFS_credential *cred)
+{
+    PVFS_object_ref bak_ref;
+    char hbuf[OFS_ENC_HDR_MAX];
+    size_t hlen = 0;
+    uint64_t size = 0;
+    int ret;
+
+    ret = ref_of(fs_id, bak, cred, &bak_ref);
+    if (ret != 0)
+        return ret;
+    if (!header_matches(fs_id, bak, cred, bak_ref))
+    {
+        /* A backup of a file that had no header yet is an empty object. */
+        if (object_bytes(bak_ref, cred, &size) != 0 || size != 0)
+            return -PVFS_EIO;
+    }
+    ret = object_bytes(bak_ref, cred, &size);
+    if (ret != 0)
+        return ret;
+    ret = copy_ref_bytes(bak_ref, ref, size, cred);
+    if (ret != 0)
+        return ret;
+    ret = fs_geteattr_on(fs_id, (char *) bak, cred, OFS_ENC_XATTR_NAME,
+                         hbuf, sizeof(hbuf), &hlen);
+    if (ret == 0)
+    {
+        ret = set_header_ref(ref, cred, hbuf);
+        if (ret != 0)
+            return ret;
+        return header_matches(fs_id, fs_path, cred, ref) ? 0 : -PVFS_EIO;
+    }
+    return 0;
+}
+
+/* If a previous flush died between the body write and the header write,
+   the backup sibling still holds the previous matched object. */
+static int enc_recover(PVFS_fs_id fs_id, const char *fs_path,
+                       PVFS_object_ref ref, PVFS_credential *cred)
+{
+    char bak[PVFS_PATH_MAX], staged[PVFS_PATH_MAX];
+    char hbuf[OFS_ENC_HDR_MAX];
+    size_t hlen = 0;
+    PVFS_handle bak_handle = 0;
+    int has_hdr;
+
+    if (fs_path == NULL)
+        return 0;
+    has_hdr = fs_geteattr_on(fs_id, (char *) fs_path, cred, OFS_ENC_XATTR_NAME,
+                             hbuf, sizeof(hbuf), &hlen) == 0;
+    if (has_hdr && header_matches(fs_id, fs_path, cred, ref))
+    {
+        if (sibling_path(fs_path, ".ofs-new", staged, sizeof(staged)) == 0)
+            fs_remove_on(fs_id, staged, cred);
+        if (sibling_path(fs_path, ".ofs-bak", bak, sizeof(bak)) == 0)
+            fs_remove_on(fs_id, bak, cred);
+        return 0;
+    }
+    if (sibling_path(fs_path, ".ofs-bak", bak, sizeof(bak)) != 0)
+        return has_hdr ? -PVFS_EIO : 0;
+    if (fs_lookup_on(fs_id, bak, cred, &bak_handle) != 0)
+        return has_hdr ? -PVFS_EIO : 0;
+    return restore_backup(fs_id, fs_path, bak, ref, cred);
+}
+
+static int enc_stage_and_replace(PVFS_fs_id fs_id, const char *fs_path,
+                                 PVFS_object_ref ref, PVFS_credential *cred,
+                                 const unsigned char *ct, uint64_t disk,
+                                 const char *hbuf)
+{
+    char bak[PVFS_PATH_MAX], staged[PVFS_PATH_MAX];
+    PVFS_object_ref bak_ref;
+    char old_hdr[OFS_ENC_HDR_MAX];
+    size_t old_hlen = 0;
+    uint64_t old_size = 0;
+    PVFS_size wrote = 0;
+    int ret, had_hdr;
+
+    if (fs_path == NULL ||
+        sibling_path(fs_path, ".ofs-bak", bak, sizeof(bak)) != 0 ||
+        sibling_path(fs_path, ".ofs-new", staged, sizeof(staged)) != 0)
+        return -PVFS_EINVAL;
+
+    ret = enc_recover(fs_id, fs_path, ref, cred);
+    if (ret != 0)
+        return ret;
+
+    ret = write_staged(fs_id, staged, cred, ct, disk, hbuf);
+    if (ret != 0)
+    {
+        fs_remove_on(fs_id, staged, cred);
+        return ret;
+    }
+
+    had_hdr = fs_geteattr_on(fs_id, (char *) fs_path, cred, OFS_ENC_XATTR_NAME,
+                             old_hdr, sizeof(old_hdr), &old_hlen) == 0;
+    ret = object_bytes(ref, cred, &old_size);
+    if (ret != 0)
+        return ret;
+
+    fs_remove_on(fs_id, bak, cred);
+    ret = fs_create_on(fs_id, bak, cred, &bak_ref.handle, 0600);
+    if (ret != 0)
+        return ret;
+    bak_ref.fs_id = fs_id;
+    ret = copy_ref_bytes(ref, bak_ref, old_size, cred);
+    if (ret == 0 && had_hdr)
+        ret = set_header_ref(bak_ref, cred, old_hdr);
+    if (ret != 0)
+    {
+        fs_remove_on(fs_id, bak, cred);
+        fs_remove_on(fs_id, staged, cred);
+        return ret;
+    }
+
+    ret = PVFS_sys_truncate(ref, 0, cred, NULL);
+    if (ret == 0 && disk > 0)
+        ret = fs_io2(PVFS_IO_WRITE, ref, (void *) ct, (size_t) disk, 0,
+                     &wrote, cred);
+    if (ret == 0 && disk > 0 && wrote != (PVFS_size) disk)
+        ret = -PVFS_EIO;
+    if (ret == 0)
+        ret = set_header_ref(ref, cred, hbuf);
+    if (ret != 0 || !header_matches(fs_id, fs_path, cred, ref))
+    {
+        restore_backup(fs_id, fs_path, bak, ref, cred);
+        return ret != 0 ? ret : -PVFS_EIO;
+    }
+
+    fs_remove_on(fs_id, staged, cred);
+    fs_remove_on(fs_id, bak, cred);
+    return 0;
+}
+
 int ofs_enc_flush(PVFS_fs_id fs_id, const char *fs_path,
                   PVFS_object_ref ref, PVFS_credential *cred,
                   struct ofs_enc_file *ef)
@@ -350,17 +636,12 @@ int ofs_enc_flush(PVFS_fs_id fs_id, const char *fs_path,
     unsigned char kek[OFS_ENC_KEK_LEN], oid[OFS_ENC_OID_LEN];
     unsigned char *ct = NULL;
     PINT_enc_header hdr;
+    PINT_enc_ctx newctx;
     char hbuf[OFS_ENC_HDR_MAX];
     size_t hlen = 0;
     uint64_t n, i, disk, new_size;
     uint32_t cs;
-    PVFS_size wrote = 0;
-    PVFS_ds_keyval k, v;
-    char key[64];
     int ret;
-
-    (void) fs_id;
-    (void) fs_path;
 
     if (ef == NULL || !ef->dirty)
         return 0;
@@ -380,55 +661,62 @@ int ofs_enc_flush(PVFS_fs_id fs_id, const char *fs_path,
         return -PVFS_EACCES;
 
     /* Fresh DEK on every flush so a rewritten chunk never reuses the
-       previous AES-GCM nonce under the same key. */
+       previous AES-GCM nonce under the same key. Writes only dirty the
+       in-memory cache; the object is rewritten once per flush or close. */
     PINT_enc_oid_from_handle((uint32_t) ref.fs_id, (uint64_t) ref.handle, oid);
-    PINT_enc_ctx_cleanse(&ef->ctx);
-    if (PINT_enc_ctx_create(&ef->ctx, oid, new_size, cs, kek, ef->kek_id, &hdr)
+    memset(&newctx, 0, sizeof(newctx));
+    if (PINT_enc_ctx_create(&newctx, oid, new_size, cs, kek, ef->kek_id, &hdr)
         != OFS_ENC_OK)
     {
         OPENSSL_cleanse(kek, sizeof(kek));
         return -PVFS_EIO;
     }
-    OPENSSL_cleanse(kek, sizeof(kek));
 
     n = PINT_enc_chunk_count(new_size, cs);
     disk = PINT_enc_disk_size(new_size, cs);
     ct = (unsigned char *) malloc((size_t) (disk ? disk : 1));
     if (ct == NULL)
+    {
+        PINT_enc_ctx_cleanse(&newctx);
+        OPENSSL_cleanse(kek, sizeof(kek));
         return -PVFS_ENOMEM;
+    }
     for (i = 0; i < n; i++)
     {
         uint32_t plen = PINT_enc_chunk_plain_len(new_size, cs, i);
-        if (PINT_enc_encrypt_chunk(&ef->ctx, i, ef->cache + i * cs, plen,
+        if (PINT_enc_encrypt_chunk(&newctx, i, ef->cache + i * cs, plen,
                                    ct + i * (cs + OFS_ENC_TAG_LEN))
             != OFS_ENC_OK)
         {
             free(ct);
+            PINT_enc_ctx_cleanse(&newctx);
+            OPENSSL_cleanse(kek, sizeof(kek));
             return -PVFS_EIO;
         }
     }
 
-    ret = PVFS_sys_truncate(ref, 0, cred, NULL);
-    if (ret == 0 && disk > 0)
-        ret = fs_io2(PVFS_IO_WRITE, ref, ct, (size_t) disk, 0, &wrote, cred);
-    free(ct);
-    if (ret != 0 || (disk > 0 && wrote != (PVFS_size) disk))
-        return ret != 0 ? ret : -PVFS_EIO;
-
     if (PINT_enc_header_encode(&hdr, hbuf, sizeof(hbuf), &hlen) != OFS_ENC_OK)
+    {
+        free(ct);
+        PINT_enc_ctx_cleanse(&newctx);
+        OPENSSL_cleanse(kek, sizeof(kek));
         return -PVFS_EIO;
+    }
 
-    memset(&k, 0, sizeof(k));
-    memset(&v, 0, sizeof(v));
-    strncpy(key, OFS_ENC_XATTR_NAME, sizeof(key) - 1);
-    k.buffer = key;
-    k.buffer_sz = (int32_t) strlen(key) + 1;
-    v.buffer = hbuf;
-    v.buffer_sz = (int32_t) strlen(hbuf) + 1;
-    ret = PVFS_sys_seteattr(ref, cred, &k, &v, 0, NULL);
-    if (ret == 0)
-        ef->dirty = 0;
-    return ret;
+    ret = enc_stage_and_replace(fs_id, fs_path, ref, cred, ct, disk, hbuf);
+    free(ct);
+    if (ret != 0)
+    {
+        PINT_enc_ctx_cleanse(&newctx);
+        OPENSSL_cleanse(kek, sizeof(kek));
+        return ret;
+    }
+
+    PINT_enc_ctx_cleanse(&ef->ctx);
+    ef->ctx = newctx;
+    OPENSSL_cleanse(kek, sizeof(kek));
+    ef->dirty = 0;
+    return 0;
 }
 
 int ofs_enc_truncate(PVFS_fs_id fs_id, const char *fs_path,

@@ -25,6 +25,9 @@ int ofs_enc_plain_size(PVFS_fs_id fs_id, const char *fs_path,
                        PVFS_credential *cred, uint64_t *plain_size);
 int ofs_enc_inherit_dir(PVFS_fs_id fs_id, const char *fs_path,
                         PVFS_credential *cred);
+/* Plaintext held in memory for one open encrypted file. */
+#define OFS_ENC_CACHE_MAX (256ull * 1024ull * 1024ull)
+
 /* kek_id is empty when the directory has no encryption policy. */
 int ofs_enc_dir_policy(PVFS_fs_id fs_id, const char *dir_path,
                        PVFS_credential *cred, char *kek_id, size_t kek_id_len);

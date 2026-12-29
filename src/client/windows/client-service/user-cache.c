@@ -29,6 +29,22 @@
 /* amount of time cache mgmt thread sleeps (ms) */
 #define USER_THREAD_SLEEP_TIME    60000
 
+static HANDLE user_cache_stop_event;
+
+void user_cache_thread_prepare(void)
+{
+    if (user_cache_stop_event == NULL)
+        user_cache_stop_event = CreateEvent(NULL, TRUE, FALSE, NULL);
+    else
+        ResetEvent(user_cache_stop_event);
+}
+
+void user_cache_thread_stop(void)
+{
+    if (user_cache_stop_event != NULL)
+        SetEvent(user_cache_stop_event);
+}
+
 extern PORANGEFS_OPTIONS goptions;
 
 struct qhash_table *user_cache;
@@ -202,10 +218,18 @@ unsigned int user_cache_thread(void *options)
     struct user_entry *entry;
     time_t now;
 
+    if (user_cache_stop_event == NULL)
+        user_cache_stop_event = CreateEvent(NULL, TRUE, FALSE, NULL);
+
     /* remove expired user entries from user cache */
     do
-    {        
-        Sleep(USER_THREAD_SLEEP_TIME);
+    {
+        if (user_cache_stop_event != NULL &&
+            WaitForSingleObject(user_cache_stop_event,
+                                USER_THREAD_SLEEP_TIME) == WAIT_OBJECT_0)
+            break;
+        if (user_cache_stop_event == NULL)
+            Sleep(USER_THREAD_SLEEP_TIME);
 
         client_debug("user_cache_thread: checking\n");
 

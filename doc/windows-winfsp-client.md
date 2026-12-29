@@ -120,7 +120,23 @@ The WinFsp backend encrypts and decrypts OFSENC1 objects transparently.
 A file created in a directory that carries `user.ofs.enc.policy` is stored
 as ciphertext with a `user.ofs.enc.hdr` xattr; reads return plaintext.
 Range reads, partial writes, append and truncate rewrite the object with
-the shared `pint-crypto-enc` helpers. File creates and directory creates
+the shared `pint-crypto-enc` helpers. Writes update an in-memory copy.
+The object is rewritten once when the handle is flushed or closed, not
+once per write. Each rewrite uses a new data key.
+
+A flush writes the new ciphertext and header to a sibling in the same
+directory, copies the previous body and header to a backup sibling, then
+replaces the original object. If the replace fails, the backup is copied
+back. If the client stops between the body write and the header write,
+the next open restores the backup. The open handle stays on the same
+object. Sibling names end in `.ofs-new` or `.ofs-bak` and are omitted
+from directory listings.
+
+An encrypted file is held in memory while it is written. The limit is
+256 MiB of plaintext per open file. A larger write fails with an out of
+memory error and leaves the stored object unchanged. Reads of a larger
+file decrypt one range at a time and do not keep the whole file. Prefetch
+for small reads loads at most 64 MiB. File creates and directory creates
 use the immediate parent directory's `user.ofs.enc.policy`, matching
 `pvfs2-enc put` and `pvfs2-enc mkdir`. A new directory copies that parent
 policy xattr. A nested directory with no policy of its own stays

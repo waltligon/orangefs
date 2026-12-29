@@ -225,8 +225,10 @@ int fs_add_uri(const char *server, const char *fs_name,
         PVFS_strerror_r(ret, errbuf, 256);
         _snprintf(error_msg, error_msg_len, "fs_add_uri: could not add %s/%s: "
             "'%s' (%d)", server, fs_name, errbuf, ret);
+        free(mntent->mnt_dir);
+        free(mntent->mnt_opts);
+        /* PVFS_util_gen_mntent_release frees mntent itself. */
         PVFS_util_gen_mntent_release(mntent);
-        free(mntent);
         return ret;
     }
 
@@ -248,8 +250,13 @@ static void fs_release_uri_mntents(void)
         if (fs_list[i].from_uri)
         {
             PVFS_sys_fs_remove(fs_list[i].mntent);
+            free(fs_list[i].mntent->mnt_dir);
+            free(fs_list[i].mntent->mnt_opts);
+            fs_list[i].mntent->mnt_dir = NULL;
+            fs_list[i].mntent->mnt_opts = NULL;
+            /* PVFS_util_gen_mntent_release frees the mntent. A second
+               free here corrupted the heap on service and console stop. */
             PVFS_util_gen_mntent_release(fs_list[i].mntent);
-            free(fs_list[i].mntent);
         }
         fs_list[i].mntent = NULL;
         fs_list[i].added = 0;

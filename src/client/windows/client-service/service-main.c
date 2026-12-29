@@ -781,6 +781,7 @@ DWORD cache_thread_start()
     DWORD err = 0;
 
     /* create and run the user cache thread */
+    user_cache_thread_prepare();
     hcache_thread = CreateThread(NULL,
                                  0,
                                  (LPTHREAD_START_ROUTINE) user_cache_thread,
@@ -802,11 +803,18 @@ DWORD cache_thread_stop()
     DWORD err = 0;
 
     if (hcache_thread != NULL)
-        if (!TerminateThread(hcache_thread, 0))
+    {
+        /* Ask the thread to leave its sleep and join it. TerminateThread
+           can stop the thread inside the heap lock and corrupt later frees. */
+        user_cache_thread_stop();
+        if (WaitForSingleObject(hcache_thread, 15000) != WAIT_OBJECT_0)
         {
             err = GetLastError();
-            report_error("TerminateThread (user cache) failed: ", err);
+            report_error("user cache thread did not stop: ", err);
         }
+        CloseHandle(hcache_thread);
+        hcache_thread = NULL;
+    }
 
     return err;
 }

@@ -235,6 +235,14 @@ Stop-Client $proc
 
 # malformed directory policy must fail closed on create
 $cfg = Join-Path $WorkDir "bench.cfg"
+Write-Cfg $cfg @"
+mount O: $NoneUri
+user-mode list
+user Docker 0:0
+user SYSTEM 0:0
+security-mode none
+kek-ring $ring
+"@
 $proc = Start-Client $cfg
 $bad = $false
 $badPath = "O:\mixed\bad-policy\gap-$(Get-Date -Format HHmmssfff).txt"
@@ -290,9 +298,13 @@ function Measure-Copy([string]$path, [int]$bytes) {
 try {
     $plain = Measure-Copy "O:\mixed\bench-plain.bin" (16MB)
     $enc = Measure-Copy "O:\mixed\enc-a\bench-enc.bin" (16MB)
-    Write-Host ("THROUGHPUT plain 1MiB write={0} read={1} 4KiB-read={2} Get-FileHash={3} MiB/s" -f $plain.Write, $plain.Read, $plain.Read4k, $plain.Hash)
-    Write-Host ("THROUGHPUT enc 1MiB write={0} read={1} 4KiB-read={2} Get-FileHash={3} MiB/s" -f $enc.Write, $enc.Read, $enc.Read4k, $enc.Hash)
-    Record "throughput measured" ($plain.Read -gt 0 -and $enc.Read -gt 0 -and $plain.Read4k -gt 0 -and $enc.Hash -gt 0)
+    $plain64 = Measure-Copy "O:\mixed\bench-plain-64.bin" (64MB)
+    $enc64 = Measure-Copy "O:\mixed\enc-a\bench-enc-64.bin" (64MB)
+    Write-Host ("THROUGHPUT plain 16MiB write={0} read={1} 4KiB-read={2} Get-FileHash={3} MiB/s" -f $plain.Write, $plain.Read, $plain.Read4k, $plain.Hash)
+    Write-Host ("THROUGHPUT enc 16MiB write={0} read={1} 4KiB-read={2} Get-FileHash={3} MiB/s" -f $enc.Write, $enc.Read, $enc.Read4k, $enc.Hash)
+    Write-Host ("THROUGHPUT plain 64MiB write={0} read={1} 4KiB-read={2} Get-FileHash={3} MiB/s" -f $plain64.Write, $plain64.Read, $plain64.Read4k, $plain64.Hash)
+    Write-Host ("THROUGHPUT enc 64MiB write={0} read={1} 4KiB-read={2} Get-FileHash={3} MiB/s" -f $enc64.Write, $enc64.Read, $enc64.Read4k, $enc64.Hash)
+    Record "throughput measured" ($plain.Read -gt 0 -and $enc.Read -gt 0 -and $plain.Read4k -gt 0 -and $enc.Hash -gt 0 -and $enc64.Read -gt 0)
 } catch {
     Record "throughput measured" $false $_.Exception.Message
 }
