@@ -48,7 +48,8 @@ static int g_pass, g_fail;
 static const char *g_group = "";
 
 #define CHECK(cond) do { \
-    if (cond) g_pass++; \
+    int cond_ = (cond) ? 1 : 0; \
+    if (cond_) g_pass++; \
     else { g_fail++; fprintf(stderr, "FAIL [%s] %s:%d: %s\n", g_group, \
                              __FILE__, __LINE__, #cond); } \
 } while (0)

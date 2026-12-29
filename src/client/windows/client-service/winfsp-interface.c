@@ -704,7 +704,8 @@ static VOID ofs_Cleanup(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext,
         ret = fs_remove_on(f->mount->fs_id, f->fs_path, &f->credential);
         if (ret != 0)
             client_debug("winfsp: delete %s failed (%d)\n", f->fs_path, ret);
-        ofs_enc_invalidate(f->mount->fs_id, f->fs_path);
+        else
+            ofs_enc_invalidate(f->mount->fs_id, f->fs_path);
     }
     else if (f->enc.encrypted && ofs_enc_live_dirty(&f->enc))
     {
@@ -1044,25 +1045,27 @@ static NTSTATUS ofs_Rename(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext,
     if (!NT_SUCCESS(status))
         return status;
 
-    /* existing target */
+    /* existing target: look it up, but do not delete it yet */
     memset(&attr, 0, sizeof(attr));
     ret = fs_getattr_on(m->fs_id, new_path, &f->credential, &attr);
     if (ret == 0)
     {
         int target_is_dir = (attr.objtype & PVFS_TYPE_DIRECTORY) != 0;
+        PVFS_handle old_handle = 0, new_handle = 0;
+        int same_object;
 
         PVFS_util_release_sys_attr(&attr);
-        /* a case-only rename targets the same object */
-        if (_stricmp(old_path, new_path) != 0)
+        if (fs_lookup_on(m->fs_id, old_path, &f->credential, &old_handle) != 0 ||
+            fs_lookup_on(m->fs_id, new_path, &f->credential, &new_handle) != 0)
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        same_object = (old_handle == new_handle);
+        /* Case-only names are the same object only when the handles match. */
+        if (!same_object)
         {
             if (!ReplaceIfExists)
                 return STATUS_OBJECT_NAME_COLLISION;
             if (target_is_dir)
                 return STATUS_ACCESS_DENIED;
-            ret = fs_remove_on(m->fs_id, new_path, &f->credential);
-            if (ret != 0)
-                return pvfs_status(ret);
-            ofs_enc_invalidate(m->fs_id, new_path);
         }
     }
     else if (ret != -PVFS_ENOENT)
@@ -1115,9 +1118,12 @@ static NTSTATUS ofs_Rename(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext,
             return pvfs_status(ret);
     }
 
+    /* PVFS_sys_rename replaces an existing file in one step. */
     ret = fs_rename_on(m->fs_id, old_path, new_path, &f->credential);
     if (ret != 0)
         return pvfs_status(ret);
+    if (_stricmp(old_path, new_path) != 0)
+        ofs_enc_invalidate(m->fs_id, new_path);
 
     /* WinFsp serializes rename against other operations on the volume */
     strncpy(f->fs_path, new_path, PVFS_PATH_MAX - 1);
@@ -1138,6 +1144,8 @@ static NTSTATUS ofs_GetSecurity(FSP_FILE_SYSTEM *FileSystem,
 
     (void) FileContext;
 
+    if (PSecurityDescriptorSize == NULL)
+        return STATUS_INVALID_PARAMETER;
     if (b->sd_size > *PSecurityDescriptorSize)
     {
         *PSecurityDescriptorSize = b->sd_size;
