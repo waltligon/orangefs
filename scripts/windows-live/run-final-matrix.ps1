@@ -99,6 +99,24 @@ try { Set-Content "O:\final-cert.txt" "nope" } catch { $denied = $true }
 Record "user-mode-cert missing-proxy denied" $denied
 Stop-Client $proc
 
+# user-mode cert positive, when a proxy certificate is already present
+$proxy = "C:\tmp\ofs-live\proxy\Docker\cert.0"
+if (Test-Path $proxy) {
+    $cfg = Join-Path $WorkDir "cert-ok.cfg"
+    Write-Cfg $cfg @"
+mount O: $NoneUri
+user-mode certificate
+security-mode none
+ca-file $pki\ca.pem
+cert-dir-prefix C:\tmp\ofs-live\proxy\
+"@
+    $proc = Start-Client $cfg
+    try { Record "user-mode-cert write" (Test-WriteRead "O:\final-cert-ok.txt" "cert-ok") } catch { Record "user-mode-cert write" $false $_.Exception.Message }
+    Stop-Client $proc
+} else {
+    Record "user-mode-cert write" $false "proxy cert.0 missing"
+}
+
 # user-mode ldap is not accepted by this client
 $cfg = Join-Path $WorkDir "ldap.cfg"
 Write-Cfg $cfg @"
@@ -196,6 +214,33 @@ if (-not (Test-Path "$SecretRoot\enc\kek2.bin")) {
     Record "wrong-kek denied" $denied
     Stop-Client $proc
 }
+
+# missing KEK must fail closed on an encrypted read
+$cfg = Join-Path $WorkDir "missing-kek.cfg"
+Write-Cfg $cfg @"
+mount O: $NoneUri
+user-mode list
+user Docker 0:0
+user SYSTEM 0:0
+security-mode none
+"@
+$proc = Start-Client $cfg
+$denied = $false
+try { $null = [IO.File]::ReadAllText("O:\mixed\enc-a\final-enca.txt") } catch { $denied = $true }
+Record "missing-kek denied" $denied
+$plainOk = $false
+try { $plainOk = ([IO.File]::ReadAllText("O:\mixed\final-parent.txt") -eq "parent-none") } catch { }
+Record "missing-kek leaves plaintext readable" $plainOk
+Stop-Client $proc
+
+# malformed directory policy must fail closed on create
+$cfg = Join-Path $WorkDir "bench.cfg"
+$proc = Start-Client $cfg
+$bad = $false
+$badPath = "O:\mixed\bad-policy\gap-$(Get-Date -Format HHmmssfff).txt"
+try { [IO.File]::WriteAllText($badPath, "no") } catch { $bad = $true }
+Record "malformed-policy create denied" ($bad -and -not (Test-Path $badPath))
+Stop-Client $proc
 
 # throughput, debug off
 $cfg = Join-Path $WorkDir "bench.cfg"

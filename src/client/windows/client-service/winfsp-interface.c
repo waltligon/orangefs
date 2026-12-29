@@ -515,6 +515,18 @@ static NTSTATUS ofs_Create(FSP_FILE_SYSTEM *FileSystem,
         return status;
     }
 
+    /* Reject a malformed parent policy before the object exists. */
+    if ((CreateOptions & FILE_DIRECTORY_FILE) == 0)
+    {
+        int eret = ofs_enc_prepare_create(m->fs_id, fs_path, &f->credential,
+                                          &f->enc);
+        if (eret != 0)
+        {
+            free_file_context(f);
+            return pvfs_status(eret);
+        }
+    }
+
     if (CreateOptions & FILE_DIRECTORY_FILE)
         ret = fs_mkdir_on(m->fs_id, fs_path, &f->credential, &handle,
                           goptions->new_dir_perms);
@@ -545,13 +557,7 @@ static NTSTATUS ofs_Create(FSP_FILE_SYSTEM *FileSystem,
     }
     else
     {
-        int eret = ofs_enc_prepare_create(m->fs_id, fs_path, &f->credential,
-                                          &f->enc);
-        if (eret != 0)
-        {
-            free_file_context(f);
-            return pvfs_status(eret);
-        }
+        int eret = 0;
         if (f->enc.encrypted)
         {
             eret = ofs_enc_write(m->fs_id, fs_path, f->ref, &f->credential,
