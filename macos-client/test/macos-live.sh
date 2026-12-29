@@ -21,7 +21,12 @@ PORT="${OFS_MAC_PORT:-20490}"
 UIDN="$(id -u)"
 GIDN="$(id -g)"
 WORKDIR="${TMPDIR:-/tmp}/ofs-mac-live-$$"
-mkdir -p "$WORKDIR" "$MNT"
+mkdir -p "$WORKDIR"
+# A leftover NFS mount makes mkdir and later commands wait in U state.
+if mount | grep -q " on $MNT "; then
+    umount "$MNT" 2>/dev/null || diskutil unmount force "$MNT" 2>/dev/null || true
+fi
+mkdir -p "$MNT"
 CONF="$WORKDIR/mac-nfs.conf"
 LOG="$WORKDIR/ofs-mac-nfs.log"
 
