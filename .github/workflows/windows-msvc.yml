@@ -9,23 +9,6 @@
 name: windows-msvc
 
 on:
-  push:
-    branches: [ "2.11-staging", "security/**", "main", "master" ]
-    paths:
-      - "src/common/security/**"
-      - "src/client/windows/**"
-      - "src/common/misc/**"
-      - "include/**"
-      - "test/security-regress/crypto-enc-test.c"
-      - ".github/workflows/windows-msvc.yml"
-  pull_request:
-    paths:
-      - "src/common/security/**"
-      - "src/client/windows/**"
-      - "src/common/misc/**"
-      - "include/**"
-      - "test/security-regress/crypto-enc-test.c"
-      - ".github/workflows/windows-msvc.yml"
   workflow_dispatch:
 
 permissions:

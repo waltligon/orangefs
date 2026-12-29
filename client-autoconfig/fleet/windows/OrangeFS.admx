@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<policyDefinitions revision="1.0" schemaVersion="1.0">
+  <policyNamespaces>
+    <target prefix="orangefs" namespace="OrangeFS.Policies.Client" />
+  </policyNamespaces>
+  <resources minRequiredRevision="1.0" />
+  <categories>
+    <category name="OrangeFSClient" displayName="$(string.OrangeFSClient)" />
+  </categories>
+  <policies>
+    <policy name="ProfileUrls" class="Machine" displayName="$(string.ProfileUrls)"
+            explainText="$(string.ProfileUrls_Help)" key="Software\Policies\OrangeFS\Client"
+            valueName="ProfileUrls" presentation="$(presentation.ProfileUrls)" />
+    <policy name="TrustAnchors" class="Machine" displayName="$(string.TrustAnchors)"
+            explainText="$(string.TrustAnchors_Help)" key="Software\Policies\OrangeFS\Client"
+            valueName="TrustAnchors" presentation="$(presentation.TrustAnchors)" />
+    <policy name="TrustAnchorJwkSha256" class="Machine" displayName="$(string.TrustAnchorJwkSha256)"
+            explainText="$(string.TrustAnchorJwkSha256_Help)" key="Software\Policies\OrangeFS\Client"
+            valueName="TrustAnchorJwkSha256" presentation="$(presentation.TrustAnchorJwkSha256)" />
+    <policy name="AutoJoin" class="Machine" displayName="$(string.AutoJoin)"
+            explainText="$(string.AutoJoin_Help)" key="Software\Policies\OrangeFS\Client"
+            valueName="AutoJoin">
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+    <policy name="AllowUserJoin" class="Machine" displayName="$(string.AllowUserJoin)"
+            explainText="$(string.AllowUserJoin_Help)" key="Software\Policies\OrangeFS\Client"
+            valueName="AllowUserJoin">
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+    <policy name="MinSecurityMode" class="Machine" displayName="$(string.MinSecurityMode)"
+            explainText="$(string.MinSecurityMode_Help)" key="Software\Policies\OrangeFS\Client"
+            presentation="$(presentation.MinSecurityMode)">
+      <elements>
+        <enum id="MinSecurityMode" valueName="MinSecurityMode" required="true">
+          <item displayName="$(string.ModePki)"><value><string>pki</string></value></item>
+          <item displayName="$(string.ModeKey)"><value><string>key</string></value></item>
+        </enum>
+      </elements>
+    </policy>
+    <policy name="AllowedDriveLetters" class="Machine" displayName="$(string.AllowedDriveLetters)"
+            explainText="$(string.AllowedDriveLetters_Help)" key="Software\Policies\OrangeFS\Client"
+            valueName="AllowedDriveLetters" presentation="$(presentation.AllowedDriveLetters)" />
+  </policies>
+</policyDefinitions>

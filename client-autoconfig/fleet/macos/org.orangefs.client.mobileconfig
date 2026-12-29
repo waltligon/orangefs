@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>PayloadDisplayName</key>
+  <string>OrangeFS Client</string>
+  <key>PayloadIdentifier</key>
+  <string>org.orangefs.client</string>
+  <key>PayloadType</key>
+  <string>Configuration</string>
+  <key>PayloadUUID</key>
+  <string>8F3C1A20-6B14-4E2A-9C71-0A1B2C3D4E5F</string>
+  <key>PayloadVersion</key>
+  <integer>1</integer>
+  <key>PayloadContent</key>
+  <array>
+    <dict>
+      <key>PayloadType</key>
+      <string>org.orangefs.client</string>
+      <key>PayloadIdentifier</key>
+      <string>org.orangefs.client.settings</string>
+      <key>PayloadUUID</key>
+      <string>1A2B3C4D-5E6F-7081-92A3-B4C5D6E7F809</string>
+      <key>PayloadVersion</key>
+      <integer>1</integer>
+      <key>ProfileUrls</key>
+      <array>
+        <string>https://fs.org-b.example</string>
+      </array>
+      <key>TrustAnchors</key>
+      <array>
+        <string>https://fed.example-federation.org</string>
+      </array>
+      <key>TrustAnchorJwkSha256</key>
+      <array>
+        <string>sha256:replace-with-anchor-thumbprint</string>
+      </array>
+      <key>AutoJoin</key>
+      <true/>
+      <key>AllowUserJoin</key>
+      <false/>
+      <key>MinSecurityMode</key>
+      <string>pki</string>
+    </dict>
+    <dict>
+      <key>PayloadType</key>
+      <string>com.apple.servicemanagement</string>
+      <key>PayloadIdentifier</key>
+      <string>org.orangefs.client.servicemanagement</string>
+      <key>PayloadUUID</key>
+      <string>0F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0</string>
+      <key>PayloadVersion</key>
+      <integer>1</integer>
+      <key>Rules</key>
+      <array>
+        <dict>
+          <key>RuleType</key>
+          <string>LabelPrefix</string>
+          <key>RuleValue</key>
+          <string>org.orangefs.</string>
+        </dict>
+      </array>
+    </dict>
+  </array>
+</dict>
+</plist>

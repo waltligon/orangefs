@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<policyDefinitionResources revision="1.0" schemaVersion="1.0">
+  <displayName>OrangeFS Client</displayName>
+  <description>Managed OrangeFS client auto-configuration</description>
+  <resources>
+    <stringTable>
+      <string id="OrangeFSClient">OrangeFS Client</string>
+      <string id="ProfileUrls">Profile URLs</string>
+      <string id="ProfileUrls_Help">Organization entity IDs or join URLs the agent may join.</string>
+      <string id="TrustAnchors">Trust anchors</string>
+      <string id="TrustAnchors_Help">OpenID Federation trust anchors.</string>
+      <string id="TrustAnchorJwkSha256">Trust anchor JWK thumbprints</string>
+      <string id="TrustAnchorJwkSha256_Help">sha256: thumbprints of the trust anchor signing keys.</string>
+      <string id="AutoJoin">Automatic join</string>
+      <string id="AutoJoin_Help">Join the preset profile URL without a user prompt. A person still signs in once.</string>
+      <string id="AllowUserJoin">Allow user join</string>
+      <string id="AllowUserJoin_Help">Allow a person to join a profile URL that policy did not preset.</string>
+      <string id="MinSecurityMode">Minimum security mode</string>
+      <string id="MinSecurityMode_Help">Refuse profiles weaker than this mode. Cross-organization joins require pki.</string>
+      <string id="ModePki">pki</string>
+      <string id="ModeKey">key</string>
+      <string id="AllowedDriveLetters">Allowed drive letters</string>
+      <string id="AllowedDriveLetters_Help">Drive letters the agent may suggest for managed mounts.</string>
+    </stringTable>
+    <presentationTable>
+      <presentation id="ProfileUrls"><multiTextBox refId="ProfileUrls">Profile URLs</multiTextBox></presentation>
+      <presentation id="TrustAnchors"><multiTextBox refId="TrustAnchors">Trust anchors</multiTextBox></presentation>
+      <presentation id="TrustAnchorJwkSha256"><multiTextBox refId="TrustAnchorJwkSha256">Thumbprints</multiTextBox></presentation>
+      <presentation id="MinSecurityMode"><dropdownList refId="MinSecurityMode">Minimum security mode</dropdownList></presentation>
+      <presentation id="AllowedDriveLetters"><multiTextBox refId="AllowedDriveLetters">Drive letters</multiTextBox></presentation>
+    </presentationTable>
+  </resources>
+</policyDefinitionResources>

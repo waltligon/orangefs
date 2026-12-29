@@ -1,0 +1,9 @@
+/target
+**/*.rs.bk
+ofs-panel/src-tauri/target
+ofs-panel/node_modules
+ofs-panel/src-tauri/gen
+*.pem
+*.key
+!ofs-profile/testdata/**
+.ofs-state
