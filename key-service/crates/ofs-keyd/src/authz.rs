@@ -76,8 +76,7 @@ impl Authorizer for GroupAuthorizer {
     }
 }
 
-fn parse_policy(path: &Path) -> Result<HashMap<(u32, String), KeyPolicy>, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+pub fn parse_policy_text(text: &str) -> Result<HashMap<(u32, String), KeyPolicy>, String> {
     let mut map = HashMap::new();
     for (n, line) in text.lines().enumerate() {
         let line = line.trim();
@@ -113,6 +112,11 @@ fn parse_policy(path: &Path) -> Result<HashMap<(u32, String), KeyPolicy>, String
         map.insert((fs, kek), pol);
     }
     Ok(map)
+}
+
+fn parse_policy(path: &Path) -> Result<HashMap<(u32, String), KeyPolicy>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    parse_policy_text(&text)
 }
 
 pub struct IdentityMap {

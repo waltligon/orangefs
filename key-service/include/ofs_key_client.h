@@ -17,7 +17,7 @@ void ofs_key_client_close(OfsKeyClient *cli);
 void ofs_key_client_purge(OfsKeyClient *cli);
 
 /* wrapped_in_len == 0 creates a DEK; otherwise unwraps.
-   dek_out receives 32 bytes.  wrapped_out_len is in/out and must be >= 60
+   dek_out receives 32 bytes.  wrapped_out_len is in/out and must be >= 76
    when a wrapped blob is returned. */
 int ofs_key_get_dek(OfsKeyClient *cli,
                     uint32_t fs_id,

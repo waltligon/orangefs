@@ -43,6 +43,7 @@ static dbpf_db *g_db;
 static uid_t g_allow_uid = (uid_t)-1;
 static volatile sig_atomic_t g_stop;
 static int g_listen = -1;
+static volatile int g_conns;
 
 /* dbpf-db references these; keep the helper free of the server binary. */
 void gossip_err(char *format, ...)
@@ -261,7 +262,10 @@ static int do_putonce(const unsigned char *key, uint16_t klen,
     return 0;
 }
 
-static int do_list(int fd, const unsigned char *prefix, uint16_t plen)
+#define LIST_PAGE 64
+
+static int do_list(int fd, const unsigned char *prefix, uint16_t plen,
+                   const unsigned char *cursor_key, uint32_t cursor_len)
 {
     struct dbpf_cursor *cur = NULL;
     unsigned char keybuf[MAX_KEY];
@@ -269,6 +273,7 @@ static int do_list(int fd, const unsigned char *prefix, uint16_t plen)
     unsigned char *acc = NULL;
     size_t acc_len = 0, acc_cap = 0;
     int rc, op = DBPF_DB_CURSOR_FIRST;
+    int emitted = 0;
 
     rc = dbpf_db_cursor(g_db, &cur, 1);
     if (rc != 0)
@@ -298,6 +303,17 @@ static int do_list(int fd, const unsigned char *prefix, uint16_t plen)
             if (rawlen < plen || memcmp(keybuf + 1, prefix, plen) != 0)
             {
                 continue;
+            }
+            /* Exclusive cursor: skip keys less than or equal to the last key
+               of the previous page. */
+            if (cursor_len > 0)
+            {
+                uint16_t n = rawlen < cursor_len ? rawlen : (uint16_t)cursor_len;
+                int cmp = memcmp(keybuf + 1, cursor_key, n);
+                if (cmp < 0 || (cmp == 0 && rawlen <= cursor_len))
+                {
+                    continue;
+                }
             }
             /* reuse keybuf[0..] as the raw key for the reply below */
             memmove(keybuf, keybuf + 1, rawlen);
@@ -341,6 +357,11 @@ static int do_list(int fd, const unsigned char *prefix, uint16_t plen)
         acc[acc_len++] = (unsigned char)(n >> 24);
         memcpy(acc + acc_len, slot + 4, n);
         acc_len += n;
+        emitted++;
+        if (emitted >= LIST_PAGE)
+        {
+            break;
+        }
     }
     dbpf_db_cursor_close(cur);
     rc = reply(fd, 0, acc, (uint32_t)acc_len);
@@ -414,7 +435,7 @@ static void *conn_thread(void *arg)
         }
         else if (op == 3)
         {
-            do_list(fd, key, klen);
+            do_list(fd, key, klen, val, vlen);
         }
         else if (op == 4)
         {
@@ -469,6 +490,7 @@ static void *conn_thread(void *arg)
         free(val);
     }
     close(fd);
+    g_conns--;
     return NULL;
 }
 
@@ -583,8 +605,15 @@ int main(int argc, char **argv)
             close(cfd);
             continue;
         }
+        if (g_conns >= MAX_CONNS)
+        {
+            close(cfd);
+            continue;
+        }
+        g_conns++;
         if (pthread_create(&th, NULL, conn_thread, (void *)(intptr_t)cfd) != 0)
         {
+            g_conns--;
             close(cfd);
             continue;
         }

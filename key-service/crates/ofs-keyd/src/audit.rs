@@ -9,14 +9,17 @@
 //! response is sent.
 //!
 //! A write or sync error fails closed: later requests are refused.
+//! Each record carries identity, request id, certificate fingerprint,
+//! filesystem, key id, object id and result.
 
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::oneshot;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum AuditMode {
@@ -26,15 +29,9 @@ pub enum AuditMode {
     Strict,
 }
 
-struct Ticket {
-    done: Mutex<bool>,
-    cv: Condvar,
-    ok: AtomicBool,
-}
-
 struct Pending {
     line: String,
-    ticket: Arc<Ticket>,
+    ticket: oneshot::Sender<bool>,
 }
 
 #[derive(Clone)]
@@ -43,6 +40,17 @@ pub struct Audit {
     pub dropped: Arc<AtomicU64>,
     pub written: Arc<AtomicU64>,
     failed: Arc<AtomicBool>,
+}
+
+pub struct AuditRec<'a> {
+    pub identity: &'a str,
+    pub op: &'a str,
+    pub fs_id: u32,
+    pub kek_id: &'a str,
+    pub oid_hex: &'a str,
+    pub result: &'a str,
+    pub req_id: u32,
+    pub fingerprint_hex: &'a str,
 }
 
 impl Audit {
@@ -67,15 +75,7 @@ impl Audit {
     }
 
     /// Record one operation and wait until the durability mode is satisfied.
-    pub fn emit(
-        &self,
-        identity: &str,
-        op: &str,
-        fs_id: u32,
-        kek_id: &str,
-        oid_hex: &str,
-        result: &str,
-    ) -> bool {
+    pub async fn emit(&self, rec: AuditRec<'_>) -> bool {
         if self.failed.load(Ordering::Acquire) {
             return false;
         }
@@ -84,28 +84,48 @@ impl Audit {
             .map(|d| d.as_millis())
             .unwrap_or(0);
         let line = format!(
-            "{ts} id={identity} op={op} fs={fs_id} kek={kek_id} oid={oid_hex} result={result}"
+            "{ts} id={} op={} fs={} kek={} oid={} result={} req={} fp={}",
+            rec.identity,
+            rec.op,
+            rec.fs_id,
+            rec.kek_id,
+            rec.oid_hex,
+            rec.result,
+            rec.req_id,
+            rec.fingerprint_hex
         );
-        let ticket = Arc::new(Ticket {
-            done: Mutex::new(false),
-            cv: Condvar::new(),
-            ok: AtomicBool::new(false),
-        });
-        match self.tx.try_send(Pending {
-            line,
-            ticket: ticket.clone(),
-        }) {
+        let (tx, rx) = oneshot::channel();
+        match self.tx.try_send(Pending { line, ticket: tx }) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
         }
-        let mut done = ticket.done.lock().unwrap();
-        while !*done {
-            done = ticket.cv.wait(done).unwrap();
-        }
-        ticket.ok.load(Ordering::Acquire)
+        rx.await.unwrap_or(false)
+    }
+
+    /// Compatibility wrapper used by tests that still call the old shape.
+    pub async fn emit_simple(
+        &self,
+        identity: &str,
+        op: &str,
+        fs_id: u32,
+        kek_id: &str,
+        oid_hex: &str,
+        result: &str,
+    ) -> bool {
+        self.emit(AuditRec {
+            identity,
+            op,
+            fs_id,
+            kek_id,
+            oid_hex,
+            result,
+            req_id: 0,
+            fingerprint_hex: "-",
+        })
+        .await
     }
 }
 
@@ -163,9 +183,7 @@ fn writer(
             written.fetch_add(batch.len() as u64, Ordering::Relaxed);
         }
         for p in batch {
-            p.ticket.ok.store(ok, Ordering::Release);
-            *p.ticket.done.lock().unwrap() = true;
-            p.ticket.cv.notify_one();
+            let _ = p.ticket.send(ok);
         }
     }
 }

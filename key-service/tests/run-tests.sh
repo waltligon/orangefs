@@ -97,7 +97,7 @@ client_toml reader
 client_toml stranger
 client_toml admin
 
-"$BIN/ofs-keyd" --config "$OUT/keyd.toml" >"$OUT/keyd.log" 2>&1 &
+"$BIN/ofs-keyd" --config "$OUT/keyd.toml" --bootstrap >"$OUT/keyd.log" 2>&1 &
 echo $! > keyd.pid
 for i in $(seq 1 50); do
   if "$BIN/ofs-key-cli" --config admin.client.toml health >/dev/null 2>&1; then break; fi
@@ -242,7 +242,7 @@ fi
 # restore from export into a fresh store
 rm -rf store
 mkdir store
-"$BIN/ofs-keyd" --config "$OUT/keyd.toml" >"$OUT/keyd.log" 2>&1 &
+"$BIN/ofs-keyd" --config "$OUT/keyd.toml" --bootstrap >"$OUT/keyd.log" 2>&1 &
 echo $! > keyd.pid
 sleep 0.3
 $CLI --config admin.client.toml restore --input export.bin
@@ -278,18 +278,20 @@ identity_map = "$OUT/ids.map"
 policy_file = "$OUT/policy.txt"
 audit_log = "$OUT/audit/audit-trove.log"
 quorum = 1
-admin_ids = ["admin-a"]
-bootstrap = true
+admin_pins = ["PIN_ADMIN"]
+replica_id = 0
 replica_cert = "$OUT/replica.pem"
 replica_key = "$OUT/replica.key"
+replica_pins = ["PIN_REPLICA"]
 [storage]
 kind = "trove"
 socket = "$OUT/trove/keydb.sock"
 fs_id = 7
 EOF
+  sed -i "s/PIN_REPLICA/$PINR/; s/PIN_ADMIN/$PINA/" "$OUT/keyd-trove.toml"
   sed "s/19443/19444/" admin.client.toml > admin.trove.toml
   sed "s/19443/19444/" writer.client.toml > writer.trove.toml
-  "$BIN/ofs-keyd" --config "$OUT/keyd-trove.toml" >"$OUT/keyd-trove.log" 2>&1 &
+  "$BIN/ofs-keyd" --config "$OUT/keyd-trove.toml" --bootstrap >"$OUT/keyd-trove.log" 2>&1 &
   echo $! > keyd-trove.pid
   sleep 0.3
   if $CLI --config admin.trove.toml rotate --fs 7 --kek org/data | grep -q version; then

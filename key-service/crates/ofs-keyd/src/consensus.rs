@@ -1,21 +1,27 @@
-//! Raft control plane for KEK versions, policy and revocations.
+//! Raft control plane for KEK versions, policy, revocations and restore.
 //!
 //! Unwrap stays in memory.  A version is installed only when Raft applies a
-//! committed log entry, which happens only after a majority has stored it.
+//! committed log entry.  The state machine assigns `max+1` and never
+//! overwrites an existing version.  Apply-time seal failures become
+//! deterministic error responses, not fatal storage errors.
 
-use crate::state::{KekVersion, Service};
+use crate::state::Service;
 use openraft::storage::{RaftLogReader, RaftSnapshotBuilder, RaftStorage};
 use openraft::{
     BasicNode, Config, Entry, EntryPayload, LogId, LogState, Raft, Snapshot, SnapshotMeta,
-    StorageError, StoredMembership, Vote,
+    SnapshotPolicy, StorageError, StoredMembership, Vote,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Duration;
+use zeroize::Zeroize;
 
 pub type NodeId = u64;
+
+/// Raft frames may carry a snapshot chunk.  Client frames stay at 64 KiB.
+pub const RAFT_MAX_FRAME: usize = 1024 * 1024;
 
 openraft::declare_raft_types!(
     pub TypeConfig:
@@ -33,6 +39,10 @@ pub enum Request {
     Rotate {
         fs: u32,
         kek_id: String,
+        /// Sealed under the version the proposer expects to become current+1.
+        /// Apply re-checks and, if the expected version is stale, returns a
+        /// conflict so the proposer can retry.  Apply never overwrites.
+        expected_current: u32,
         version: u32,
         sealed: Vec<u8>,
     },
@@ -42,11 +52,33 @@ pub enum Request {
     Revoked {
         ids: Vec<String>,
     },
+    Restore {
+        records: Vec<RestoreRec>,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RestoreRec {
+    pub fs: u32,
+    pub kek_id: String,
+    pub version: u32,
+    pub sealed: Vec<u8>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Response {
     pub ok: bool,
+    pub version: u32,
+    pub err: u8,
+}
+
+impl Response {
+    fn ok(version: u32) -> Self {
+        Self { ok: true, version, err: 0 }
+    }
+    fn fail(err: u8) -> Self {
+        Self { ok: false, version: 0, err }
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -63,6 +95,21 @@ fn key_name(fs: u32, kek: &str, ver: u32) -> String {
     format!("{fs}/{kek}/{ver}")
 }
 
+fn max_version(sm: &SmData, fs: u32, kek: &str) -> u32 {
+    let prefix = format!("{fs}/{kek}/");
+    let mut max = 0u32;
+    for name in sm.keys.keys() {
+        if let Some(rest) = name.strip_prefix(&prefix) {
+            if let Ok(v) = rest.parse::<u32>() {
+                if v > max {
+                    max = v;
+                }
+            }
+        }
+    }
+    max
+}
+
 fn io_err(e: impl std::fmt::Display) -> StorageError<NodeId> {
     StorageError::from_io_error(
         openraft::ErrorSubject::Store,
@@ -76,6 +123,7 @@ pub struct StoreLog {
     root: [u8; 32],
     keys: Arc<arc_swap::ArcSwap<crate::state::KeyTable>>,
     policy: Arc<arc_swap::ArcSwap<String>>,
+    policy_map: Arc<arc_swap::ArcSwap<HashMap<(u32, String), crate::authz::KeyPolicy>>>,
     revoked: Arc<arc_swap::ArcSwap<BTreeSet<String>>>,
 }
 
@@ -85,6 +133,7 @@ impl StoreLog {
         root: [u8; 32],
         keys: Arc<arc_swap::ArcSwap<crate::state::KeyTable>>,
         policy: Arc<arc_swap::ArcSwap<String>>,
+        policy_map: Arc<arc_swap::ArcSwap<HashMap<(u32, String), crate::authz::KeyPolicy>>>,
         revoked: Arc<arc_swap::ArcSwap<BTreeSet<String>>>,
     ) -> Self {
         Self {
@@ -92,6 +141,7 @@ impl StoreLog {
             root,
             keys,
             policy,
+            policy_map,
             revoked,
         }
     }
@@ -104,37 +154,44 @@ impl StoreLog {
 
     fn load_sm(&self) -> SmData {
         match self.store.get(b"raft/sm") {
-            Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
+            Ok(b) => postcard::from_bytes(&b)
+                .or_else(|_| serde_json::from_slice(&b).map_err(|_| postcard::Error::WontImplement))
+                .unwrap_or_else(|_| {
+                    // Corrupt state-machine bytes must not look like an empty cluster.
+                    SmData {
+                        policy: "__corrupt__".into(),
+                        ..SmData::default()
+                    }
+                }),
             Err(_) => SmData::default(),
         }
     }
 
     fn save_sm(&self, sm: &SmData) -> Result<(), StorageError<NodeId>> {
-        let b = serde_json::to_vec(sm).map_err(io_err)?;
+        let b = postcard::to_allocvec(sm).map_err(io_err)?;
         self.store.put(b"raft/sm", &b).map_err(io_err)
     }
 
     fn publish(&self, sm: &SmData) {
         let mut table = crate::state::KeyTable::default();
         for (name, sealed) in &sm.keys {
-            let mut parts = name.splitn(3, '/');
-            let fs: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-            let _ = parts.next();
-            // kek ids may contain '/'; stored as fs/kek/version with version last
             let Some((left, ver_s)) = name.rsplit_once('/') else { continue };
-            let Some((_, kek)) = left.split_once('/') else { continue };
+            let Some((fs_s, kek)) = left.split_once('/') else { continue };
             let ver: u32 = ver_s.parse().unwrap_or(0);
-            let fs2: u32 = left.split_once('/').and_then(|(f, _)| f.parse().ok()).unwrap_or(fs);
-            if let Ok(pt) = ofs_key_proto::unseal_record(&self.root, ofs_key_proto::KIND_KEK, fs2, kek, ver, sealed)
+            let fs2: u32 = fs_s.parse().unwrap_or(0);
+            if let Ok(mut pt) = ofs_key_proto::unseal_record(&self.root, ofs_key_proto::KIND_KEK, fs2, kek, ver, sealed)
             {
                 if pt.len() == 32 {
                     let mut raw = [0u8; 32];
                     raw.copy_from_slice(&pt);
+                    pt.zeroize();
                     table
                         .keys
                         .entry((fs2, kek.to_string()))
                         .or_default()
-                        .push(KekVersion { version: ver, kek: raw });
+                        .push(crate::state::KekVersion { version: ver, kek: raw });
+                } else {
+                    pt.zeroize();
                 }
             }
         }
@@ -143,12 +200,26 @@ impl StoreLog {
         }
         self.keys.store(Arc::new(table));
         self.policy.store(Arc::new(sm.policy.clone()));
+        let parsed = crate::authz::parse_policy_text(&sm.policy).unwrap_or_default();
+        self.policy_map.store(Arc::new(parsed));
         self.revoked.store(Arc::new(sm.revoked.clone()));
     }
 
     /// Fail closed if any sealed KEK record cannot be opened.
     pub fn verify_records(&self) -> Result<(), String> {
         let sm = self.load_sm();
+        if sm.policy == "__corrupt__" {
+            return Err("corrupt raft state machine".into());
+        }
+        if let Ok(rows) = self.store.list_prefix(&[ofs_key_proto::KIND_KEK]) {
+            for (k, sealed) in rows {
+                if let Ok((fs, kek, ver)) = crate::state::parse_record_key(&k) {
+                    let mut pt = ofs_key_proto::unseal_record(&self.root, ofs_key_proto::KIND_KEK, fs, &kek, ver, &sealed)
+                        .map_err(|_| format!("tampered record {kek} v{ver}"))?;
+                    pt.zeroize();
+                }
+            }
+        }
         for (name, sealed) in &sm.keys {
             let Some((left, ver_s)) = name.rsplit_once('/') else {
                 return Err("bad key name".into());
@@ -158,17 +229,39 @@ impl StoreLog {
             };
             let fs: u32 = fs_s.parse().map_err(|_| "bad fs")?;
             let ver: u32 = ver_s.parse().map_err(|_| "bad version")?;
-            ofs_key_proto::unseal_record(&self.root, ofs_key_proto::KIND_KEK, fs, kek, ver, sealed)
+            let mut pt = ofs_key_proto::unseal_record(&self.root, ofs_key_proto::KIND_KEK, fs, kek, ver, sealed)
                 .map_err(|_| format!("tampered record {name}"))?;
+            pt.zeroize();
         }
         Ok(())
     }
-}
 
-impl StoreLog {
-    fn publish_policy(&self, sm: &SmData) {
-        self.policy.store(Arc::new(sm.policy.clone()));
-        self.revoked.store(Arc::new(sm.revoked.clone()));
+    fn write_snapshot(&self, meta: &SnapshotMeta<NodeId, BasicNode>, data: &[u8]) -> Result<(), StorageError<NodeId>> {
+        // One blob: u32 meta_len | meta | data.  A crash cannot pair new data
+        // with stale metadata.
+        let meta_b = postcard::to_allocvec(meta).map_err(io_err)?;
+        let mut blob = Vec::with_capacity(4 + meta_b.len() + data.len());
+        blob.extend_from_slice(&(meta_b.len() as u32).to_le_bytes());
+        blob.extend_from_slice(&meta_b);
+        blob.extend_from_slice(data);
+        self.store.put(b"raft/snapshot", &blob).map_err(io_err)
+    }
+
+    fn read_snapshot(&self) -> Result<Option<(SnapshotMeta<NodeId, BasicNode>, Vec<u8>)>, StorageError<NodeId>> {
+        match self.store.get(b"raft/snapshot") {
+            Ok(blob) => {
+                if blob.len() < 4 {
+                    return Err(io_err("short snapshot"));
+                }
+                let n = u32::from_le_bytes(blob[0..4].try_into().unwrap()) as usize;
+                if blob.len() < 4 + n {
+                    return Err(io_err("short snapshot meta"));
+                }
+                let meta = postcard::from_bytes(&blob[4..4 + n]).map_err(io_err)?;
+                Ok(Some((meta, blob[4 + n..].to_vec())))
+            }
+            Err(_) => Ok(None),
+        }
     }
 }
 
@@ -190,7 +283,7 @@ impl RaftLogReader<TypeConfig> for StoreLog {
         let mut out = Vec::new();
         for i in start..end {
             match self.store.get(&Self::log_key(i)) {
-                Ok(b) => out.push(serde_json::from_slice(&b).map_err(io_err)?),
+                Ok(b) => out.push(postcard::from_bytes(&b).or_else(|_| serde_json::from_slice(&b).map_err(|e| io_err(e))).map_err(io_err)?),
                 Err(_) => break,
             }
         }
@@ -201,16 +294,13 @@ impl RaftLogReader<TypeConfig> for StoreLog {
 impl RaftSnapshotBuilder<TypeConfig> for StoreLog {
     async fn build_snapshot(&mut self) -> Result<Snapshot<TypeConfig>, StorageError<NodeId>> {
         let sm = self.load_sm();
-        let data = serde_json::to_vec(&sm).map_err(io_err)?;
+        let data = postcard::to_allocvec(&sm).map_err(io_err)?;
         let meta = SnapshotMeta {
             last_log_id: sm.last_applied,
             last_membership: sm.membership.clone(),
             snapshot_id: format!("snap-{}", sm.last_applied.map(|l| l.index).unwrap_or(0)),
         };
-        self.store.put(b"raft/snap", &data).map_err(io_err)?;
-        self.store
-            .put(b"raft/snapmeta", &serde_json::to_vec(&meta).map_err(io_err)?)
-            .map_err(io_err)?;
+        self.write_snapshot(&meta, &data)?;
         Ok(Snapshot {
             meta,
             snapshot: Box::new(Cursor::new(data)),
@@ -223,34 +313,26 @@ impl RaftStorage<TypeConfig> for StoreLog {
     type SnapshotBuilder = Self;
 
     async fn save_vote(&mut self, vote: &Vote<NodeId>) -> Result<(), StorageError<NodeId>> {
-        let b = serde_json::to_vec(vote).map_err(io_err)?;
+        let b = postcard::to_allocvec(vote).map_err(io_err)?;
         self.store.put(b"raft/vote", &b).map_err(io_err)
     }
 
     async fn read_vote(&mut self) -> Result<Option<Vote<NodeId>>, StorageError<NodeId>> {
         match self.store.get(b"raft/vote") {
-            Ok(b) => Ok(Some(serde_json::from_slice(&b).map_err(io_err)?)),
+            Ok(b) => Ok(Some(postcard::from_bytes(&b).or_else(|_| serde_json::from_slice(&b).map_err(|e| io_err(e))).map_err(io_err)?)),
             Err(_) => Ok(None),
         }
     }
 
     async fn get_log_state(&mut self) -> Result<LogState<TypeConfig>, StorageError<NodeId>> {
         let last_purged = match self.store.get(b"raft/purged") {
-            Ok(b) => serde_json::from_slice(&b).ok(),
+            Ok(b) => postcard::from_bytes(&b).ok().or_else(|| serde_json::from_slice(&b).ok()),
             Err(_) => None,
         };
-        let mut last = last_purged;
-        let mut i = last.map(|l: LogId<NodeId>| l.index + 1).unwrap_or(0);
-        loop {
-            match self.store.get(&Self::log_key(i)) {
-                Ok(b) => {
-                    let e: Entry<TypeConfig> = serde_json::from_slice(&b).map_err(io_err)?;
-                    last = Some(e.log_id);
-                    i += 1;
-                }
-                Err(_) => break,
-            }
-        }
+        let last = match self.store.get(b"raft/last") {
+            Ok(b) => postcard::from_bytes(&b).ok().or(last_purged),
+            Err(_) => last_purged,
+        };
         Ok(LogState {
             last_purged_log_id: last_purged,
             last_log_id: last,
@@ -263,6 +345,7 @@ impl RaftStorage<TypeConfig> for StoreLog {
             self.root,
             self.keys.clone(),
             self.policy.clone(),
+            self.policy_map.clone(),
             self.revoked.clone(),
         )
     }
@@ -271,30 +354,46 @@ impl RaftStorage<TypeConfig> for StoreLog {
     where
         I: IntoIterator<Item = Entry<TypeConfig>> + openraft::OptionalSend,
     {
+        let mut last = None;
         for e in entries {
-            let b = serde_json::to_vec(&e).map_err(io_err)?;
+            let b = postcard::to_allocvec(&e).map_err(io_err)?;
             self.store.put(&Self::log_key(e.log_id.index), &b).map_err(io_err)?;
+            last = Some(e.log_id);
+        }
+        if let Some(id) = last {
+            let b = postcard::to_allocvec(&id).map_err(io_err)?;
+            self.store.put(b"raft/last", &b).map_err(io_err)?;
         }
         Ok(())
     }
 
     async fn delete_conflict_logs_since(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
-        let mut i = log_id.index;
-        loop {
-            let k = Self::log_key(i);
-            if self.store.get(&k).is_err() {
-                break;
+        let last = match self.store.get(b"raft/last") {
+            Ok(b) => postcard::from_bytes::<LogId<NodeId>>(&b).ok().map(|l| l.index).unwrap_or(log_id.index),
+            Err(_) => log_id.index,
+        };
+        for i in log_id.index..=last {
+            let _ = self.store.delete(&Self::log_key(i));
+        }
+        if log_id.index == 0 {
+            let _ = self.store.delete(b"raft/last");
+        } else if let Ok(b) = self.store.get(&Self::log_key(log_id.index - 1)) {
+            if let Ok(e) = postcard::from_bytes::<Entry<TypeConfig>>(&b) {
+                let lb = postcard::to_allocvec(&e.log_id).map_err(io_err)?;
+                self.store.put(b"raft/last", &lb).map_err(io_err)?;
             }
-            self.store.delete(&k).map_err(io_err)?;
-            i += 1;
         }
         Ok(())
     }
 
     async fn purge_logs_upto(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
-        let b = serde_json::to_vec(&log_id).map_err(io_err)?;
+        let prev = match self.store.get(b"raft/purged") {
+            Ok(b) => postcard::from_bytes::<LogId<NodeId>>(&b).ok().map(|l| l.index + 1).unwrap_or(0),
+            Err(_) => 0,
+        };
+        let b = postcard::to_allocvec(&log_id).map_err(io_err)?;
         self.store.put(b"raft/purged", &b).map_err(io_err)?;
-        for i in 0..=log_id.index {
+        for i in prev..=log_id.index {
             let _ = self.store.delete(&Self::log_key(i));
         }
         Ok(())
@@ -317,55 +416,13 @@ impl RaftStorage<TypeConfig> for StoreLog {
         for e in entries {
             sm.last_applied = Some(e.log_id);
             match &e.payload {
-                EntryPayload::Blank => replies.push(Response { ok: true }),
+                EntryPayload::Blank => replies.push(Response::ok(0)),
                 EntryPayload::Membership(m) => {
                     sm.membership = StoredMembership::new(Some(e.log_id), m.clone());
-                    replies.push(Response { ok: true });
+                    replies.push(Response::ok(0));
                 }
                 EntryPayload::Normal(req) => {
-                    match req {
-                        Request::Rotate { fs, kek_id, version, sealed } => {
-                            // verify seal before accepting into the state machine
-                            let pt = ofs_key_proto::unseal_record(
-                                &self.root,
-                                ofs_key_proto::KIND_KEK,
-                                *fs,
-                                kek_id,
-                                *version,
-                                sealed,
-                            )
-                            .map_err(io_err)?;
-                            if pt.len() != 32 {
-                                return Err(io_err("bad kek length"));
-                            }
-                            sm.keys.insert(key_name(*fs, kek_id, *version), sealed.clone());
-                            let rk = ofs_key_proto::record_key(ofs_key_proto::KIND_KEK, *fs, kek_id, *version);
-                            match self.store.put_if_absent(&rk, sealed) {
-                                Ok(()) => {}
-                                Err(crate::store::StoreError::Exists) => {
-                                    let cur = self.store.get(&rk).map_err(io_err)?;
-                                    if cur != *sealed {
-                                        // Replay must not replace an already sealed version.
-                                        ofs_key_proto::unseal_record(
-                                            &self.root,
-                                            ofs_key_proto::KIND_KEK,
-                                            *fs,
-                                            kek_id,
-                                            *version,
-                                            &cur,
-                                        )
-                                        .map_err(io_err)?;
-                                    }
-                                }
-                                Err(e) => return Err(io_err(e)),
-                            }
-                        }
-                        Request::Policy { text } => sm.policy = text.clone(),
-                        Request::Revoked { ids } => {
-                            sm.revoked = ids.iter().cloned().collect();
-                        }
-                    }
-                    replies.push(Response { ok: true });
+                    replies.push(apply_one(self, &mut sm, req)?);
                 }
             }
         }
@@ -380,6 +437,7 @@ impl RaftStorage<TypeConfig> for StoreLog {
             self.root,
             self.keys.clone(),
             self.policy.clone(),
+            self.policy_map.clone(),
             self.revoked.clone(),
         )
     }
@@ -394,21 +452,19 @@ impl RaftStorage<TypeConfig> for StoreLog {
         snapshot: Box<Cursor<Vec<u8>>>,
     ) -> Result<(), StorageError<NodeId>> {
         let data = snapshot.into_inner();
-        let mut sm: SmData = serde_json::from_slice(&data).map_err(io_err)?;
+        let mut sm: SmData = postcard::from_bytes(&data).or_else(|_| serde_json::from_slice(&data).map_err(|e| io_err(e))).map_err(io_err)?;
         sm.last_applied = meta.last_log_id;
         sm.membership = meta.last_membership.clone();
         self.save_sm(&sm)?;
-        self.store.put(b"raft/snap", &data).map_err(io_err)?;
+        self.write_snapshot(meta, &data)?;
         self.publish(&sm);
         Ok(())
     }
 
     async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot<TypeConfig>>, StorageError<NodeId>> {
-        let meta = match self.store.get(b"raft/snapmeta") {
-            Ok(b) => serde_json::from_slice(&b).map_err(io_err)?,
-            Err(_) => return Ok(None),
+        let Some((meta, data)) = self.read_snapshot()? else {
+            return Ok(None);
         };
-        let data = self.store.get(b"raft/snap").map_err(io_err)?;
         Ok(Some(Snapshot {
             meta,
             snapshot: Box::new(Cursor::new(data)),
@@ -416,64 +472,273 @@ impl RaftStorage<TypeConfig> for StoreLog {
     }
 }
 
-pub struct Network {
-    pub peers: BTreeMap<NodeId, String>,
-    pub tls: Arc<rustls::ClientConfig>,
+fn apply_one(log: &StoreLog, sm: &mut SmData, req: &Request) -> Result<Response, StorageError<NodeId>> {
+    match req {
+        Request::Rotate { fs, kek_id, expected_current, version, sealed } => {
+            let current = max_version(sm, *fs, kek_id);
+            if current != *expected_current || *version != current + 1 {
+                return Ok(Response::fail(ofs_key_proto::Status::Conflict as u8));
+            }
+            let name = key_name(*fs, kek_id, *version);
+            if sm.keys.contains_key(&name) {
+                return Ok(Response::fail(ofs_key_proto::Status::Conflict as u8));
+            }
+            let mut pt = match ofs_key_proto::unseal_record(
+                &log.root,
+                ofs_key_proto::KIND_KEK,
+                *fs,
+                kek_id,
+                *version,
+                sealed,
+            ) {
+                Ok(p) => p,
+                Err(_) => return Ok(Response::fail(ofs_key_proto::Status::Crypto as u8)),
+            };
+            let good = pt.len() == 32;
+            pt.zeroize();
+            if !good {
+                return Ok(Response::fail(ofs_key_proto::Status::Crypto as u8));
+            }
+            let rk = ofs_key_proto::record_key(ofs_key_proto::KIND_KEK, *fs, kek_id, *version);
+            match log.store.put_if_absent(&rk, sealed) {
+                Ok(()) => {}
+                Err(crate::store::StoreError::Exists) => {
+                    let cur = log.store.get(&rk).map_err(io_err)?;
+                    if cur != *sealed {
+                        return Ok(Response::fail(ofs_key_proto::Status::Conflict as u8));
+                    }
+                }
+                Err(e) => return Err(io_err(e)),
+            }
+            sm.keys.insert(name, sealed.clone());
+            Ok(Response::ok(*version))
+        }
+        Request::Policy { text } => {
+            if crate::authz::parse_policy_text(text).is_err() {
+                return Ok(Response::fail(ofs_key_proto::Status::BadRequest as u8));
+            }
+            sm.policy = text.clone();
+            Ok(Response::ok(0))
+        }
+        Request::Revoked { ids } => {
+            sm.revoked = ids.iter().cloned().collect();
+            Ok(Response::ok(0))
+        }
+        Request::Restore { records } => {
+            for r in records {
+                let mut pt = match ofs_key_proto::unseal_record(
+                    &log.root,
+                    ofs_key_proto::KIND_KEK,
+                    r.fs,
+                    &r.kek_id,
+                    r.version,
+                    &r.sealed,
+                ) {
+                    Ok(p) => p,
+                    Err(_) => return Ok(Response::fail(ofs_key_proto::Status::Crypto as u8)),
+                };
+                let good = pt.len() == 32;
+                pt.zeroize();
+                if !good {
+                    return Ok(Response::fail(ofs_key_proto::Status::Crypto as u8));
+                }
+            }
+            for r in records {
+                let name = key_name(r.fs, &r.kek_id, r.version);
+                if let Some(existing) = sm.keys.get(&name) {
+                    if existing != &r.sealed {
+                        return Ok(Response::fail(ofs_key_proto::Status::Conflict as u8));
+                    }
+                    continue;
+                }
+                let rk = ofs_key_proto::record_key(ofs_key_proto::KIND_KEK, r.fs, &r.kek_id, r.version);
+                match log.store.put_if_absent(&rk, &r.sealed) {
+                    Ok(()) => {}
+                    Err(crate::store::StoreError::Exists) => {
+                        let cur = log.store.get(&rk).map_err(io_err)?;
+                        if cur != r.sealed {
+                            return Ok(Response::fail(ofs_key_proto::Status::Conflict as u8));
+                        }
+                    }
+                    Err(e) => return Err(io_err(e)),
+                }
+                sm.keys.insert(name, r.sealed.clone());
+            }
+            Ok(Response::ok(0))
+        }
+    }
+}
+
+/// Pin-checking server certificate verifier for outbound Raft.
+#[derive(Debug)]
+pub struct PinVerifier {
+    pin: [u8; 32],
+    inner: Arc<rustls::client::WebPkiServerVerifier>,
+}
+
+impl PinVerifier {
+    pub fn new(pin_hex: &str, roots: rustls::RootCertStore) -> Result<Self, String> {
+        let raw = hex::decode(pin_hex).map_err(|e| e.to_string())?;
+        if raw.len() != 32 {
+            return Err("pin must be 32 bytes hex".into());
+        }
+        let mut pin = [0u8; 32];
+        pin.copy_from_slice(&raw);
+        let inner = rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(Self { pin, inner })
+    }
+}
+
+impl rustls::client::danger::ServerCertVerifier for PinVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        server_name: &rustls::pki_types::ServerName<'_>,
+        ocsp_response: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let fp = ofs_key_proto::fingerprint(end_entity.as_ref());
+        if fp != self.pin {
+            return Err(rustls::Error::General("replica server pin mismatch".into()));
+        }
+        self.inner
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+#[derive(Clone)]
+pub struct PeerTarget {
+    pub addr: String,
     pub server_name: String,
+    pub tls: Arc<rustls::ClientConfig>,
+}
+
+pub struct Network {
+    pub peers: BTreeMap<NodeId, PeerTarget>,
+    pub cluster_id: String,
 }
 
 pub struct NetworkConn {
-    addr: String,
-    tls: Arc<rustls::ClientConfig>,
-    server_name: String,
+    target: PeerTarget,
+    cluster_id: String,
+    conn: tokio::sync::Mutex<Option<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>>,
 }
 
 impl openraft::RaftNetworkFactory<TypeConfig> for Network {
     type Network = NetworkConn;
     async fn new_client(&mut self, target: NodeId, _node: &BasicNode) -> Self::Network {
+        let t = self.peers.get(&target).cloned().unwrap_or(PeerTarget {
+            addr: String::new(),
+            server_name: String::new(),
+            tls: Arc::new(
+                rustls::ClientConfig::builder()
+                    .with_root_certificates(rustls::RootCertStore::empty())
+                    .with_no_client_auth(),
+            ),
+        });
         NetworkConn {
-            addr: self.peers.get(&target).cloned().unwrap_or_default(),
-            tls: self.tls.clone(),
-            server_name: self.server_name.clone(),
+            target: t,
+            cluster_id: self.cluster_id.clone(),
+            conn: tokio::sync::Mutex::new(None),
         }
     }
+}
+
+async fn connect_peer(target: &PeerTarget) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, String> {
+    let tcp = tokio::net::TcpStream::connect(&target.addr)
+        .await
+        .map_err(|e| e.to_string())?;
+    tcp.set_nodelay(true).ok();
+    if target.server_name.is_empty() {
+        return Err("peer server_name is required".into());
+    }
+    let name = rustls::pki_types::ServerName::try_from(target.server_name.clone())
+        .map_err(|e| e.to_string())?;
+    tokio_rustls::TlsConnector::from(target.tls.clone())
+        .connect(name, tcp)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 async fn raft_rpc(conn: &NetworkConn, kind: &str, body: Vec<u8>) -> Result<Vec<u8>, String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let fut = async {
-        let tcp = tokio::net::TcpStream::connect(&conn.addr)
-            .await
-            .map_err(|e| e.to_string())?;
-        tcp.set_nodelay(true).ok();
-        let name = rustls::pki_types::ServerName::try_from(conn.server_name.clone())
-            .map_err(|e| e.to_string())?;
-        let mut tls = tokio_rustls::TlsConnector::from(conn.tls.clone())
-            .connect(name, tcp)
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut slot = conn.conn.lock().await;
+        if slot.is_none() {
+            *slot = Some(connect_peer(&conn.target).await?);
+        }
+        let tls = slot.as_mut().unwrap();
         let mut payload = Vec::new();
+        payload.push(conn.cluster_id.len() as u8);
+        payload.extend_from_slice(conn.cluster_id.as_bytes());
         payload.push(kind.len() as u8);
         payload.extend_from_slice(kind.as_bytes());
         payload.extend_from_slice(&body);
         let frame = ofs_key_proto::encode_frame(ofs_key_proto::Op::RaftRpc, 1, &payload);
-        tls.write_all(&frame).await.map_err(|e| e.to_string())?;
+        if tls.write_all(&frame).await.is_err() {
+            *slot = Some(connect_peer(&conn.target).await?);
+            slot.as_mut().unwrap().write_all(&frame).await.map_err(|e| e.to_string())?;
+        }
+        let tls = slot.as_mut().unwrap();
         let mut lenb = [0u8; 4];
         tls.read_exact(&mut lenb).await.map_err(|e| e.to_string())?;
         let n = u32::from_le_bytes(lenb) as usize;
-        if n < 6 || n > ofs_key_proto::MAX_FRAME {
+        if n < 6 || n > RAFT_MAX_FRAME {
+            *slot = None;
             return Err("bad raft frame".into());
         }
         let mut resp = vec![0u8; n];
-        tls.read_exact(&mut resp).await.map_err(|e| e.to_string())?;
+        tls.read_exact(&mut resp).await.map_err(|e| {
+            e.to_string()
+        })?;
         if resp[1] != 0 {
             return Err(format!("raft status {}", resp[1]));
         }
         Ok(resp[6..].to_vec())
     };
-    tokio::time::timeout(Duration::from_secs(2), fut)
-        .await
-        .map_err(|_| "raft rpc timeout".to_string())?
+    match tokio::time::timeout(Duration::from_secs(2), fut).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => {
+            *conn.conn.lock().await = None;
+            Err(e)
+        }
+        Err(_) => {
+            *conn.conn.lock().await = None;
+            Err("raft rpc timeout".into())
+        }
+    }
+}
+
+fn rpc_unreach(e: impl std::fmt::Display) -> openraft::error::RPCError<NodeId, BasicNode, openraft::error::RaftError<NodeId>> {
+    openraft::error::RPCError::Unreachable(openraft::error::Unreachable::new(&std::io::Error::new(
+        std::io::ErrorKind::Other,
+        e.to_string(),
+    )))
 }
 
 impl openraft::RaftNetwork<TypeConfig> for NetworkConn {
@@ -485,16 +750,9 @@ impl openraft::RaftNetwork<TypeConfig> for NetworkConn {
         openraft::raft::AppendEntriesResponse<NodeId>,
         openraft::error::RPCError<NodeId, BasicNode, openraft::error::RaftError<NodeId>>,
     > {
-        let body = serde_json::to_vec(&rpc).unwrap();
-        let resp = raft_rpc(self, "append", body).await.map_err(|e| {
-            openraft::error::RPCError::Unreachable(openraft::error::Unreachable::new(&std::io::Error::new(
-                std::io::ErrorKind::Other,
-                e,
-            )))
-        })?;
-        serde_json::from_slice(&resp).map_err(|e| {
-            openraft::error::RPCError::Unreachable(openraft::error::Unreachable::new(&e))
-        })
+        let body = postcard::to_allocvec(&rpc).map_err(rpc_unreach)?;
+        let resp = raft_rpc(self, "append", body).await.map_err(rpc_unreach)?;
+        postcard::from_bytes(&resp).map_err(rpc_unreach)
     }
 
     async fn install_snapshot(
@@ -505,14 +763,19 @@ impl openraft::RaftNetwork<TypeConfig> for NetworkConn {
         openraft::raft::InstallSnapshotResponse<NodeId>,
         openraft::error::RPCError<NodeId, BasicNode, openraft::error::RaftError<NodeId, openraft::error::InstallSnapshotError>>,
     > {
-        let body = serde_json::to_vec(&rpc).unwrap();
+        let body = postcard::to_allocvec(&rpc).map_err(|e| {
+            openraft::error::RPCError::Unreachable(openraft::error::Unreachable::new(&std::io::Error::new(
+                std::io::ErrorKind::Other,
+                e.to_string(),
+            )))
+        })?;
         let resp = raft_rpc(self, "snap", body).await.map_err(|e| {
             openraft::error::RPCError::Unreachable(openraft::error::Unreachable::new(&std::io::Error::new(
                 std::io::ErrorKind::Other,
                 e,
             )))
         })?;
-        serde_json::from_slice(&resp).map_err(|e| {
+        postcard::from_bytes(&resp).map_err(|e| {
             openraft::error::RPCError::Unreachable(openraft::error::Unreachable::new(&e))
         })
     }
@@ -525,16 +788,9 @@ impl openraft::RaftNetwork<TypeConfig> for NetworkConn {
         openraft::raft::VoteResponse<NodeId>,
         openraft::error::RPCError<NodeId, BasicNode, openraft::error::RaftError<NodeId>>,
     > {
-        let body = serde_json::to_vec(&rpc).unwrap();
-        let resp = raft_rpc(self, "vote", body).await.map_err(|e| {
-            openraft::error::RPCError::Unreachable(openraft::error::Unreachable::new(&std::io::Error::new(
-                std::io::ErrorKind::Other,
-                e,
-            )))
-        })?;
-        serde_json::from_slice(&resp).map_err(|e| {
-            openraft::error::RPCError::Unreachable(openraft::error::Unreachable::new(&e))
-        })
+        let body = postcard::to_allocvec(&rpc).map_err(rpc_unreach)?;
+        let resp = raft_rpc(self, "vote", body).await.map_err(rpc_unreach)?;
+        postcard::from_bytes(&resp).map_err(rpc_unreach)
     }
 }
 
@@ -542,11 +798,20 @@ pub async fn start_raft(
     id: NodeId,
     store: StoreLog,
     network: Network,
+    snapshot_logs: u64,
+    cluster_id: &str,
 ) -> Result<Raft<TypeConfig>, String> {
+    let snap = snapshot_logs.max(16);
     let cfg = Config {
+        cluster_name: cluster_id.to_string(),
         heartbeat_interval: 150,
         election_timeout_min: 400,
         election_timeout_max: 800,
+        max_payload_entries: 32,
+        snapshot_policy: SnapshotPolicy::LogsSinceLast(snap),
+        snapshot_max_chunk_size: 32 * 1024,
+        replication_lag_threshold: snap.saturating_mul(2).max(64),
+        max_in_snapshot_log_to_keep: 64,
         ..Default::default()
     };
     let cfg = Arc::new(cfg.validate().map_err(|e| e.to_string())?);
@@ -556,27 +821,46 @@ pub async fn start_raft(
         .map_err(|e| e.to_string())
 }
 
-impl StoreLog {
-    fn clone_for_raft(&self) -> Self {
-        StoreLog::new(
-            self.store.clone(),
-            self.root,
-            self.keys.clone(),
-            self.policy.clone(),
-            self.revoked.clone(),
-        )
-    }
-}
-
 /// Propose a request and wait until it is committed and applied.
-pub async fn propose(raft: &Raft<TypeConfig>, req: Request) -> Result<(), String> {
-    tokio::time::timeout(Duration::from_secs(5), raft.client_write(req))
+pub async fn propose(raft: &Raft<TypeConfig>, req: Request) -> Result<Response, String> {
+    let resp = tokio::time::timeout(Duration::from_secs(5), raft.client_write(req))
         .await
         .map_err(|_| "raft write timeout".to_string())?
         .map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(resp.data)
 }
 
 pub fn current_version(svc: &Service, fs: u32, kek: &str) -> u32 {
     svc.current_kek(fs, kek).map(|k| k.version).unwrap_or(0)
+}
+
+pub fn leader_id(raft: &Raft<TypeConfig>) -> Option<NodeId> {
+    raft.metrics().borrow().current_leader
+}
+
+pub async fn forward_rpc(svc: &Service, raft_addr: &str, body: &[u8]) -> Result<(ofs_key_proto::Status, Vec<u8>), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let target = svc
+        .raft_peers
+        .values()
+        .find(|p| p.addr == raft_addr)
+        .ok_or_else(|| "no peer target for leader".to_string())?;
+    let mut tls = connect_peer(target).await?;
+    let mut payload = Vec::new();
+    payload.push(svc.cluster_id.len() as u8);
+    payload.extend_from_slice(svc.cluster_id.as_bytes());
+    payload.push(3);
+    payload.extend_from_slice(b"fwd");
+    payload.extend_from_slice(body);
+    let frame = ofs_key_proto::encode_frame(ofs_key_proto::Op::RaftRpc, 1, &payload);
+    tls.write_all(&frame).await.map_err(|e| e.to_string())?;
+    let mut lenb = [0u8; 4];
+    tls.read_exact(&mut lenb).await.map_err(|e| e.to_string())?;
+    let n = u32::from_le_bytes(lenb) as usize;
+    if n < 6 || n > RAFT_MAX_FRAME {
+        return Err("bad forward frame".into());
+    }
+    let mut resp = vec![0u8; n];
+    tls.read_exact(&mut resp).await.map_err(|e| e.to_string())?;
+    Ok((ofs_key_proto::Status::from_u8(resp[1]), resp[6..].to_vec()))
 }

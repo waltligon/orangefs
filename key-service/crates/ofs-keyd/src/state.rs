@@ -29,6 +29,17 @@ pub struct KeyTable {
     pub keys: HashMap<(u32, String), Vec<KekVersion>>,
 }
 
+impl Drop for KeyTable {
+    fn drop(&mut self) {
+        for vs in self.keys.values_mut() {
+            for k in vs.iter_mut() {
+                k.kek.zeroize();
+            }
+        }
+        self.keys.clear();
+    }
+}
+
 pub struct RateBucket {
     pub tokens: f64,
     pub last: Instant,
@@ -59,8 +70,11 @@ pub struct Service {
     pub admin_pins: Vec<String>,
     pub cluster_id: String,
     pub policy_text: Arc<arc_swap::ArcSwap<String>>,
+    pub policy_map: Arc<arc_swap::ArcSwap<HashMap<(u32, String), crate::authz::KeyPolicy>>>,
     pub revoked_set: Arc<arc_swap::ArcSwap<std::collections::BTreeSet<String>>>,
     pub ldap: Option<Arc<crate::ldap::LdapCache>>,
+    pub cluster_peers: Vec<(u64, String)>,
+    pub raft_peers: HashMap<u64, crate::consensus::PeerTarget>,
 }
 
 impl Service {
@@ -73,6 +87,11 @@ impl Service {
     }
 
     pub fn allow_rate(&self, cn: &str) -> bool {
+        self.allow_rate_n(cn, 1.0)
+    }
+
+    /// Charge `n` tokens.  A batch of `n` items costs `n` tokens.
+    pub fn allow_rate_n(&self, cn: &str, n: f64) -> bool {
         let shard = self.shard(cn);
         let mut map = shard.lock();
         let now = Instant::now();
@@ -83,8 +102,8 @@ impl Service {
         let dt = now.duration_since(b.last).as_secs_f64();
         b.last = now;
         b.tokens = (b.tokens + dt * self.rate_per_sec).min(self.rate_burst);
-        if b.tokens >= 1.0 {
-            b.tokens -= 1.0;
+        if b.tokens >= n {
+            b.tokens -= n;
             true
         } else {
             false
@@ -118,13 +137,15 @@ impl Service {
         let mut table = KeyTable::default();
         for (key, sealed) in rows {
             let (fs_id, kek_id, version) = parse_record_key(&key)?;
-            let pt = unseal_record(&self.root, KIND_KEK, fs_id, &kek_id, version, &sealed)
+            let mut pt = unseal_record(&self.root, KIND_KEK, fs_id, &kek_id, version, &sealed)
                 .map_err(|_| format!("tampered or unreadable KEK record {kek_id} v{version}"))?;
             if pt.len() != 32 {
+                pt.zeroize();
                 return Err("KEK record length".into());
             }
             let mut kek = [0u8; 32];
             kek.copy_from_slice(&pt);
+            pt.zeroize();
             table
                 .keys
                 .entry((fs_id, kek_id))

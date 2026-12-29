@@ -1,7 +1,8 @@
 //! Rust client for the OrangeFS key service, plus a C ABI.
 //!
-//! One interface: `get_dek`.  If `wrapped` is empty a DEK is created and the
-//! wrapped blob is returned; otherwise the blob is unwrapped.
+//! Connections are persistent and multiplexed.  Concurrent unwraps that
+//! arrive together are coalesced into one batch.  Each server has its own
+//! pool.  TLS session tickets are kept in the shared ClientConfig.
 
 use ofs_key_proto::*;
 use parking_lot::Mutex;
@@ -12,23 +13,25 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::{oneshot, Mutex as AsyncMutex, Semaphore};
 use tokio_rustls::client::TlsStream;
 use zeroize::Zeroize;
 
+const WINDOW: usize = 32;
+const COALESCE_US: u64 = 15;
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct ClientConfigFile {
-    /// Service addresses from trusted local config, never from file metadata.
     pub servers: Vec<String>,
     pub server_name: String,
     pub ca: PathBuf,
     pub cert: PathBuf,
     pub key: PathBuf,
-    /// Optional local KEK ring.  When set, wrap=A256GCM objects use this
-    /// backend and the service is not contacted.
     pub kek_ring: Option<PathBuf>,
     #[serde(default = "default_ttl")]
     pub dek_ttl_ms: u64,
@@ -38,15 +41,9 @@ pub struct ClientConfigFile {
     pub pool_size: usize,
 }
 
-fn default_ttl() -> u64 {
-    30_000
-}
-fn default_cache() -> usize {
-    4096
-}
-fn default_pool() -> usize {
-    2
-}
+fn default_ttl() -> u64 { 30_000 }
+fn default_cache() -> usize { 4096 }
+fn default_pool() -> usize { 2 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct CacheKey {
@@ -67,19 +64,39 @@ impl Drop for CacheEnt {
     }
 }
 
-struct Conn {
-    tls: TlsStream<TcpStream>,
-    next_id: u32,
+struct Mux {
+    write: AsyncMutex<tokio::io::WriteHalf<TlsStream<TcpStream>>>,
+    pending: Mutex<HashMap<u32, oneshot::Sender<Result<Vec<u8>, String>>>>,
+    next_id: AtomicU32,
+    window: Semaphore,
+    alive: AtomicU32,
+}
+
+struct ServerPool {
+    conns: AsyncMutex<Vec<Arc<Mux>>>,
 }
 
 pub struct Client {
     cfg: ClientConfigFile,
     tls: Arc<ClientConfig>,
-    pool: Mutex<Vec<Conn>>,
+    pools: Vec<ServerPool>,
     cache: Mutex<HashMap<CacheKey, CacheEnt>>,
     rt: tokio::runtime::Runtime,
     prefer: Mutex<usize>,
-    chunk_size: std::sync::atomic::AtomicU32,
+    chunk_size: AtomicU32,
+    coalescer: Mutex<Vec<CoalesceItem>>,
+    last_resumed: AtomicU32,
+    handshakes: AtomicU64,
+    resumed: AtomicU64,
+}
+
+struct CoalesceItem {
+    fs: u32,
+    oid: [u8; 16],
+    kek: String,
+    ver: u32,
+    wrapped: Vec<u8>,
+    tx: oneshot::Sender<Result<[u8; 32], String>>,
 }
 
 impl Client {
@@ -96,14 +113,23 @@ impl Client {
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
+        let n = cfg.servers.len().max(1);
+        let mut pools = Vec::with_capacity(n);
+        for _ in 0..n {
+            pools.push(ServerPool { conns: AsyncMutex::new(Vec::new()) });
+        }
         Ok(Self {
             cfg,
             tls,
-            pool: Mutex::new(Vec::new()),
+            pools,
             cache: Mutex::new(HashMap::new()),
             rt,
             prefer: Mutex::new(0),
-            chunk_size: std::sync::atomic::AtomicU32::new(65520),
+            chunk_size: AtomicU32::new(65520),
+            coalescer: Mutex::new(Vec::new()),
+            last_resumed: AtomicU32::new(0),
+            handshakes: AtomicU64::new(0),
+            resumed: AtomicU64::new(0),
         })
     }
 
@@ -111,7 +137,23 @@ impl Client {
         self.cache.lock().clear();
     }
 
-    /// Create (wrapped_in empty) or unwrap a DEK.
+    pub fn handshake_stats(&self) -> (u64, u64) {
+        (self.handshakes.load(Ordering::Relaxed), self.resumed.load(Ordering::Relaxed))
+    }
+
+    pub fn last_handshake_resumed(&self) -> bool {
+        self.last_resumed.load(Ordering::Relaxed) != 0
+    }
+
+    /// Open a fresh connection to server 0 and report whether the session resumed.
+    pub fn probe_handshake(&self) -> Result<bool, String> {
+        self.block_on(async {
+            let mux = self.connect(0).await?;
+            drop(mux);
+            Ok(self.last_handshake_resumed())
+        })
+    }
+
     pub fn get_dek(
         &self,
         fs_id: u32,
@@ -128,8 +170,8 @@ impl Client {
             payload.extend_from_slice(&fs_id.to_le_bytes());
             payload.extend_from_slice(oid);
             put_kek_id(&mut payload, kek_id);
-            payload.extend_from_slice(&self.chunk_size.load(std::sync::atomic::Ordering::Relaxed).to_le_bytes());
-            payload.push(1); // alg A256GCM
+            payload.extend_from_slice(&self.chunk_size.load(Ordering::Relaxed).to_le_bytes());
+            payload.push(1);
             let body = self.rpc(Op::CreateDek, &payload)?;
             if body.len() != 4 + 32 + 1 + WRAP_KS_LEN {
                 return Err("short create response".into());
@@ -139,11 +181,7 @@ impl Client {
             dek.copy_from_slice(&body[4..36]);
             let wrapped = body[37..].to_vec();
             self.cache_put(fs_id, oid, kek_id, ver, dek);
-            return Ok(DekOut {
-                dek,
-                version: ver,
-                wrapped,
-            });
+            return Ok(DekOut { dek, version: ver, wrapped });
         }
         if let Some(dek) = self.cache_get(fs_id, oid, kek_id, version_in) {
             return Ok(DekOut {
@@ -152,31 +190,98 @@ impl Client {
                 wrapped: wrapped_in.to_vec(),
             });
         }
-        let mut payload = Vec::new();
-        payload.extend_from_slice(&fs_id.to_le_bytes());
-        payload.extend_from_slice(oid);
-        put_kek_id(&mut payload, kek_id);
-        payload.extend_from_slice(&version_in.to_le_bytes());
-        payload.push(wrapped_in.len() as u8);
-        payload.extend_from_slice(wrapped_in);
-        payload.extend_from_slice(&self.chunk_size.load(std::sync::atomic::Ordering::Relaxed).to_le_bytes());
-        payload.push(1);
-        let body = self.rpc(Op::Unwrap, &payload)?;
-        if body.len() != 32 {
-            return Err("short unwrap response".into());
+        match self.unwrap_coalesced(fs_id, oid, kek_id, wrapped_in, version_in) {
+            Ok(dek) => {
+                self.cache_put(fs_id, oid, kek_id, version_in, dek);
+                Ok(DekOut {
+                    dek,
+                    version: version_in,
+                    wrapped: wrapped_in.to_vec(),
+                })
+            }
+            Err(e) => {
+                if e.contains("status 1") || e.contains("status 8") {
+                    self.purge_cache();
+                }
+                Err(e)
+            }
         }
-        let mut dek = [0u8; 32];
-        dek.copy_from_slice(&body);
-        self.cache_put(fs_id, oid, kek_id, version_in, dek);
-        Ok(DekOut {
-            dek,
-            version: version_in,
-            wrapped: wrapped_in.to_vec(),
+    }
+
+    fn unwrap_coalesced(
+        &self,
+        fs: u32,
+        oid: &[u8; 16],
+        kek: &str,
+        wrapped: &[u8],
+        ver: u32,
+    ) -> Result<[u8; 32], String> {
+        self.block_on(async {
+            let (tx, rx) = oneshot::channel();
+            let lead = {
+                let mut q = self.coalescer.lock();
+                q.push(CoalesceItem {
+                    fs,
+                    oid: *oid,
+                    kek: kek.to_string(),
+                    ver,
+                    wrapped: wrapped.to_vec(),
+                    tx,
+                });
+                q.len() == 1
+            };
+            if lead {
+                tokio::time::sleep(Duration::from_micros(COALESCE_US)).await;
+                let batch = {
+                    let mut q = self.coalescer.lock();
+                    std::mem::take(&mut *q)
+                };
+                self.flush_coalesce(batch).await;
+            }
+            rx.await.map_err(|_| "coalesce dropped".to_string())?
         })
     }
 
-    /// Send `depth` unwraps on one connection before reading replies.
-    /// Responses are matched by request id.
+    async fn flush_coalesce(&self, batch: Vec<CoalesceItem>) {
+        if batch.len() == 1 {
+            let it = batch.into_iter().next().unwrap();
+            let payload = unwrap_payload(it.fs, &it.oid, &it.kek, it.ver, &it.wrapped, self.chunk_size.load(Ordering::Relaxed));
+            let r = self.rpc_async(Op::Unwrap, &payload).await.and_then(|body| {
+                if body.len() != 32 {
+                    Err("short unwrap".into())
+                } else {
+                    let mut d = [0u8; 32];
+                    d.copy_from_slice(&body);
+                    Ok(d)
+                }
+            });
+            let _ = it.tx.send(r);
+            return;
+        }
+        let items: Vec<(u32, [u8; 16], String, u32, Vec<u8>)> = batch
+            .iter()
+            .map(|it| (it.fs, it.oid, it.kek.clone(), it.ver, it.wrapped.clone()))
+            .collect();
+        match self.unwrap_batch_async(&items).await {
+            Ok(deks) if deks.len() == batch.len() => {
+                for (it, dek) in batch.into_iter().zip(deks) {
+                    let _ = it.tx.send(Ok(dek));
+                }
+            }
+            Ok(_) => {
+                for it in batch {
+                    let _ = it.tx.send(Err("batch length".into()));
+                }
+            }
+            Err(e) => {
+                for it in batch {
+                    let _ = it.tx.send(Err(e.clone()));
+                }
+            }
+        }
+    }
+
+    /// Pipeline `depth` unwraps on a persistent connection with a sliding window.
     pub fn pipeline_unwrap(
         &self,
         fs_id: u32,
@@ -186,29 +291,16 @@ impl Client {
         version: u32,
         depth: usize,
     ) -> Result<usize, String> {
-        self.rt.block_on(async {
-            let mut conn = self.connect(0).await?;
-            let mut payload = Vec::new();
-            payload.extend_from_slice(&fs_id.to_le_bytes());
-            payload.extend_from_slice(oid);
-            put_kek_id(&mut payload, kek_id);
-            payload.extend_from_slice(&version.to_le_bytes());
-            payload.push(wrapped.len() as u8);
-            payload.extend_from_slice(wrapped);
-            payload.extend_from_slice(&self.chunk_size.load(std::sync::atomic::Ordering::Relaxed).to_le_bytes());
-            payload.push(1);
-            for i in 0..depth {
-                let frame = encode_frame(Op::Unwrap, i as u32 + 1, &payload);
-                conn.tls.write_all(&frame).await.map_err(|e| e.to_string())?;
+        self.block_on(async {
+            let mux = self.take_mux(0).await?;
+            let payload = unwrap_payload(fs_id, oid, kek_id, version, wrapped, self.chunk_size.load(Ordering::Relaxed));
+            let mut rxs = Vec::new();
+            for _ in 0..depth {
+                rxs.push(self.send_on(&mux, Op::Unwrap, &payload).await?);
             }
             let mut seen = 0usize;
-            for _ in 0..depth {
-                let mut lenb = [0u8; 4];
-                conn.tls.read_exact(&mut lenb).await.map_err(|e| e.to_string())?;
-                let n = u32::from_le_bytes(lenb) as usize;
-                let mut body = vec![0u8; n];
-                conn.tls.read_exact(&mut body).await.map_err(|e| e.to_string())?;
-                if body[1] == Status::Ok as u8 {
+            for rx in rxs {
+                if rx.await.map_err(|_| "reply dropped".to_string())?.is_ok() {
                     seen += 1;
                 }
             }
@@ -220,22 +312,21 @@ impl Client {
         &self,
         items: &[(u32, [u8; 16], String, u32, Vec<u8>)],
     ) -> Result<Vec<[u8; 32]>, String> {
+        self.block_on(self.unwrap_batch_async(items))
+    }
+
+    async fn unwrap_batch_async(
+        &self,
+        items: &[(u32, [u8; 16], String, u32, Vec<u8>)],
+    ) -> Result<Vec<[u8; 32]>, String> {
         let mut payload = Vec::new();
         payload.extend_from_slice(&(items.len() as u16).to_le_bytes());
         for (fs, oid, kek, ver, wrapped) in items {
-            let mut one = Vec::new();
-            one.extend_from_slice(&fs.to_le_bytes());
-            one.extend_from_slice(oid);
-            put_kek_id(&mut one, kek);
-            one.extend_from_slice(&ver.to_le_bytes());
-            one.push(wrapped.len() as u8);
-            one.extend_from_slice(wrapped);
-            one.extend_from_slice(&self.chunk_size.load(std::sync::atomic::Ordering::Relaxed).to_le_bytes());
-            one.push(1);
+            let one = unwrap_payload(*fs, oid, kek, *ver, wrapped, self.chunk_size.load(Ordering::Relaxed));
             payload.extend_from_slice(&(one.len() as u16).to_le_bytes());
             payload.extend_from_slice(&one);
         }
-        let body = self.rpc(Op::BatchUnwrap, &payload)?;
+        let body = self.rpc_async(Op::BatchUnwrap, &payload).await?;
         if body.len() < 2 {
             return Err("short batch".into());
         }
@@ -252,14 +343,13 @@ impl Client {
         Ok(out)
     }
 
+    pub fn admin_rpc(&self, op: Op, payload: &[u8]) -> Result<Vec<u8>, String> {
+        self.rpc(op, payload)
+    }
+
     fn cache_get(&self, fs: u32, oid: &[u8; 16], kek: &str, ver: u32) -> Option<[u8; 32]> {
         let mut c = self.cache.lock();
-        let key = CacheKey {
-            fs,
-            oid: *oid,
-            kek: kek.to_string(),
-            ver,
-        };
+        let key = CacheKey { fs, oid: *oid, kek: kek.to_string(), ver };
         if let Some(e) = c.get(&key) {
             if e.exp > Instant::now() {
                 return Some(e.dek);
@@ -275,24 +365,20 @@ impl Client {
             c.clear();
         }
         c.insert(
-            CacheKey {
-                fs,
-                oid: *oid,
-                kek: kek.to_string(),
-                ver,
-            },
-            CacheEnt {
-                dek,
-                exp: Instant::now() + Duration::from_millis(self.cfg.dek_ttl_ms),
-            },
+            CacheKey { fs, oid: *oid, kek: kek.to_string(), ver },
+            CacheEnt { dek, exp: Instant::now() + Duration::from_millis(self.cfg.dek_ttl_ms) },
         );
     }
 
-    fn rpc(&self, op: Op, payload: &[u8]) -> Result<Vec<u8>, String> {
+    fn block_on<T>(&self, fut: impl std::future::Future<Output = T>) -> T {
         match tokio::runtime::Handle::try_current() {
-            Ok(h) => tokio::task::block_in_place(|| h.block_on(self.rpc_async(op, payload))),
-            Err(_) => self.rt.block_on(self.rpc_async(op, payload)),
+            Ok(h) => tokio::task::block_in_place(|| h.block_on(fut)),
+            Err(_) => self.rt.block_on(fut),
         }
+    }
+
+    fn rpc(&self, op: Op, payload: &[u8]) -> Result<Vec<u8>, String> {
+        self.block_on(self.rpc_async(op, payload))
     }
 
     async fn rpc_async(&self, op: Op, payload: &[u8]) -> Result<Vec<u8>, String> {
@@ -313,46 +399,57 @@ impl Client {
     }
 
     async fn rpc_one(&self, idx: usize, op: Op, payload: &[u8]) -> Result<Vec<u8>, String> {
-        let mut conn = self.take_conn(idx).await?;
-        let id = conn.next_id;
-        conn.next_id = conn.next_id.wrapping_add(1);
+        let mux = self.take_mux(idx).await?;
+        let rx = self.send_on(&mux, op, payload).await?;
+        match tokio::time::timeout(Duration::from_secs(5), rx).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => Err("reply dropped".into()),
+            Err(_) => Err("read timeout".into()),
+        }
+    }
+
+    async fn send_on(
+        &self,
+        mux: &Mux,
+        op: Op,
+        payload: &[u8],
+    ) -> Result<oneshot::Receiver<Result<Vec<u8>, String>>, String> {
+        let _permit = mux.window.acquire().await.map_err(|e| e.to_string())?;
+        // Permit is released by the reader when the reply arrives.  We cannot
+        // hold it here, so forget it and let the reader add_permits.
+        std::mem::forget(_permit);
+        let id = mux.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        mux.pending.lock().insert(id, tx);
         let frame = encode_frame(op, id, payload);
-        if conn.tls.write_all(&frame).await.is_err() {
-            conn = self.connect(idx).await?;
-            conn.tls
-                .write_all(&frame)
-                .await
-                .map_err(|e| e.to_string())?;
+        let mut w = mux.write.lock().await;
+        if w.write_all(&frame).await.is_err() {
+            mux.alive.store(0, Ordering::Relaxed);
+            mux.window.add_permits(1);
+            mux.pending.lock().remove(&id);
+            return Err("write failed".into());
         }
-        let mut lenb = [0u8; 4];
-        tokio::time::timeout(Duration::from_secs(5), conn.tls.read_exact(&mut lenb))
-            .await
-            .map_err(|_| "read timeout".to_string())?
-            .map_err(|e| e.to_string())?;
-        let n = u32::from_le_bytes(lenb) as usize;
-        if n < 6 || n > MAX_FRAME {
-            return Err("bad response frame".into());
-        }
-        let mut body = vec![0u8; n];
-        conn.tls
-            .read_exact(&mut body)
-            .await
-            .map_err(|e| e.to_string())?;
-        self.pool.lock().push(conn);
-        if body[1] != Status::Ok as u8 {
-            return Err(format!("service status {}", body[1]));
-        }
-        Ok(body[6..].to_vec())
+        Ok(rx)
     }
 
-    async fn take_conn(&self, idx: usize) -> Result<Conn, String> {
-        if let Some(c) = self.pool.lock().pop() {
-            return Ok(c);
+    async fn take_mux(&self, idx: usize) -> Result<Arc<Mux>, String> {
+        {
+            let pool = self.pools[idx].conns.lock().await;
+            for c in pool.iter() {
+                if c.alive.load(Ordering::Relaxed) != 0 {
+                    return Ok(c.clone());
+                }
+            }
         }
-        self.connect(idx).await
+        let mux = self.connect(idx).await?;
+        let mut pool = self.pools[idx].conns.lock().await;
+        if pool.len() < self.cfg.pool_size.max(1) {
+            pool.push(mux.clone());
+        }
+        Ok(mux)
     }
 
-    async fn connect(&self, idx: usize) -> Result<Conn, String> {
+    async fn connect(&self, idx: usize) -> Result<Arc<Mux>, String> {
         let addr = &self.cfg.servers[idx];
         let tcp = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr))
             .await
@@ -365,8 +462,72 @@ impl Client {
             .await
             .map_err(|_| "handshake timeout".to_string())?
             .map_err(|e| e.to_string())?;
-        Ok(Conn { tls, next_id: 1 })
+        self.handshakes.fetch_add(1, Ordering::Relaxed);
+        let resumed = tls.get_ref().1.handshake_kind() == Some(rustls::HandshakeKind::Resumed);
+        self.last_resumed.store(resumed as u32, Ordering::Relaxed);
+        if resumed {
+            self.resumed.fetch_add(1, Ordering::Relaxed);
+        }
+        let (rd, wr) = tokio::io::split(tls);
+        let mux = Arc::new(Mux {
+            write: AsyncMutex::new(wr),
+            pending: Mutex::new(HashMap::new()),
+            next_id: AtomicU32::new(1),
+            window: Semaphore::new(WINDOW),
+            alive: AtomicU32::new(1),
+        });
+        let mux2 = mux.clone();
+        tokio::spawn(async move {
+            reader_loop(mux2, rd).await;
+        });
+        Ok(mux)
     }
+}
+
+async fn reader_loop(mux: Arc<Mux>, mut rd: tokio::io::ReadHalf<TlsStream<TcpStream>>) {
+    loop {
+        let mut lenb = [0u8; 4];
+        let read_hdr = tokio::time::timeout(Duration::from_secs(30), rd.read_exact(&mut lenb)).await;
+        let Ok(Ok(_)) = read_hdr else { break };
+        let n = u32::from_le_bytes(lenb) as usize;
+        if n < 6 || n > MAX_FRAME {
+            break;
+        }
+        let mut body = vec![0u8; n];
+        let read_body = tokio::time::timeout(Duration::from_secs(5), rd.read_exact(&mut body)).await;
+        if !matches!(read_body, Ok(Ok(_))) {
+            break;
+        }
+        let req_id = u32::from_le_bytes(body[2..6].try_into().unwrap());
+        let status = body[1];
+        let result = if status == Status::Ok as u8 {
+            Ok(body[6..].to_vec())
+        } else {
+            Err(format!("service status {status}"))
+        };
+        if let Some(tx) = mux.pending.lock().remove(&req_id) {
+            let _ = tx.send(result);
+        }
+        mux.window.add_permits(1);
+    }
+    mux.alive.store(0, Ordering::Relaxed);
+    let pending: Vec<_> = mux.pending.lock().drain().map(|(_, tx)| tx).collect();
+    for tx in pending {
+        let _ = tx.send(Err("connection closed".into()));
+    }
+}
+
+fn unwrap_payload(fs: u32, oid: &[u8; 16], kek: &str, ver: u32, wrapped: &[u8], cs: u32) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&fs.to_le_bytes());
+    payload.extend_from_slice(oid);
+    put_kek_id(&mut payload, kek);
+    payload.extend_from_slice(&ver.to_le_bytes());
+    payload.push(wrapped.len() as u8);
+    payload.extend_from_slice(wrapped);
+    payload.extend_from_slice(&cs.to_le_bytes());
+    payload.push(1);
+    payload
 }
 
 pub struct DekOut {
@@ -405,6 +566,7 @@ fn build_tls(cfg: &ClientConfigFile) -> Result<Arc<ClientConfig>, String> {
         .with_client_auth_cert(load_certs(&cfg.cert)?, load_key(&cfg.key)?)
         .map_err(|e| e.to_string())?;
     cc.alpn_protocols = vec![b"ofs-key/1".to_vec()];
+    cc.resumption = rustls::client::Resumption::in_memory_sessions(256);
     Ok(Arc::new(cc))
 }
 
@@ -449,11 +611,6 @@ pub unsafe extern "C" fn ofs_key_client_purge(cli: *mut OfsKeyClient) {
     }
 }
 
-/// Create or unwrap a DEK.
-///
-/// `wrapped_in_len == 0` creates a new DEK.  On success `dek_out` holds 32
-/// bytes, `version_out` the KEK version, and `wrapped_out` the KS1 blob
-/// (`wrapped_out_len` in/out, must be at least 60).
 #[no_mangle]
 pub unsafe extern "C" fn ofs_key_get_dek(
     cli: *mut OfsKeyClient,
@@ -486,7 +643,7 @@ pub unsafe extern "C" fn ofs_key_get_dek(
         std::slice::from_raw_parts(wrapped_in, wrapped_in_len as usize)
     };
     if chunk_size != 0 {
-        (*cli).inner.chunk_size.store(chunk_size, std::sync::atomic::Ordering::Relaxed);
+        (*cli).inner.chunk_size.store(chunk_size, Ordering::Relaxed);
     }
     match (*cli).inner.get_dek(fs_id, &oid_a, kek, wrapped, version_in) {
         Ok(out) => {

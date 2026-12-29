@@ -46,9 +46,30 @@ pub struct Config {
     pub admin_pins: Vec<String>,
     #[serde(default = "default_cluster")]
     pub cluster_id: String,
+    /// Ignored.  Bootstrap is the one-time `--bootstrap` command.
     #[serde(default)]
     pub bootstrap: bool,
     pub ldap: Option<LdapConfig>,
+    /// Separate Raft listen address.  Defaults to the client port plus 1000.
+    pub raft_listen: Option<String>,
+    #[serde(default = "default_max_conn")]
+    pub max_connections: usize,
+    #[serde(default = "default_handshake_ms")]
+    pub handshake_timeout_ms: u64,
+    /// Snapshot after this many log entries.  Tests lower it to force install.
+    #[serde(default = "default_snap_logs")]
+    pub snapshot_logs: u64,
+    /// Per-peer certificate pins and names for outbound Raft.
+    #[serde(default)]
+    pub peer_pins: Vec<PeerPin>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct PeerPin {
+    pub id: u32,
+    pub pin: String,
+    /// TLS server name that must appear on the peer certificate.
+    pub server_name: String,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -65,6 +86,17 @@ pub struct LdapConfig {
     pub uid_attr: String,
     #[serde(default = "default_gid")]
     pub gid_attr: String,
+    #[serde(default = "default_ldap_timeout")]
+    pub timeout_ms: u64,
+    #[serde(default = "default_ldap_stale")]
+    pub max_staleness_ms: u64,
+}
+
+fn default_ldap_timeout() -> u64 {
+    2000
+}
+fn default_ldap_stale() -> u64 {
+    30_000
 }
 
 fn default_cluster() -> String { "ofs-key".into() }
@@ -110,6 +142,15 @@ fn default_revoke_poll() -> u64 {
 }
 fn default_quorum() -> usize {
     1
+}
+fn default_max_conn() -> usize {
+    4096
+}
+fn default_handshake_ms() -> u64 {
+    5000
+}
+fn default_snap_logs() -> u64 {
+    5000
 }
 
 impl Config {

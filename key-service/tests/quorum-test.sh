@@ -41,16 +41,26 @@ PINS="[${PINS%,}]"
 for i in 0 1 2; do
   mkdir -p "store$i"
   port=$((19500+i))
+  rport=$((20500+i))
   peers=""
+  pins=""
   for j in 0 1 2; do
     [ "$j" = "$i" ] && continue
     peers="$peers
 [[peers]]
 id = $j
-addr = \"127.0.0.1:$((19500+j))\""
+addr = \"127.0.0.1:$((20500+j))\""
+    h=$(openssl x509 -in "replica-$j.pem" -outform DER | sha256sum | awk '{print $1}')
+    pins="$pins
+[[peer_pins]]
+id = $j
+pin = \"$h\"
+server_name = \"localhost\""
   done
+  APIN=$(openssl x509 -in admin.pem -outform DER | sha256sum | awk '{print $1}')
   cat > "keyd$i.toml" << EOF
 listen = "127.0.0.1:$port"
+raft_listen = "127.0.0.1:$rport"
 cert = "$OUT/replica-$i.pem"
 key = "$OUT/replica-$i.key"
 client_ca = "$OUT/ca.pem"
@@ -60,20 +70,25 @@ policy_file = "$OUT/policy.txt"
 audit_log = "$OUT/audit$i.log"
 quorum = 2
 replica_id = $i
-admin_ids = ["admin-a"]
 replica_cert = "$OUT/replica-$i.pem"
 replica_key = "$OUT/replica-$i.key"
 replica_pins = $PINS
-bootstrap = $([ "$i" = 0 ] && echo true || echo false)
+admin_pins = ["$APIN"]
+cluster_id = "quorum-test"
 $peers
+$pins
 [storage]
 kind = "standalone"
 path = "$OUT/store$i"
 EOF
-  "$BIN/ofs-keyd" --config "$OUT/keyd$i.toml" >"log$i" 2>&1 &
+  if [ "$i" = 0 ]; then
+    "$BIN/ofs-keyd" --config "$OUT/keyd$i.toml" --bootstrap >"log$i" 2>&1 &
+  else
+    "$BIN/ofs-keyd" --config "$OUT/keyd$i.toml" >"log$i" 2>&1 &
+  fi
   echo $! > "pid$i"
 done
-sleep 2
+sleep 3
 
 client() {
   local cert=$1 port=$2
@@ -143,14 +158,19 @@ wait $p2; s2=$?
 set -e
 echo "concurrent rc $s1 $s2"
 echo "r1: $(cat r1.out) r2: $(cat r2.out)"
-# At most one version-1 KEK may be committed.  If both report success they
-# must report the same version and a create on each replica must unwrap on the other.
+# Concurrent rotates must commit distinct versions.  Same version twice is a failure.
 if [ $s1 -eq 0 ] && [ $s2 -eq 0 ]; then
   v1=$(awk '/version/{print $2}' r1.out)
   v2=$(awk '/version/{print $2}' r2.out)
-  if [ "$v1" = "$v2" ]; then ok "concurrent rotate agreed on one version"; else bad "concurrent rotate produced two versions $v1 $v2"; fi
-else
+  if [ -n "$v1" ] && [ -n "$v2" ] && [ "$v1" != "$v2" ]; then
+    ok "concurrent rotate committed distinct versions $v1 and $v2"
+  else
+    bad "concurrent rotate produced the same version $v1 $v2"
+  fi
+elif [ $s1 -eq 0 ] || [ $s2 -eq 0 ]; then
   ok "concurrent rotate: one proposer failed closed"
+else
+  bad "concurrent rotate: both failed"
 fi
 
 kill "$(cat pid0)" "$(cat pid1)" "$(cat pid2)" 2>/dev/null || true

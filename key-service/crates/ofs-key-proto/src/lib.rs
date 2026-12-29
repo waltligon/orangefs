@@ -177,21 +177,32 @@ pub fn wrap_aad(
     a
 }
 
-/// AES-based subkey derivation.  Measured faster than HKDF-SHA256 and
-/// XChaCha20-Poly1305 on this class of CPU; see the design doc.
+/// Domain tag reserved for wrap-subkey derivation.  The KEK is never used
+/// directly as an AES-GCM key, so this input space stays disjoint from GCM's
+/// H = AES_K(0) and from any future direct use of the KEK.
+pub const WRAP_KDF_DOMAIN: u8 = 0x57;
+
+/// AES-based subkey derivation with a counter and a domain tag.
+/// Input block: salt[0..14] || counter || WRAP_KDF_DOMAIN.
+/// Measured faster than HKDF-SHA256 and XChaCha20-Poly1305 on this class of CPU.
 fn wrap_subkey(kek: &[u8; KEK_LEN], salt: &[u8; WRAP_SALT_LEN]) -> Result<[u8; 32], ProtoError> {
     use aes::cipher::{BlockEncrypt, KeyInit};
     let cipher = aes::Aes256::new_from_slice(kek).map_err(|_| ProtoError::Crypto)?;
     let mut out = [0u8; 32];
     let mut b0 = [0u8; 16];
     let mut b1 = [0u8; 16];
-    b0.copy_from_slice(salt);
-    b1.copy_from_slice(salt);
-    b1[15] ^= 1;
+    b0[..14].copy_from_slice(&salt[..14]);
+    b0[14] = 0;
+    b0[15] = WRAP_KDF_DOMAIN;
+    b1[..14].copy_from_slice(&salt[..14]);
+    b1[14] = 1;
+    b1[15] = WRAP_KDF_DOMAIN;
     cipher.encrypt_block((&mut b0).into());
     cipher.encrypt_block((&mut b1).into());
     out[..16].copy_from_slice(&b0);
     out[16..].copy_from_slice(&b1);
+    b0.zeroize();
+    b1.zeroize();
     Ok(out)
 }
 
@@ -313,7 +324,7 @@ pub fn unseal_record(
     }
     let cipher = Aes256Gcm::new_from_slice(root).map_err(|_| ProtoError::Crypto)?;
     let aad = seal_aad(kind, fs_id, key_id, version);
-    cipher
+    let mut pt = cipher
         .decrypt(
             Nonce::from_slice(&sealed[1..1 + NONCE_LEN]),
             Payload {
@@ -321,7 +332,11 @@ pub fn unseal_record(
                 aad: &aad,
             },
         )
-        .map_err(|_| ProtoError::Crypto)
+        .map_err(|_| ProtoError::Crypto)?;
+    // Caller must zeroize the returned plaintext after copying the KEK.
+    let out = pt.clone();
+    pt.zeroize();
+    Ok(out)
 }
 
 fn seal_aad(kind: u8, fs_id: u32, key_id: &str, version: u32) -> Vec<u8> {
@@ -382,11 +397,15 @@ pub struct Frame<'a> {
 
 /// Parse one length-prefixed frame from `buf`.  Returns (frame, consumed).
 pub fn parse_frame(buf: &[u8]) -> Result<Option<(Frame<'_>, usize)>, ProtoError> {
+    parse_frame_limit(buf, MAX_FRAME)
+}
+
+pub fn parse_frame_limit(buf: &[u8], max: usize) -> Result<Option<(Frame<'_>, usize)>, ProtoError> {
     if buf.len() < 4 {
         return Ok(None);
     }
     let body_len = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
-    if body_len < 6 || body_len > MAX_FRAME {
+    if body_len < 6 || body_len > max {
         return Err(ProtoError::TooLarge);
     }
     if buf.len() < 4 + body_len {
@@ -691,6 +710,29 @@ mod tests {
         let mut tampered = w;
         tampered[20] ^= 1;
         assert!(unwrap_dek(&kek, &tampered, 1, &oid, "org/a", 3, 65520, 1).is_err());
+    }
+
+    #[test]
+    fn kdf_domain_separation() {
+        let kek = [7u8; 32];
+        let mut salt = [0u8; WRAP_SALT_LEN];
+        salt[0] = 9;
+        let sub = wrap_subkey(&kek, &salt).unwrap();
+        // Direct AES of the raw salt (the old derivation) must not match.
+        use aes::cipher::{BlockEncrypt, KeyInit};
+        let cipher = aes::Aes256::new_from_slice(&kek).unwrap();
+        let mut raw = salt;
+        cipher.encrypt_block((&mut raw).into());
+        assert_ne!(&sub[..16], &raw);
+        // A different domain tag yields a different subkey.
+        let mut other = [0u8; 16];
+        other[..14].copy_from_slice(&salt[..14]);
+        other[14] = 0;
+        other[15] = WRAP_KDF_DOMAIN ^ 1;
+        let cipher = aes::Aes256::new_from_slice(&kek).unwrap();
+        cipher.encrypt_block((&mut other).into());
+        assert_ne!(&sub[..16], &other);
+        assert_eq!(WRAP_KDF_DOMAIN, 0x57);
     }
 
     #[test]

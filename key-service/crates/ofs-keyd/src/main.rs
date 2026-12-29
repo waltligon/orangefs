@@ -12,12 +12,13 @@ mod unseal;
 use authz::{GroupAuthorizer, IdentityMap, Revocation};
 use clap::Parser;
 use config::{Config, StorageConfig};
-use handler::{handle, Reply};
+use handler::{handle, ReqCtx, Reply};
 use ofs_key_proto::*;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig};
 use state::{KeyTable, Service};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
 use std::sync::Arc;
@@ -32,6 +33,9 @@ use x509_parser::prelude::*;
 struct Args {
     #[arg(long)]
     config: std::path::PathBuf,
+    /// One-time cluster bootstrap.  Refuses if the node is already initialized.
+    #[arg(long)]
+    bootstrap: bool,
 }
 
 fn load_certs(path: &std::path::Path) -> Result<Vec<CertificateDer<'static>>, String> {
@@ -66,7 +70,7 @@ fn cn_from_cert(der: &[u8]) -> Option<String> {
     None
 }
 
-fn build_server_tls(cfg: &Config) -> Result<Arc<ServerConfig>, String> {
+fn build_server_tls(cfg: &Config, alpn: &[u8]) -> Result<Arc<ServerConfig>, String> {
     let roots = roots_from(&cfg.client_ca)?;
     let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
         .build()
@@ -75,20 +79,31 @@ fn build_server_tls(cfg: &Config) -> Result<Arc<ServerConfig>, String> {
         .with_client_cert_verifier(verifier)
         .with_single_cert(load_certs(&cfg.cert)?, load_key(&cfg.key)?)
         .map_err(|e| e.to_string())?;
-    sc.alpn_protocols = vec![b"ofs-key/1".to_vec()];
+    sc.alpn_protocols = vec![alpn.to_vec()];
     Ok(Arc::new(sc))
 }
 
-fn build_replica_tls(cfg: &Config) -> Result<Arc<rustls::ClientConfig>, String> {
+fn build_peer_tls(cfg: &Config, pin_hex: &str) -> Result<Arc<rustls::ClientConfig>, String> {
     let roots = roots_from(&cfg.client_ca)?;
     let cert = cfg.replica_cert.as_ref().ok_or("replica_cert is required")?;
     let key = cfg.replica_key.as_ref().ok_or("replica_key is required")?;
+    let verifier = consensus::PinVerifier::new(pin_hex, roots)?;
     let mut cc = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
         .with_client_auth_cert(load_certs(cert)?, load_key(key)?)
         .map_err(|e| e.to_string())?;
-    cc.alpn_protocols = vec![b"ofs-key/1".to_vec()];
+    cc.alpn_protocols = vec![b"ofs-raft/1".to_vec()];
     Ok(Arc::new(cc))
+}
+
+fn default_raft_listen(listen: &str) -> String {
+    if let Some((host, port)) = listen.rsplit_once(':') {
+        if let Ok(p) = port.parse::<u16>() {
+            return format!("{host}:{}", p.saturating_add(1000));
+        }
+    }
+    format!("{listen}-raft")
 }
 
 #[tokio::main]
@@ -109,6 +124,9 @@ async fn main() {
 async fn run(args: Args) -> Result<(), String> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cfg = Config::load(&args.config)?;
+    if cfg.bootstrap {
+        eprintln!("ofs-keyd: config bootstrap=true is ignored; use --bootstrap once");
+    }
     let unseal = FileUnseal::new(&cfg.root_key_file);
     eprintln!(
         "ofs-keyd: unseal backend {} (file backend is DEV-ONLY)",
@@ -121,10 +139,15 @@ async fn run(args: Args) -> Result<(), String> {
         }
         StorageConfig::Trove { socket, .. } => Arc::new(TroveStore::new(socket.clone())),
     };
-    let fs_hint = match &cfg.storage {
-        StorageConfig::Trove { fs_id, .. } => *fs_id,
-        _ => 0,
-    };
+    if let Ok(existing) = store.get(b"raft/cluster") {
+        if existing != cfg.cluster_id.as_bytes() {
+            return Err("cluster-id mismatch".into());
+        }
+    } else {
+        store
+            .put(b"raft/cluster", cfg.cluster_id.as_bytes())
+            .map_err(|e| e.to_string())?;
+    }
     let authz = Arc::new(GroupAuthorizer::load(&cfg.policy_file, &cfg.admin_ids)?);
     let ids = Arc::new(IdentityMap::load(&cfg.identity_map)?);
     let revocation = Arc::new(Revocation::new(
@@ -140,18 +163,20 @@ async fn run(args: Args) -> Result<(), String> {
         audit::AuditMode::Default
     };
     let audit = audit::Audit::start(&cfg.audit_log, cfg.audit_queue, mode)?;
-    let replica_tls = if cfg.replica_cert.is_some() {
-        Some(build_replica_tls(&cfg)?)
-    } else {
-        None
-    };
     let nshards = 64;
     let mut rates = Vec::with_capacity(nshards);
     for _ in 0..nshards {
         rates.push(parking_lot::Mutex::new(std::collections::HashMap::new()));
     }
-    let svc = Arc::new(Service {
-        store,
+    let policy_text = std::fs::read_to_string(&cfg.policy_file).unwrap_or_default();
+    let policy_map = authz::parse_policy_text(&policy_text).unwrap_or_default();
+    let mut cluster_peers = Vec::new();
+    cluster_peers.push((cfg.replica_id as u64, cfg.raft_listen.clone().unwrap_or_else(|| default_raft_listen(&cfg.listen))));
+    for p in &cfg.peers {
+        cluster_peers.push((p.id as u64, p.addr.clone()));
+    }
+    let mut svc = Arc::new(Service {
+        store: store.clone(),
         unseal: Arc::new(unseal),
         root,
         keys: Arc::new(arc_swap::ArcSwap::from_pointee(KeyTable::default())),
@@ -166,71 +191,112 @@ async fn run(args: Args) -> Result<(), String> {
         replica_id: cfg.replica_id,
         quorum: cfg.quorum,
         peers: cfg.peers.clone(),
-        replica_tls,
-        fs_hint,
+        replica_tls: None,
+        fs_hint: 0,
         inflight: std::sync::atomic::AtomicU64::new(0),
         unwraps: std::sync::atomic::AtomicU64::new(0),
         raft: tokio::sync::OnceCell::new(),
         replica_pins: cfg.replica_pins.clone(),
         admin_pins: cfg.admin_pins.clone(),
         cluster_id: cfg.cluster_id.clone(),
-        policy_text: Arc::new(arc_swap::ArcSwap::from_pointee(
-            std::fs::read_to_string(&cfg.policy_file).unwrap_or_default(),
-        )),
+        policy_text: Arc::new(arc_swap::ArcSwap::from_pointee(policy_text)),
+        policy_map: Arc::new(arc_swap::ArcSwap::from_pointee(policy_map)),
         revoked_set: Arc::new(arc_swap::ArcSwap::from_pointee(std::collections::BTreeSet::new())),
         ldap: cfg.ldap.clone().map(|c| {
             let cache = Arc::new(ldap::LdapCache::new(c));
             ldap::spawn_refresh(cache.clone());
             cache
         }),
+        cluster_peers,
+        raft_peers: HashMap::new(),
     });
 
     let mut peers = std::collections::BTreeMap::new();
-    peers.insert(cfg.replica_id as u64, cfg.listen.clone());
-    for p in &cfg.peers {
-        peers.insert(p.id as u64, p.addr.clone());
+    for p in &cfg.peer_pins {
+        let tls = build_peer_tls(&cfg, &p.pin)?;
+        let addr = cfg
+            .peers
+            .iter()
+            .find(|x| x.id == p.id)
+            .map(|x| x.addr.clone())
+            .ok_or_else(|| format!("peer_pins id {} has no peer addr", p.id))?;
+        peers.insert(
+            p.id as u64,
+            consensus::PeerTarget {
+                addr,
+                server_name: p.server_name.clone(),
+                tls,
+            },
+        );
+    }
+    // Service is already built; stash peer targets for leader forwarding.
+    // SAFETY of mutation: raft has not started serving yet and no other task holds svc.
+    {
+        let svc_mut = Arc::get_mut(&mut svc).expect("svc unique");
+        svc_mut.raft_peers = peers.iter().map(|(k, v)| (*k, v.clone())).collect();
     }
     let net = consensus::Network {
         peers: peers.clone(),
-        tls: build_replica_tls(&cfg)?,
-        server_name: "localhost".into(),
+        cluster_id: cfg.cluster_id.clone(),
     };
     let log = consensus::StoreLog::new(
         svc.store.clone(),
         svc.root,
-        // keys ArcSwap is inside Service; StoreLog needs its own handle.
-        // publish() writes through the ArcSwap we pass here, so share it.
         svc.keys.clone(),
         svc.policy_text.clone(),
+        svc.policy_map.clone(),
         svc.revoked_set.clone(),
     );
     log.verify_records()?;
-    if let Ok(rows) = svc.store.list_prefix(&[ofs_key_proto::KIND_KEK]) {
-        for (k, sealed) in rows {
-            if let Ok((fs, kek, ver)) = state::parse_record_key(&k) {
-                ofs_key_proto::unseal_record(&svc.root, ofs_key_proto::KIND_KEK, fs, &kek, ver, &sealed)
-                    .map_err(|_| format!("tampered record {kek} v{ver}"))?;
-            }
+    let raft = consensus::start_raft(
+        cfg.replica_id as u64,
+        log,
+        net,
+        cfg.snapshot_logs,
+        &cfg.cluster_id,
+    )
+    .await?;
+    if args.bootstrap {
+        if store.get(b"raft/bootstrapped").is_ok() || raft.is_initialized().await.unwrap_or(false) {
+            return Err("cluster already bootstrapped".into());
         }
-    }
-    let raft = consensus::start_raft(cfg.replica_id as u64, log, net).await?;
-    if cfg.bootstrap {
         let mut members = std::collections::BTreeMap::new();
-        for (id, addr) in &peers {
-            members.insert(*id, openraft::BasicNode { addr: addr.clone() });
+        let self_raft = cfg.raft_listen.clone().unwrap_or_else(|| default_raft_listen(&cfg.listen));
+        members.insert(cfg.replica_id as u64, openraft::BasicNode { addr: self_raft });
+        for p in &cfg.peers {
+            members.insert(p.id as u64, openraft::BasicNode { addr: p.addr.clone() });
         }
-        if !raft.is_initialized().await.unwrap_or(false) {
-            let _ = raft.initialize(members).await;
-        }
+        raft.initialize(members).await.map_err(|e| e.to_string())?;
+        store.put(b"raft/bootstrapped", b"1").map_err(|e| e.to_string())?;
+        store
+            .put(b"raft/cluster", cfg.cluster_id.as_bytes())
+            .map_err(|e| e.to_string())?;
+        eprintln!("ofs-keyd: bootstrap complete");
+    } else if store.get(b"raft/cluster").is_err() && !cfg.peers.is_empty() {
+        eprintln!("ofs-keyd: cluster is not bootstrapped; waiting for --bootstrap on one node");
+    } else if store.get(b"raft/cluster").is_err() {
+        // Single-node convenience: record the cluster id so a later mismatch fails closed.
+        store
+            .put(b"raft/cluster", cfg.cluster_id.as_bytes())
+            .map_err(|e| e.to_string())?;
     }
     svc.raft.set(raft).map_err(|_| "raft already set".to_string())?;
 
-    let tls = build_server_tls(&cfg)?;
+    let tls = build_server_tls(&cfg, b"ofs-key/1")?;
     let acceptor = TlsAcceptor::from(tls);
     let listener = TcpListener::bind(&cfg.listen)
         .await
         .map_err(|e| e.to_string())?;
     eprintln!("ofs-keyd: listening on {}", cfg.listen);
+
+    let raft_listen = cfg.raft_listen.clone().unwrap_or_else(|| default_raft_listen(&cfg.listen));
+    let raft_tls = build_server_tls(&cfg, b"ofs-raft/1")?;
+    let raft_acceptor = TlsAcceptor::from(raft_tls);
+    let raft_listener = TcpListener::bind(&raft_listen)
+        .await
+        .map_err(|e| e.to_string())?;
+    eprintln!("ofs-keyd: raft listening on {raft_listen}");
+
     let rev = svc.revocation.clone();
     let poll = cfg.revocation_poll_ms;
     tokio::spawn(async move {
@@ -240,8 +306,6 @@ async fn run(args: Args) -> Result<(), String> {
         }
     });
 
-    // SIGHUP reloads identity map, policy is re-read only on restart in v1
-    // except revocation which is polled.
     let svc_hup = svc.clone();
     tokio::spawn(async move {
         let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
@@ -250,7 +314,40 @@ async fn run(args: Args) -> Result<(), String> {
             hup.recv().await;
             let _ = svc_hup.ids.reload();
             let _ = svc_hup.revocation.reload();
-            let _ = svc_hup.authz;
+        }
+    });
+
+    let hs = std::time::Duration::from_millis(cfg.handshake_timeout_ms.max(500));
+    let cap = Arc::new(tokio::sync::Semaphore::new(cfg.max_connections.max(16)));
+    let raft_cap = cap.clone();
+    let svc_raft = svc.clone();
+    tokio::spawn(async move {
+        loop {
+            let (tcp, _) = match raft_listener.accept().await {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("ofs-keyd: raft accept: {e}");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
+            let _ = tcp.set_nodelay(true);
+            let acceptor = raft_acceptor.clone();
+            let svc = svc_raft.clone();
+            let permit = match raft_cap.clone().try_acquire_owned() {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
+            tokio::spawn(async move {
+                let _permit = permit;
+                let tls = match tokio::time::timeout(hs, acceptor.accept(tcp)).await {
+                    Ok(Ok(t)) => t,
+                    _ => return,
+                };
+                if let Err(e) = serve_raft(svc, tls).await {
+                    tracing::debug!("raft conn end: {e}");
+                }
+            });
         }
     });
 
@@ -266,16 +363,38 @@ async fn run(args: Args) -> Result<(), String> {
         let _ = tcp.set_nodelay(true);
         let acceptor = acceptor.clone();
         let svc = svc.clone();
+        let permit = match cap.clone().try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
         tokio::spawn(async move {
-            let tls = match acceptor.accept(tcp).await {
-                Ok(t) => t,
-                Err(_) => return,
+            let _permit = permit;
+            let tls = match tokio::time::timeout(hs, acceptor.accept(tcp)).await {
+                Ok(Ok(t)) => t,
+                _ => return,
             };
             if let Err(e) = serve_conn(svc, tls).await {
                 tracing::debug!("conn end: {e}");
             }
         });
     }
+}
+
+async fn identity_for(svc: &Service, cn: &str, fp: [u8; 32]) -> Result<authz::Identity, String> {
+    if let Some(ldap) = &svc.ldap {
+        if ldap.lookup(cn).is_none() && !ldap.is_fresh_negative(cn) {
+            let ldap2 = ldap.clone();
+            let cn2 = cn.to_string();
+            let timeout = std::time::Duration::from_millis(2500);
+            let _ = tokio::time::timeout(
+                timeout,
+                tokio::task::spawn_blocking(move || ldap2.refresh_cn(&cn2)),
+            )
+            .await;
+        }
+    }
+    svc.identity_from_cn(cn, fp)
+        .ok_or_else(|| format!("unmapped identity {cn}"))
 }
 
 async fn serve_conn(
@@ -293,27 +412,7 @@ async fn serve_conn(
     let cn = cn_from_cert(der.as_ref()).unwrap_or_default();
     let fp = fingerprint(der.as_ref());
     let fp_hex = hex::encode(fp);
-    let is_replica = svc.replica_pins.iter().any(|p| p == &fp_hex);
-    let identity = if is_replica {
-        authz::Identity {
-            cn: cn.clone(),
-            uid: 0,
-            groups: vec![],
-            fingerprint: fp,
-        }
-    } else {
-        {
-            if let Some(ldap) = &svc.ldap {
-                if ldap.lookup(&cn).is_none() {
-                    let ldap = ldap.clone();
-                    let cn2 = cn.clone();
-                    let _ = std::thread::spawn(move || ldap.refresh_cn(&cn2)).join();
-                }
-            }
-            svc.identity_from_cn(&cn, fp)
-                .ok_or_else(|| format!("unmapped identity {cn}"))?
-        }
-    };
+    let identity = identity_for(&svc, &cn, fp).await?;
 
     let (mut rd, wr) = tokio::io::split(tls);
     let wr = std::sync::Arc::new(tokio::sync::Mutex::new(wr));
@@ -350,30 +449,27 @@ async fn serve_conn(
                     let svc = svc.clone();
                     let identity = identity.clone();
                     let wr = wr.clone();
+                    let fp_hex = fp_hex.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        let reply = if is_replica && op == Op::RaftRpc {
-                            raft_reply(&svc, &payload).await
-                        } else if is_replica {
-                            handler::Reply { status: Status::Denied, payload: vec![] }
-                        } else if op == Op::Rotate {
-                            rotate_reply(&svc, &identity, &payload).await
+                        let mut ident = (*identity).clone();
+                        if let Some(fresh) = svc.identity_from_cn(&ident.cn, ident.fingerprint) {
+                            ident.uid = fresh.uid;
+                            ident.groups = fresh.groups;
+                        }
+                        let ctx = ReqCtx {
+                            id: &ident,
+                            req_id,
+                            fp_hex: &fp_hex,
+                        };
+                        let reply = if op == Op::Rotate {
+                            rotate_reply(&svc, &ctx, &payload).await
                         } else if op == Op::SetRevoked || op == Op::SetPolicy {
-                            control_reply(&svc, &identity, op, &payload).await
+                            control_reply(&svc, &ctx, op, &payload).await
+                        } else if op == Op::Restore {
+                            restore_reply(&svc, &ctx, &payload).await
                         } else {
-                            // Re-read groups and revocation on every request so a
-                            // change reaches an already open connection.
-                            let mut ident = (*identity).clone();
-                            if let Some((uid, groups)) = svc.identity_from_cn(&ident.cn, ident.fingerprint).map(|i| (i.uid, i.groups)) {
-                                ident.uid = uid;
-                                ident.groups = groups;
-                            }
-                            tokio::task::spawn_blocking({
-                                let svc = svc.clone();
-                                move || handle(&svc, &ident, op, &payload)
-                            })
-                            .await
-                            .unwrap_or(handler::Reply { status: Status::Unavailable, payload: vec![] })
+                            handle(&svc, &ctx, op, &payload).await
                         };
                         let out = encode_response(req_id, reply.status, &reply.payload);
                         let mut w = wr.lock().await;
@@ -386,12 +482,126 @@ async fn serve_conn(
     }
 }
 
-async fn control_reply(svc: &Service, id: &authz::Identity, op: Op, payload: &[u8]) -> handler::Reply {
-    if !svc.admin_ids.iter().any(|a| a == &id.cn) {
-        return handler::Reply { status: Status::Denied, payload: vec![] };
+async fn serve_raft(
+    svc: Arc<Service>,
+    tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+) -> Result<(), String> {
+    let certs = tls
+        .get_ref()
+        .1
+        .peer_certificates()
+        .ok_or_else(|| "no client cert".to_string())?;
+    let der = certs.first().ok_or_else(|| "empty cert chain".to_string())?;
+    let fp_hex = hex::encode(fingerprint(der.as_ref()));
+    if !svc.replica_pins.iter().any(|p| p == &fp_hex) {
+        return Err("raft peer pin rejected".into());
+    }
+    let (mut rd, mut wr) = tokio::io::split(tls);
+    let mut buf = Vec::with_capacity(8192);
+    let mut tmp = [0u8; 16384];
+    loop {
+        let n = match tokio::time::timeout(std::time::Duration::from_secs(30), rd.read(&mut tmp)).await {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => return Err(e.to_string()),
+            Err(_) => return Err("idle timeout".into()),
+        };
+        if n == 0 {
+            return Ok(());
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.len() > consensus::RAFT_MAX_FRAME + 4 {
+            return Err("frame too large".into());
+        }
+        loop {
+            match parse_frame_limit(&buf, consensus::RAFT_MAX_FRAME) {
+                Ok(None) => break,
+                Ok(Some((frame, used))) => {
+                    if frame.op_or_status != Op::RaftRpc as u8 {
+                        return Err("raft listener accepts RaftRpc only".into());
+                    }
+                    let req_id = frame.req_id;
+                    let payload = frame.payload.to_vec();
+                    buf.drain(..used);
+                    let reply = raft_reply(&svc, &payload).await;
+                    let out = encode_response(req_id, reply.status, &reply.payload);
+                    wr.write_all(&out).await.map_err(|e| e.to_string())?;
+                }
+                Err(_) => return Err("bad frame".into()),
+            }
+        }
+    }
+}
+
+fn is_leader(svc: &Service) -> bool {
+    let Some(raft) = svc.raft.get() else { return false };
+    consensus::leader_id(raft) == Some(svc.replica_id as u64)
+}
+
+async fn forward_control(svc: &Service, op: Op, payload: &[u8], fp_hex: &str) -> Reply {
+    let Some(raft) = svc.raft.get() else {
+        return Reply::err(Status::Unavailable);
+    };
+    let Some(leader) = consensus::leader_id(raft) else {
+        return Reply::err(Status::Unavailable);
+    };
+    if leader == svc.replica_id as u64 {
+        return Reply::err(Status::Unavailable);
+    }
+    let Some((_, addr)) = svc.cluster_peers.iter().find(|(id, _)| *id == leader) else {
+        return Reply::err(Status::Unavailable);
+    };
+    // Forward over the leader's client port is not used: the follower already
+    // authenticated the admin.  Send a raft-port forward that the leader
+    // re-checks against admin_pins.
+    let mut body = Vec::new();
+    body.push(op as u8);
+    body.push(fp_hex.len() as u8);
+    body.extend_from_slice(fp_hex.as_bytes());
+    body.extend_from_slice(payload);
+    match forward_rpc(svc, addr, &body).await {
+        Ok((st, pl)) => Reply { status: st, payload: pl },
+        Err(_) => Reply::err(Status::Unavailable),
+    }
+}
+
+async fn forward_rpc(svc: &Service, raft_addr: &str, body: &[u8]) -> Result<(Status, Vec<u8>), String> {
+    consensus::forward_rpc(svc, raft_addr, body).await
+}
+
+async fn propose_with_retry(svc: &Service, mut make: impl FnMut() -> Result<consensus::Request, Status>) -> Reply {
+    let Some(raft) = svc.raft.get() else {
+        return Reply::err(Status::Unavailable);
+    };
+    for _ in 0..8 {
+        let req = match make() {
+            Ok(r) => r,
+            Err(s) => return Reply::err(s),
+        };
+        match consensus::propose(raft, req).await {
+            Ok(r) if r.ok => {
+                return Reply::ok(r.version.to_le_bytes().to_vec());
+            }
+            Ok(r) if r.err == Status::Conflict as u8 => continue,
+            Ok(r) => return Reply::err(Status::from_u8(r.err)),
+            Err(_) => return Reply::err(Status::Unavailable),
+        }
+    }
+    Reply::err(Status::Conflict)
+}
+
+async fn control_reply(svc: &Service, ctx: &ReqCtx<'_>, op: Op, payload: &[u8]) -> Reply {
+    if !handler::is_admin(svc, ctx.id) {
+        let _ = svc.audit.emit(audit::AuditRec {
+            identity: &ctx.id.cn, op: "control", fs_id: 0, kek_id: "-", oid_hex: "-",
+            result: "deny", req_id: ctx.req_id, fingerprint_hex: ctx.fp_hex,
+        }).await;
+        return Reply::err(Status::Denied);
+    }
+    if !is_leader(svc) {
+        return forward_control(svc, op, payload, ctx.fp_hex).await;
     }
     let Some(raft) = svc.raft.get() else {
-        return handler::Reply { status: Status::Unavailable, payload: vec![] };
+        return Reply::err(Status::Unavailable);
     };
     let text = String::from_utf8_lossy(payload).to_string();
     let req = if op == Op::SetPolicy {
@@ -401,71 +611,171 @@ async fn control_reply(svc: &Service, id: &authz::Identity, op: Op, payload: &[u
             ids: text.lines().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
         }
     };
+    let opname = if op == Op::SetPolicy { "set-policy" } else { "set-revoked" };
+    if !svc.audit.emit(audit::AuditRec {
+        identity: &ctx.id.cn, op: opname, fs_id: 0, kek_id: "-", oid_hex: "-",
+        result: "ok", req_id: ctx.req_id, fingerprint_hex: ctx.fp_hex,
+    }).await {
+        return Reply::err(Status::AuditBackpressure);
+    }
     match consensus::propose(raft, req).await {
-        Ok(()) => handler::Reply { status: Status::Ok, payload: vec![] },
-        Err(_) => handler::Reply { status: Status::Unavailable, payload: vec![] },
+        Ok(r) if r.ok => Reply::ok(vec![]),
+        _ => Reply::err(Status::Unavailable),
     }
 }
 
-async fn rotate_reply(svc: &Service, id: &authz::Identity, payload: &[u8]) -> handler::Reply {
-    let (fs, kek, ver, sealed) = match handler::rotate_prepare(svc, id, payload) {
-        Ok(v) => v,
-        Err(s) => return handler::Reply { status: s, payload: vec![] },
+async fn rotate_reply(svc: &Service, ctx: &ReqCtx<'_>, payload: &[u8]) -> Reply {
+    if !is_leader(svc) {
+        if !handler::is_admin(svc, ctx.id) {
+            return Reply::err(Status::Denied);
+        }
+        return forward_control(svc, Op::Rotate, payload, ctx.fp_hex).await;
+    }
+    let reply = propose_with_retry(svc, || {
+        let (fs, kek, current, next, sealed) = handler::rotate_prepare(svc, ctx.id, payload)?;
+        Ok(consensus::Request::Rotate {
+            fs,
+            kek_id: kek,
+            expected_current: current,
+            version: next,
+            sealed,
+        })
+    })
+    .await;
+    let result = if reply.status == Status::Ok { "ok" } else { "fail" };
+    let _ = svc.audit.emit(audit::AuditRec {
+        identity: &ctx.id.cn, op: "rotate", fs_id: 0, kek_id: "-", oid_hex: "-",
+        result, req_id: ctx.req_id, fingerprint_hex: ctx.fp_hex,
+    }).await;
+    reply
+}
+
+async fn restore_reply(svc: &Service, ctx: &ReqCtx<'_>, payload: &[u8]) -> Reply {
+    if !handler::is_admin(svc, ctx.id) {
+        return Reply::err(Status::Denied);
+    }
+    if !is_leader(svc) {
+        return forward_control(svc, Op::Restore, payload, ctx.fp_hex).await;
+    }
+    let records = match replica::decode_restore(svc, payload) {
+        Ok(r) => r,
+        Err(_) => return Reply::err(Status::Crypto),
     };
+    let req = consensus::Request::Restore {
+        records: records
+            .into_iter()
+            .map(|(fs, kek_id, version, sealed)| consensus::RestoreRec { fs, kek_id, version, sealed })
+            .collect(),
+    };
+    if !svc.audit.emit(audit::AuditRec {
+        identity: &ctx.id.cn, op: "restore", fs_id: 0, kek_id: "-", oid_hex: "-",
+        result: "ok", req_id: ctx.req_id, fingerprint_hex: ctx.fp_hex,
+    }).await {
+        return Reply::err(Status::AuditBackpressure);
+    }
     let Some(raft) = svc.raft.get() else {
-        return handler::Reply { status: Status::Unavailable, payload: vec![] };
+        return Reply::err(Status::Unavailable);
     };
-    let req = consensus::Request::Rotate { fs, kek_id: kek, version: ver, sealed };
     match consensus::propose(raft, req).await {
-        Ok(()) => handler::Reply { status: Status::Ok, payload: ver.to_le_bytes().to_vec() },
-        Err(_) => handler::Reply { status: Status::Unavailable, payload: vec![] },
+        Ok(r) if r.ok => Reply::ok(vec![]),
+        Ok(_) => Reply::err(Status::Conflict),
+        Err(_) => Reply::err(Status::Unavailable),
     }
 }
 
-async fn raft_reply(svc: &Service, payload: &[u8]) -> handler::Reply {
-    if payload.is_empty() {
-        return handler::Reply { status: Status::BadRequest, payload: vec![] };
+async fn raft_reply(svc: &Service, payload: &[u8]) -> Reply {
+    if payload.len() < 2 {
+        return Reply::err(Status::BadRequest);
     }
-    let n = payload[0] as usize;
-    if payload.len() < 1 + n {
-        return handler::Reply { status: Status::BadRequest, payload: vec![] };
+    let cid_n = payload[0] as usize;
+    if payload.len() < 1 + cid_n + 1 {
+        return Reply::err(Status::BadRequest);
     }
-    let kind = std::str::from_utf8(&payload[1..1 + n]).unwrap_or("");
-    let body = &payload[1 + n..];
+    let cid = std::str::from_utf8(&payload[1..1 + cid_n]).unwrap_or("");
+    if cid != svc.cluster_id {
+        return Reply::err(Status::Denied);
+    }
+    let rest = &payload[1 + cid_n..];
+    let n = rest[0] as usize;
+    if rest.len() < 1 + n {
+        return Reply::err(Status::BadRequest);
+    }
+    let kind = std::str::from_utf8(&rest[1..1 + n]).unwrap_or("");
+    let body = &rest[1 + n..];
+    if kind == "fwd" {
+        return raft_forward(svc, body).await;
+    }
     let Some(raft) = svc.raft.get() else {
-        return handler::Reply { status: Status::Unavailable, payload: vec![] };
+        return Reply::err(Status::Unavailable);
     };
     let out = match kind {
         "append" => {
-            let req = match serde_json::from_slice(body) {
+            let req = match postcard::from_bytes(body) {
                 Ok(r) => r,
-                Err(_) => return handler::Reply { status: Status::BadRequest, payload: vec![] },
+                Err(_) => return Reply::err(Status::BadRequest),
             };
-            serde_json::to_vec(&raft.append_entries(req).await.unwrap_or_else(|_| {
-                openraft::raft::AppendEntriesResponse::Conflict
-            })).unwrap_or_default()
+            postcard::to_allocvec(&raft.append_entries(req).await.unwrap_or(
+                openraft::raft::AppendEntriesResponse::Conflict,
+            )).unwrap_or_default()
         }
         "vote" => {
-            let req = match serde_json::from_slice(body) {
+            let req = match postcard::from_bytes(body) {
                 Ok(r) => r,
-                Err(_) => return handler::Reply { status: Status::BadRequest, payload: vec![] },
+                Err(_) => return Reply::err(Status::BadRequest),
             };
             match raft.vote(req).await {
-                Ok(r) => serde_json::to_vec(&r).unwrap_or_default(),
-                Err(_) => return handler::Reply { status: Status::Unavailable, payload: vec![] },
+                Ok(r) => postcard::to_allocvec(&r).unwrap_or_default(),
+                Err(_) => return Reply::err(Status::Unavailable),
             }
         }
         "snap" => {
-            let req = match serde_json::from_slice(body) {
+            let req = match postcard::from_bytes(body) {
                 Ok(r) => r,
-                Err(_) => return handler::Reply { status: Status::BadRequest, payload: vec![] },
+                Err(_) => return Reply::err(Status::BadRequest),
             };
             match raft.install_snapshot(req).await {
-                Ok(r) => serde_json::to_vec(&r).unwrap_or_default(),
-                Err(_) => return handler::Reply { status: Status::Unavailable, payload: vec![] },
+                Ok(r) => postcard::to_allocvec(&r).unwrap_or_default(),
+                Err(_) => return Reply::err(Status::Unavailable),
             }
         }
-        _ => return handler::Reply { status: Status::BadRequest, payload: vec![] },
+        _ => return Reply::err(Status::BadRequest),
     };
-    handler::Reply { status: Status::Ok, payload: out }
+    Reply::ok(out)
 }
+
+async fn raft_forward(svc: &Service, body: &[u8]) -> Reply {
+    if body.len() < 2 {
+        return Reply::err(Status::BadRequest);
+    }
+    let op = match Op::from_u8(body[0]) {
+        Some(o) => o,
+        None => return Reply::err(Status::BadRequest),
+    };
+    let n = body[1] as usize;
+    if body.len() < 2 + n {
+        return Reply::err(Status::BadRequest);
+    }
+    let fp_hex = std::str::from_utf8(&body[2..2 + n]).unwrap_or("");
+    if !svc.admin_pins.iter().any(|p| p == fp_hex) {
+        return Reply::err(Status::Denied);
+    }
+    let payload = &body[2 + n..];
+    let fp = hex::decode(fp_hex).ok().and_then(|v| v.try_into().ok()).unwrap_or([0u8; 32]);
+    let ident = authz::Identity {
+        cn: "forwarded-admin".into(),
+        uid: 0,
+        groups: vec![],
+        fingerprint: fp,
+    };
+    let ctx = ReqCtx { id: &ident, req_id: 0, fp_hex };
+    match op {
+        Op::Rotate => rotate_reply(svc, &ctx, payload).await,
+        Op::SetPolicy | Op::SetRevoked => control_reply(svc, &ctx, op, payload).await,
+        Op::Restore => restore_reply(svc, &ctx, payload).await,
+        _ => Reply::err(Status::BadRequest),
+    }
+}
+
+// silence unused import if HashMap is only used through Service
+#[allow(dead_code)]
+fn _hm(_: &HashMap<u8, u8>) {}

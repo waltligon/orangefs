@@ -1,19 +1,28 @@
 //! LDAP identity lookup compatible with the server's pki mapping.
 //!
-//! The OrangeFS server searches `(&(objectClass=<class>)(<attr>=<cn>))` and
-//! reads uidNumber and one gidNumber.  This module does the same search.
-//! Results are refreshed in the background and never fetched on the request path.
+//! Filters are RFC 4515 escaped.  Lookups never run on a tokio worker:
+//! a cache miss uses spawn_blocking with a deadline.  One connection is
+//! reused for background refresh.  Missing entries are negatively cached
+//! and later evicted.  Entries older than max_staleness fail closed.
 
 use crate::config::LdapConfig;
-use ldap3::{LdapConn, Scope, SearchEntry};
+use ldap3::{LdapConn, LdapConnSettings, Scope, SearchEntry};
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+#[derive(Clone)]
+struct Entry {
+    uid: u32,
+    groups: Vec<u32>,
+    fetched: Instant,
+    negative: bool,
+}
 
 pub struct LdapCache {
     cfg: LdapConfig,
-    map: RwLock<HashMap<String, (u32, Vec<u32>)>>,
+    map: RwLock<HashMap<String, Entry>>,
 }
 
 impl LdapCache {
@@ -25,31 +34,128 @@ impl LdapCache {
     }
 
     pub fn lookup(&self, cn: &str) -> Option<(u32, Vec<u32>)> {
-        self.map.read().get(cn).cloned()
+        let map = self.map.read();
+        let e = map.get(cn)?;
+        if e.fetched.elapsed() > Duration::from_millis(self.cfg.max_staleness_ms.max(1000)) {
+            return None;
+        }
+        if e.negative {
+            return None;
+        }
+        Some((e.uid, e.groups.clone()))
+    }
+
+    pub fn is_fresh_negative(&self, cn: &str) -> bool {
+        let map = self.map.read();
+        match map.get(cn) {
+            Some(e) if e.negative && e.fetched.elapsed() <= Duration::from_millis(self.cfg.max_staleness_ms.max(1000)) => true,
+            _ => false,
+        }
     }
 
     pub fn refresh_cn(&self, cn: &str) -> Result<(), String> {
-        let found = search(&self.cfg, cn)?;
-        if let Some(v) = found {
-            self.map.write().insert(cn.to_string(), v);
+        match search_one(&self.cfg, cn) {
+            Ok(Some((uid, groups))) => {
+                self.map.write().insert(
+                    cn.to_string(),
+                    Entry {
+                        uid,
+                        groups,
+                        fetched: Instant::now(),
+                        negative: false,
+                    },
+                );
+                Ok(())
+            }
+            Ok(None) => {
+                self.map.write().insert(
+                    cn.to_string(),
+                    Entry {
+                        uid: 0,
+                        groups: vec![],
+                        fetched: Instant::now(),
+                        negative: true,
+                    },
+                );
+                Ok(())
+            }
+            Err(e) => Err(e),
         }
-        Ok(())
     }
 
     pub fn refresh_all_known(&self) {
         let names: Vec<String> = self.map.read().keys().cloned().collect();
+        let timeout = Duration::from_millis(self.cfg.timeout_ms.max(200));
+        let settings = LdapConnSettings::new().set_conn_timeout(timeout);
+        let mut conn = match LdapConn::with_settings(settings, &self.cfg.url) {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        if let (Some(dn), Some(pw)) = (&self.cfg.bind_dn, &self.cfg.bind_password) {
+            if conn.simple_bind(dn, pw).and_then(|r| r.success()).is_err() {
+                return;
+            }
+        }
         for cn in names {
-            let _ = self.refresh_cn(&cn);
+            match search_on(&mut conn, &self.cfg, &cn) {
+                Ok(Some((uid, groups))) => {
+                    self.map.write().insert(
+                        cn,
+                        Entry {
+                            uid,
+                            groups,
+                            fetched: Instant::now(),
+                            negative: false,
+                        },
+                    );
+                }
+                Ok(None) => {
+                    // Deprovisioned: drop the positive entry.
+                    self.map.write().remove(&cn);
+                }
+                Err(_) => {}
+            }
         }
     }
 }
 
-fn search(cfg: &LdapConfig, cn: &str) -> Result<Option<(u32, Vec<u32>)>, String> {
-    let mut ldap = LdapConn::new(&cfg.url).map_err(|e| e.to_string())?;
-    if let (Some(dn), Some(pw)) = (&cfg.bind_dn, &cfg.bind_password) {
-        ldap.simple_bind(dn, pw).map_err(|e| e.to_string())?.success().map_err(|e| e.to_string())?;
+/// RFC 4515 filter escaping.
+pub fn escape_filter(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '*' => out.push_str("\\2a"),
+            '(' => out.push_str("\\28"),
+            ')' => out.push_str("\\29"),
+            '\\' => out.push_str("\\5c"),
+            '\0' => out.push_str("\\00"),
+            _ => out.push(c),
+        }
     }
-    let filter = format!("(&(objectClass={})({}={}))", cfg.search_class, cfg.search_attr, cn);
+    out
+}
+
+fn search_one(cfg: &LdapConfig, cn: &str) -> Result<Option<(u32, Vec<u32>)>, String> {
+    let timeout = Duration::from_millis(cfg.timeout_ms.max(200));
+    let settings = LdapConnSettings::new().set_conn_timeout(timeout);
+    let mut ldap = LdapConn::with_settings(settings, &cfg.url).map_err(|e| e.to_string())?;
+    ldap.with_timeout(timeout);
+    if let (Some(dn), Some(pw)) = (&cfg.bind_dn, &cfg.bind_password) {
+        ldap.simple_bind(dn, pw)
+            .map_err(|e| e.to_string())?
+            .success()
+            .map_err(|e| e.to_string())?;
+    }
+    search_on(&mut ldap, cfg, cn)
+}
+
+fn search_on(ldap: &mut LdapConn, cfg: &LdapConfig, cn: &str) -> Result<Option<(u32, Vec<u32>)>, String> {
+    let filter = format!(
+        "(&(objectClass={})({}={}))",
+        escape_filter(&cfg.search_class),
+        cfg.search_attr,
+        escape_filter(cn)
+    );
     let (entries, _) = ldap
         .search(
             &cfg.search_root,
@@ -87,8 +193,16 @@ fn search(cfg: &LdapConfig, cn: &str) -> Result<Option<(u32, Vec<u32>)>, String>
 pub fn spawn_refresh(cache: Arc<LdapCache>) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(2));
-        // ldap3 sync starts its own runtime; keep it off tokio workers.
         let c = cache.clone();
         let _ = std::thread::spawn(move || c.refresh_all_known()).join();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn filter_escape() {
+        assert_eq!(escape_filter("a*b(c)d\\e"), "a\\2ab\\28c\\29d\\5ce");
+    }
 }
