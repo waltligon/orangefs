@@ -6,6 +6,7 @@
  *   io-perm-timing <mnt>
  *   io-perm-timing hold-read <path> <ready-file> <go-file> <log-file>
  *   io-perm-timing grant <path>
+ *   io-perm-timing grant-write <path>
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -113,6 +114,24 @@ static int grant_path(const char *path)
         return 2;
     memset(&attr, 0, sizeof(attr));
     attr.perms = getenv("OFS_IO_PERM_CERT") ? 0666 : 0600;
+    attr.mask = PVFS_ATTR_SYS_PERM;
+    return PVFS_sys_setattr(ref, attr, &cred, NULL) == 0 ? 0 : 1;
+}
+
+static int grant_write(const char *path)
+{
+    PVFS_fs_id fs;
+    PVFS_credential cred;
+    PVFS_object_ref ref;
+    PVFS_sys_attr attr;
+
+    if (PVFS_util_init_defaults() < 0 || PVFS_util_get_default_fsid(&fs) < 0)
+        return 2;
+    PVFS_util_gen_credential_defaults(&cred);
+    if (lookup_path(fs, path, &cred, &ref) != 0)
+        return 2;
+    memset(&attr, 0, sizeof(attr));
+    attr.perms = getenv("OFS_IO_PERM_CERT") ? 0666 : 0644;
     attr.mask = PVFS_ATTR_SYS_PERM;
     return PVFS_sys_setattr(ref, attr, &cred, NULL) == 0 ? 0 : 1;
 }
@@ -228,6 +247,8 @@ int main(int argc, char **argv)
         return hold_read(argv[2], argv[3], argv[4], argv[5]);
     if (argc >= 3 && strcmp(argv[1], "grant") == 0)
         return grant_path(argv[2]);
+    if (argc >= 3 && strcmp(argv[1], "grant-write") == 0)
+        return grant_write(argv[2]);
     if (argc < 2)
     {
         fprintf(stderr, "usage: %s <mnt>\n", argv[0]);
@@ -449,6 +470,62 @@ int main(int argc, char **argv)
         free(sbuf);
     }
 
+    /* Cache a read-only capability, let another process grant write,
+       and require the first write to succeed.  No denied I/O happens
+       first, so the cache is still populated when the write starts. */
+    {
+        PVFS_object_ref stale;
+        PVFS_sys_attr attr;
+        PVFS_sysresp_getattr ga;
+        unsigned char sbuf[16];
+        char stale_path[PVFS_PATH_MAX];
+        int mode;
+
+        for (mode = 0; mode < 2; mode++)
+        {
+            const char *name = mode == 0 ? "io-perm-stale-read.bin" :
+                                           "io-perm-stale-getattr.bin";
+            if (create_file(parent, &owner, name, 0644, 1, &stale) != 0)
+                return 2;
+            memset(sbuf, 's', sizeof(sbuf));
+            if (io_once(stale, &owner, PVFS_IO_WRITE, sbuf, 16) != 0)
+                return 2;
+            memset(&attr, 0, sizeof(attr));
+            attr.perms = 0444;
+            attr.mask = PVFS_ATTR_SYS_PERM;
+            if (PVFS_sys_setattr(stale, attr, &owner, NULL) != 0)
+                return 2;
+            if (mode == 0)
+            {
+                if (io_once(stale, &owner, PVFS_IO_READ, sbuf, 16) != 0)
+                    return 2;
+            }
+            else
+            {
+                memset(&ga, 0, sizeof(ga));
+                if (PVFS_sys_getattr(stale, PVFS_ATTR_SYS_ALL_NOHINT, &owner,
+                                     &ga, NULL) != 0)
+                    return 2;
+            }
+            snprintf(stale_path, sizeof(stale_path), "%s/%s", dir, name);
+            child = fork();
+            if (child == 0)
+            {
+                execl("/proc/self/exe", "io-perm-timing", "grant-write",
+                      stale_path, NULL);
+                _exit(127);
+            }
+            waitpid(child, &st, 0);
+            if (!WIFEXITED(st) || WEXITSTATUS(st) != 0)
+                fail = 1;
+            ret = io_once(stale, &owner, PVFS_IO_WRITE, sbuf, 16);
+            printf("%s-first-write-after-grant ret=%d\n",
+                   mode == 0 ? "read" : "getattr", ret);
+            if (ret != 0)
+                fail = 1;
+        }
+    }
+
     {
         char entry[PVFS_NAME_MAX + 1];
         snprintf(entry, sizeof(entry), "io-perm-small.bin");
@@ -456,6 +533,10 @@ int main(int argc, char **argv)
         snprintf(entry, sizeof(entry), "io-perm-big.bin");
         PVFS_sys_remove(entry, parent, &owner, NULL);
         snprintf(entry, sizeof(entry), "io-perm-stuff.bin");
+        PVFS_sys_remove(entry, parent, &owner, NULL);
+        snprintf(entry, sizeof(entry), "io-perm-stale-read.bin");
+        PVFS_sys_remove(entry, parent, &owner, NULL);
+        snprintf(entry, sizeof(entry), "io-perm-stale-getattr.bin");
         PVFS_sys_remove(entry, parent, &owner, NULL);
     }
     PVFS_sys_finalize();

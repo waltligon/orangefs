@@ -352,6 +352,12 @@ struct PINT_client_io_sm
 
     PVFS_size * dfile_size_array;
     int small_io;
+
+    /* Set when the getattr that supplied this I/O capability hit the
+       client capability cache.  A later permission denial may be a
+       stale cached capability rather than a current denial. */
+    int capcache_hit;
+    int perm_retried;
 };
 
 struct PINT_client_flush_sm

@@ -404,6 +404,8 @@ PVFS_error PVFS_isys_io(PVFS_object_ref ref,
     sm_p->u.io.datafile_count = 0;
     sm_p->u.io.total_size = 0;
     sm_p->u.io.small_io = 0;
+    sm_p->u.io.capcache_hit = 0;
+    sm_p->u.io.perm_retried = 0;
     sm_p->object_ref = ref;
 
     PVFS_hint_copy(hints, &sm_p->hints);
@@ -433,9 +435,15 @@ PVFS_error PVFS_sys_io(PVFS_object_ref ref,
 {
     PVFS_error ret = -PVFS_EINVAL, error = 0;
     PVFS_sys_op_id op_id;
+#ifdef WIN32
+    int perm_retry = 0;
+#endif
 
     gossip_debug(GOSSIP_CLIENT_DEBUG, "PVFS_sys_io entered\n");
 
+#ifdef WIN32
+  retry_after_denial:
+#endif
     ret = PVFS_isys_io(ref,
                        file_req,
                        file_req_offset,
@@ -465,7 +473,19 @@ PVFS_error PVFS_sys_io(PVFS_object_ref ref,
             error = ret;
         }
         PINT_sys_release(op_id);
-    } 
+    }
+#ifdef WIN32
+    /* The I/O machine has already finished and dropped a cached
+       capability.  Retry this synchronous call once so a grant made
+       by another process is visible, without re-entering the machine. */
+    if (!perm_retry &&
+        (error == -PVFS_EACCES || error == -PVFS_EPERM))
+    {
+        perm_retry = 1;
+        error = 0;
+        goto retry_after_denial;
+    }
+#endif
     return error;
 }
 
@@ -550,6 +570,11 @@ static PINT_sm_action io_inspect_attr(struct PINT_smcb *smcb,
 
     sm_p = PINT_sm_frame(smcb, PINT_FRAME_CURRENT);
     js_p->error_code = 0;
+
+    /* Remember whether this attempt used a cached capability.  The
+       getattr state is cleared before a later renewal getattr. */
+    sm_p->u.io.capcache_hit =
+        (sm_p->getattr.flags & PINT_SM_GETATTR_CAPCACHE_HIT) ? 1 : 0;
 
     if (PINT_smcb_cancelled(smcb))
     {
@@ -2294,15 +2319,27 @@ static PINT_sm_action io_cleanup(
         return SM_ACTION_COMPLETE;
     }
 
-    /* Do not re-enter this I/O machine to renew a capability after a
-       permission denial.  Drop the cached capability so a later I/O,
-       after access is granted, fetches a new one. */
+    /* A permission denial drops the cached capability.  On Windows the
+       state machine does not re-enter: PVFS_sys_io retries once after
+       this call returns.  Other builds renew once here, and only when
+       the denied capability came from the cache, so async callers such
+       as pvfs2-client-core still pick up a grant made by another
+       process.  A capability fetched for this attempt is already
+       current, so a denial of that capability is returned as-is. */
     if (js_p->error_code == -PVFS_EACCES || js_p->error_code == -PVFS_EPERM)
     {
         local_uid = PINT_HINT_GET_LOCAL_UID(sm_p->hints);
         if (local_uid == -1)
            local_uid = PINT_util_getuid();
         PINT_client_capcache_invalidate(sm_p->object_ref, local_uid);
+#ifndef WIN32
+        if (sm_p->u.io.capcache_hit && !sm_p->u.io.perm_retried)
+        {
+            sm_p->u.io.perm_retried = 1;
+            js_p->error_code = IO_RENEW_CAPABILITY;
+            return SM_ACTION_COMPLETE;
+        }
+#endif
     }
 
     io_contexts_destroy(sm_p);
