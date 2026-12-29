@@ -69,6 +69,10 @@ impl CredSource {
         })
     }
 
+    fn current_expired(&self) -> bool {
+        self.cur.read().unwrap().timeout() <= now()
+    }
+
     /// Current credential, re-signed when less than 60 s of lifetime remain.
     pub fn get(&self) -> Result<Arc<Cred>, FsError> {
         {
@@ -164,6 +168,13 @@ impl OrangeFsBackend {
                         Err(_) => ffi::resolve(s).map_err(|e| format!("cannot resolve '{s}' (errno {})", e.0))?,
                     },
                 };
+                // cred_ttl = 0 issues an already-expired credential for
+                // negative tests. Keep listening so NFS operations can
+                // report the denial; do not abort before LISTENING.
+                if creds2.current_expired() {
+                    let _ = creds2.get();
+                    return Ok((fs, 0));
+                }
                 let c = creds2.get().map_err(|e| format!("credential: {e:?}"))?;
                 let root = ffi::lookup_root(&c, fs).map_err(|e| format!("root lookup failed (errno {})", e.0))?;
                 Ok((fs, root))
