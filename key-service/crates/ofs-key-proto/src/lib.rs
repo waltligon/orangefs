@@ -9,8 +9,9 @@ use std::fmt;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub const PROTO_VERSION: u8 = 1;
-/// A 256-item batch is well under 64 KiB.  Larger frames are rejected.
-pub const MAX_FRAME: usize = 64 * 1024;
+/// Client frames may carry an export of the sealed KEK set.  1 MiB holds
+/// several thousand versions.  Larger frames are rejected.
+pub const MAX_FRAME: usize = 1024 * 1024;
 pub const DEK_LEN: usize = 32;
 pub const KEK_LEN: usize = 32;
 pub const NONCE_LEN: usize = 12;

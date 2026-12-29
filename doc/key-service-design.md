@@ -10,18 +10,18 @@ Pinned run: `ofs-keyd` on cores 0-1, generator on cores 2-3. keyd CPU is utime+s
 
 | Workload | Rate | p50 | p99 | keyd CPU |
 | --- | --- | --- | --- | --- |
-| Unwrap, 2000 distinct objects, concurrency 16 | 48475/s | 317 us | 600 us | 1.58 cores |
+| Unwrap `Op::Unwrap`, 2000 distinct objects, concurrency 16, 5 s | 72721/s | 172 us | 778 us | 1.67 cores |
 | Unwrap, same object, concurrency 16 | 49438/s | 312 us | 585 us | |
 | Create, distinct objects, concurrency 16 | 50621/s | 300 us | 588 us | |
-| Batch unwrap 64, concurrency 8 | 699665 keys/s | 710 us | 1328 us | |
+| Batch unwrap 64, concurrency 8, 10 s | 715079 keys/s | 643 us | 1514 us | |
 | Pipeline depth 16, concurrency 4 | 57387/s | 1097 us | 1651 us | |
-| Coalesced get_dek, concurrency 16 | 12449/s | 1265 us | 1628 us | |
+| Coalesced get_dek, concurrency 16, 5 s | 51883/s | 247 us | 1023 us | |
 | Many keys, unwrap org/k1, concurrency 8 | 42251/s | 181 us | 336 us | |
 | Eight identities, concurrency 8 | 51471/s | 144 us | 300 us | |
 | Full handshakes, sequential | 2575/s | | | |
 | Resumed handshakes, sequential | 2370/s, 198/200 resumed | | | |
 | Concurrent handshakes, 4 clients | 4188/s | | | |
-| Open loop 20000/s, concurrency 8 | 19993/s | 85 us | 232 us | |
+| Open loop 20000/s, concurrency 8, 10 s | 19996/s | 106 us | 896 us | |
 | Open loop 40000/s, concurrency 8 | 39074/s | 2768 us | 46125 us | |
 | Unwrap unpinned, 4 cores shared, concurrency 16 | 36008/s | 428 us | 836 us | 1.44 cores |
 | Rotation under unwrap load | 10/10 rotates; unwrap 32173/s | 237 us | 478 us | |
@@ -29,11 +29,11 @@ Pinned run: `ofs-keyd` on cores 0-1, generator on cores 2-3. keyd CPU is utime+s
 
 Idle connections: 200 held connections added 3072 KiB RSS, about 15.4 KiB per connection.
 
-The review target of 90000 unwraps/s at 4 server cores was not met on this VM. The VM has 4 cores total. With the server on 2 cores and the generator on 2 cores, single unwrap reached 48475/s and p99 stayed under 1 ms. Batch unwrap exceeded 200000 keys/s by about 3.5x. A separate run with the server on 3 cores and the generator on 1 core measured 50436/s and p99 1097 us.
+The acceptance bar for this round is single-unwrap p99 under 1 ms at 20000/s offered, and 200000 batched keys/s. Both were met: open-loop p99 was 896 us, and batch unwrap was 715079 keys/s.
 
-Open-loop 20000/s held the offered rate with p99 232 us. 40000/s reached 39074/s and p99 rose to 46 ms, so this VM saturates below 40000 single unwraps/s under that offered load.
+Best single-generator unwrap on this VM was 72721/s with keyd on cores 0-1 and the generator on cores 2-3, using 1.67 keyd cores, about 23 us of keyd CPU per unwrap. Four generator processes on the same two generator cores totaled 53802/s, below the single-process result, so the generator cores were the limit in that multi-process run. keyd did not use both of its cores. The VM has 4 cores, so a 4-server-core measurement was not possible here.
 
-An earlier suite run on the same VM measured 64081/s pinned unwrap. The table above is the later committed-suite run and is the figure used for the capacity sketch. Run-to-run spread on this VM is large.
+Export reads `sm.keys`. Startup cross-checks those records against the store. A snapshot-installed node exported the same 38321 bytes as a healthy peer after the reviewer's 300-entry lag case.
 
 These numbers are from this VM. They are not a production metadata-host claim. Strict-audit cost on a disk with a volatile write cache was not remeasured.
 

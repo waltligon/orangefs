@@ -62,9 +62,8 @@ pub async fn handle(svc: &Service, ctx: &ReqCtx<'_>, op: Op, payload: &[u8]) -> 
 
 fn policy_allows(svc: &Service, id: &Identity, fs: u32, kek: &str, action: Action) -> bool {
     let map = svc.policy_map.load();
-    if map.is_empty() {
-        return svc.authz.allow(id, fs, kek, action);
-    }
+    // Policy comes from the replicated map.  An empty map denies; the local
+    // policy file is only the bootstrap seed.
     let Some(p) = map.get(&(fs, kek.to_string())) else {
         return false;
     };

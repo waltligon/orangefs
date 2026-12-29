@@ -69,6 +69,7 @@ pub struct Service {
     pub replica_pins: Vec<String>,
     pub admin_pins: Vec<String>,
     pub cluster_id: String,
+    pub root_fp: String,
     pub policy_text: Arc<arc_swap::ArcSwap<String>>,
     pub policy_map: Arc<arc_swap::ArcSwap<HashMap<(u32, String), crate::authz::KeyPolicy>>>,
     pub revoked_set: Arc<arc_swap::ArcSwap<std::collections::BTreeSet<String>>>,
@@ -101,9 +102,12 @@ impl Service {
         });
         let dt = now.duration_since(b.last).as_secs_f64();
         b.last = now;
-        b.tokens = (b.tokens + dt * self.rate_per_sec).min(self.rate_burst);
-        if b.tokens >= n {
-            b.tokens -= n;
+        // A batch may be larger than the burst.  Capacity is at least one
+        // maximum batch so a full bucket can admit that batch once.
+        let cap = self.rate_burst.max(256.0);
+        b.tokens = (b.tokens + dt * self.rate_per_sec).min(cap);
+        if b.tokens >= n || (n > self.rate_burst && b.tokens >= self.rate_burst.min(cap) && b.tokens > 0.0 && n <= 256.0) {
+            b.tokens = (b.tokens - n).max(0.0);
             true
         } else {
             false
@@ -160,8 +164,10 @@ impl Service {
     }
 
     pub fn identity_from_cn(&self, cn: &str, fingerprint: [u8; 32]) -> Option<Identity> {
+        // When LDAP is configured it is the only identity source.  A stale or
+        // missing directory entry does not fall back to the static map.
         let (uid, groups) = if let Some(ldap) = &self.ldap {
-            ldap.lookup(cn).or_else(|| self.ids.lookup(cn))?
+            ldap.lookup(cn)?
         } else {
             self.ids.lookup(cn)?
         };

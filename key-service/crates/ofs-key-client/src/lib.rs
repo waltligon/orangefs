@@ -80,6 +80,7 @@ pub struct Client {
     cfg: ClientConfigFile,
     tls: Arc<ClientConfig>,
     pools: Vec<ServerPool>,
+    rr: Vec<AtomicU32>,
     cache: Mutex<HashMap<CacheKey, CacheEnt>>,
     rt: tokio::runtime::Runtime,
     prefer: Mutex<usize>,
@@ -109,19 +110,22 @@ impl Client {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let tls = build_tls(&cfg)?;
         let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(4)
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
         let n = cfg.servers.len().max(1);
         let mut pools = Vec::with_capacity(n);
+        let mut rr = Vec::with_capacity(n);
         for _ in 0..n {
             pools.push(ServerPool { conns: AsyncMutex::new(Vec::new()) });
+            rr.push(AtomicU32::new(0));
         }
         Ok(Self {
             cfg,
             tls,
             pools,
+            rr,
             cache: Mutex::new(HashMap::new()),
             rt,
             prefer: Mutex::new(0),
@@ -200,7 +204,7 @@ impl Client {
                 })
             }
             Err(e) => {
-                if e.contains("status 1") || e.contains("status 8") {
+                if e == "service status 1" || e == "service status 8" {
                     self.purge_cache();
                 }
                 Err(e)
@@ -231,7 +235,10 @@ impl Client {
                 q.len() == 1
             };
             if lead {
-                tokio::time::sleep(Duration::from_micros(COALESCE_US)).await;
+                // tokio timers round up to about 1 ms.  Yield so concurrent
+                // callers can join this batch without a timer tick.
+                tokio::task::yield_now().await;
+                tokio::task::yield_now().await;
                 let batch = {
                     let mut q = self.coalescer.lock();
                     std::mem::take(&mut *q)
@@ -392,7 +399,12 @@ impl Client {
                     *self.prefer.lock() = idx;
                     return Ok(v);
                 }
-                Err(e) => last = e,
+                Err(e) => {
+                    if e == "service status 1" || e == "service status 8" {
+                        return Err(e);
+                    }
+                    last = e;
+                }
             }
         }
         Err(last)
@@ -435,10 +447,14 @@ impl Client {
     async fn take_mux(&self, idx: usize) -> Result<Arc<Mux>, String> {
         {
             let pool = self.pools[idx].conns.lock().await;
-            for c in pool.iter() {
-                if c.alive.load(Ordering::Relaxed) != 0 {
-                    return Ok(c.clone());
-                }
+            let live: Vec<Arc<Mux>> = pool.iter().filter(|c| c.alive.load(Ordering::Relaxed) != 0).cloned().collect();
+            if live.len() >= self.cfg.pool_size.max(1) {
+                let i = self.rr[idx].fetch_add(1, Ordering::Relaxed) as usize % live.len();
+                return Ok(live[i].clone());
+            }
+            if !live.is_empty() && pool.len() >= self.cfg.pool_size.max(1) {
+                let i = self.rr[idx].fetch_add(1, Ordering::Relaxed) as usize % live.len();
+                return Ok(live[i].clone());
             }
         }
         let mux = self.connect(idx).await?;

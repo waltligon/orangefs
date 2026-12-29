@@ -139,8 +139,8 @@ fn main() {
                     let _ = client.get_dek(fs, oid, &kek, wrapped, *ver).expect("unwrap");
                     n += 1;
                 } else {
-                    let items = vec![(fs, *oid, kek.clone(), *ver, wrapped.clone())];
-                    client.unwrap_batch(&items).expect("unwrap");
+                    // Op::Unwrap, not a one-item batch.
+                    let _ = client.get_dek(fs, oid, &kek, wrapped, *ver).expect("unwrap");
                     n += 1;
                 }
                 lats.push(t0.elapsed().as_nanos() as u64);

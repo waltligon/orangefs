@@ -199,8 +199,9 @@ async fn run(args: Args) -> Result<(), String> {
         replica_pins: cfg.replica_pins.clone(),
         admin_pins: cfg.admin_pins.clone(),
         cluster_id: cfg.cluster_id.clone(),
+        root_fp: hex::encode(ofs_key_proto::fingerprint(&root)),
         policy_text: Arc::new(arc_swap::ArcSwap::from_pointee(policy_text)),
-        policy_map: Arc::new(arc_swap::ArcSwap::from_pointee(policy_map)),
+        policy_map: Arc::new(arc_swap::ArcSwap::from_pointee(HashMap::new())),
         revoked_set: Arc::new(arc_swap::ArcSwap::from_pointee(std::collections::BTreeSet::new())),
         ldap: cfg.ldap.clone().map(|c| {
             let cache = Arc::new(ldap::LdapCache::new(c));
@@ -238,6 +239,7 @@ async fn run(args: Args) -> Result<(), String> {
     let net = consensus::Network {
         peers: peers.clone(),
         cluster_id: cfg.cluster_id.clone(),
+        root_fp: hex::encode(ofs_key_proto::fingerprint(&svc.root)),
     };
     let log = consensus::StoreLog::new(
         svc.store.clone(),
@@ -281,6 +283,23 @@ async fn run(args: Args) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     }
     svc.raft.set(raft).map_err(|_| "raft already set".to_string())?;
+    // Seed the local policy file through Raft once this node can write.
+    // Until that entry applies, the empty replicated map denies requests.
+    {
+        let svc_seed = svc.clone();
+        let text = std::fs::read_to_string(&cfg.policy_file).unwrap_or_default();
+        tokio::spawn(async move {
+            for _ in 0..50 {
+                if is_leader(&svc_seed) {
+                    if let Some(raft) = svc_seed.raft.get() {
+                        let _ = consensus::propose(raft, consensus::Request::Policy { text: text.clone() }).await;
+                    }
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        });
+    }
 
     let tls = build_server_tls(&cfg, b"ofs-key/1")?;
     let acceptor = TlsAcceptor::from(tls);
@@ -319,7 +338,7 @@ async fn run(args: Args) -> Result<(), String> {
 
     let hs = std::time::Duration::from_millis(cfg.handshake_timeout_ms.max(500));
     let cap = Arc::new(tokio::sync::Semaphore::new(cfg.max_connections.max(16)));
-    let raft_cap = cap.clone();
+    let raft_cap = Arc::new(tokio::sync::Semaphore::new(cfg.max_connections.max(16)));
     let svc_raft = svc.clone();
     tokio::spawn(async move {
         loop {
@@ -393,8 +412,21 @@ async fn identity_for(svc: &Service, cn: &str, fp: [u8; 32]) -> Result<authz::Id
             .await;
         }
     }
-    svc.identity_from_cn(cn, fp)
-        .ok_or_else(|| format!("unmapped identity {cn}"))
+    if let Some(id) = svc.identity_from_cn(cn, fp) {
+        return Ok(id);
+    }
+    // Admin rights are pin-only.  An admin certificate does not need a
+    // directory entry, and LDAP mode does not fall back to the static map.
+    let fp_hex = hex::encode(fp);
+    if svc.admin_pins.iter().any(|p| p == &fp_hex) {
+        return Ok(authz::Identity {
+            cn: cn.to_string(),
+            uid: 0,
+            groups: vec![],
+            fingerprint: fp,
+        });
+    }
+    Err(format!("unmapped identity {cn}"))
 }
 
 async fn serve_conn(
@@ -425,10 +457,15 @@ async fn serve_conn(
         if started.elapsed() > std::time::Duration::from_secs(3600) {
             return Err("connection lifetime exceeded".into());
         }
-        let n = match tokio::time::timeout(std::time::Duration::from_secs(30), rd.read(&mut tmp)).await {
+        let wait = if buf.is_empty() {
+            std::time::Duration::from_secs(30)
+        } else {
+            std::time::Duration::from_secs(5)
+        };
+        let n = match tokio::time::timeout(wait, rd.read(&mut tmp)).await {
             Ok(Ok(n)) => n,
             Ok(Err(e)) => return Err(e.to_string()),
-            Err(_) => return Err("idle timeout".into()),
+            Err(_) => return Err("frame timeout".into()),
         };
         if n == 0 {
             return Ok(());
@@ -452,11 +489,12 @@ async fn serve_conn(
                     let fp_hex = fp_hex.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        let mut ident = (*identity).clone();
-                        if let Some(fresh) = svc.identity_from_cn(&ident.cn, ident.fingerprint) {
-                            ident.uid = fresh.uid;
-                            ident.groups = fresh.groups;
-                        }
+                        let ident = match identity_for(&svc, &identity.cn, identity.fingerprint).await { Ok(i) => i, Err(_) => {
+                            let out = encode_response(req_id, Status::Denied, &[]);
+                            let mut w = wr.lock().await;
+                            let _ = w.write_all(&out).await;
+                            return;
+                        }};
                         let ctx = ReqCtx {
                             id: &ident,
                             req_id,
@@ -537,7 +575,7 @@ fn is_leader(svc: &Service) -> bool {
     consensus::leader_id(raft) == Some(svc.replica_id as u64)
 }
 
-async fn forward_control(svc: &Service, op: Op, payload: &[u8], fp_hex: &str) -> Reply {
+async fn forward_control(svc: &Service, op: Op, payload: &[u8], fp_hex: &str, cn: &str, req_id: u32) -> Reply {
     let Some(raft) = svc.raft.get() else {
         return Reply::err(Status::Unavailable);
     };
@@ -554,9 +592,13 @@ async fn forward_control(svc: &Service, op: Op, payload: &[u8], fp_hex: &str) ->
     // authenticated the admin.  Send a raft-port forward that the leader
     // re-checks against admin_pins.
     let mut body = Vec::new();
+    body.push(1); // hop limit: a forwarded request is not forwarded again
     body.push(op as u8);
     body.push(fp_hex.len() as u8);
     body.extend_from_slice(fp_hex.as_bytes());
+    body.push(cn.len() as u8);
+    body.extend_from_slice(cn.as_bytes());
+    body.extend_from_slice(&req_id.to_le_bytes());
     body.extend_from_slice(payload);
     match forward_rpc(svc, addr, &body).await {
         Ok((st, pl)) => Reply { status: st, payload: pl },
@@ -598,7 +640,7 @@ async fn control_reply(svc: &Service, ctx: &ReqCtx<'_>, op: Op, payload: &[u8]) 
         return Reply::err(Status::Denied);
     }
     if !is_leader(svc) {
-        return forward_control(svc, op, payload, ctx.fp_hex).await;
+        return forward_control(svc, op, payload, ctx.fp_hex, &ctx.id.cn, ctx.req_id).await;
     }
     let Some(raft) = svc.raft.get() else {
         return Reply::err(Status::Unavailable);
@@ -629,7 +671,13 @@ async fn rotate_reply(svc: &Service, ctx: &ReqCtx<'_>, payload: &[u8]) -> Reply 
         if !handler::is_admin(svc, ctx.id) {
             return Reply::err(Status::Denied);
         }
-        return forward_control(svc, Op::Rotate, payload, ctx.fp_hex).await;
+        if !svc.audit.emit(audit::AuditRec {
+            identity: &ctx.id.cn, op: "rotate", fs_id: 0, kek_id: "-", oid_hex: "-",
+            result: "forward", req_id: ctx.req_id, fingerprint_hex: ctx.fp_hex,
+        }).await {
+            return Reply::err(Status::AuditBackpressure);
+        }
+        return forward_control(svc, Op::Rotate, payload, ctx.fp_hex, &ctx.id.cn, ctx.req_id).await;
     }
     let reply = propose_with_retry(svc, || {
         let (fs, kek, current, next, sealed) = handler::rotate_prepare(svc, ctx.id, payload)?;
@@ -643,10 +691,20 @@ async fn rotate_reply(svc: &Service, ctx: &ReqCtx<'_>, payload: &[u8]) -> Reply 
     })
     .await;
     let result = if reply.status == Status::Ok { "ok" } else { "fail" };
-    let _ = svc.audit.emit(audit::AuditRec {
-        identity: &ctx.id.cn, op: "rotate", fs_id: 0, kek_id: "-", oid_hex: "-",
+    let mut c = Cursor::new(payload);
+    let fs = c.u32().unwrap_or(0);
+    let kek = c.kek_id().unwrap_or("-");
+    let ver = if reply.payload.len() >= 4 {
+        u32::from_le_bytes(reply.payload[0..4].try_into().unwrap()).to_string()
+    } else {
+        "-".into()
+    };
+    if !svc.audit.emit(audit::AuditRec {
+        identity: &ctx.id.cn, op: "rotate", fs_id: fs, kek_id: kek, oid_hex: &ver,
         result, req_id: ctx.req_id, fingerprint_hex: ctx.fp_hex,
-    }).await;
+    }).await {
+        return Reply::err(Status::AuditBackpressure);
+    }
     reply
 }
 
@@ -655,7 +713,7 @@ async fn restore_reply(svc: &Service, ctx: &ReqCtx<'_>, payload: &[u8]) -> Reply
         return Reply::err(Status::Denied);
     }
     if !is_leader(svc) {
-        return forward_control(svc, Op::Restore, payload, ctx.fp_hex).await;
+        return forward_control(svc, Op::Restore, payload, ctx.fp_hex, &ctx.id.cn, ctx.req_id).await;
     }
     let records = match replica::decode_restore(svc, payload) {
         Ok(r) => r,
@@ -695,7 +753,19 @@ async fn raft_reply(svc: &Service, payload: &[u8]) -> Reply {
     if cid != svc.cluster_id {
         return Reply::err(Status::Denied);
     }
-    let rest = &payload[1 + cid_n..];
+    let after_cid = &payload[1 + cid_n..];
+    if after_cid.is_empty() {
+        return Reply::err(Status::BadRequest);
+    }
+    let fp_n = after_cid[0] as usize;
+    if after_cid.len() < 1 + fp_n + 1 {
+        return Reply::err(Status::BadRequest);
+    }
+    let fp = std::str::from_utf8(&after_cid[1..1 + fp_n]).unwrap_or("");
+    if fp != svc.root_fp {
+        return Reply::err(Status::Denied);
+    }
+    let rest = &after_cid[1 + fp_n..];
     let n = rest[0] as usize;
     if rest.len() < 1 + n {
         return Reply::err(Status::BadRequest);
@@ -744,30 +814,37 @@ async fn raft_reply(svc: &Service, payload: &[u8]) -> Reply {
 }
 
 async fn raft_forward(svc: &Service, body: &[u8]) -> Reply {
-    if body.len() < 2 {
+    if body.len() < 4 || body[0] != 1 {
         return Reply::err(Status::BadRequest);
     }
-    let op = match Op::from_u8(body[0]) {
+    let op = match Op::from_u8(body[1]) {
         Some(o) => o,
         None => return Reply::err(Status::BadRequest),
     };
-    let n = body[1] as usize;
-    if body.len() < 2 + n {
+    let n = body[2] as usize;
+    if body.len() < 3 + n + 1 {
         return Reply::err(Status::BadRequest);
     }
-    let fp_hex = std::str::from_utf8(&body[2..2 + n]).unwrap_or("");
+    let fp_hex = std::str::from_utf8(&body[3..3 + n]).unwrap_or("");
     if !svc.admin_pins.iter().any(|p| p == fp_hex) {
         return Reply::err(Status::Denied);
     }
-    let payload = &body[2 + n..];
+    let cn_n = body[3 + n] as usize;
+    let cn_at = 4 + n;
+    if body.len() < cn_at + cn_n + 4 {
+        return Reply::err(Status::BadRequest);
+    }
+    let cn = std::str::from_utf8(&body[cn_at..cn_at + cn_n]).unwrap_or("");
+    let req_id = u32::from_le_bytes(body[cn_at + cn_n..cn_at + cn_n + 4].try_into().unwrap());
+    let payload = &body[cn_at + cn_n + 4..];
     let fp = hex::decode(fp_hex).ok().and_then(|v| v.try_into().ok()).unwrap_or([0u8; 32]);
     let ident = authz::Identity {
-        cn: "forwarded-admin".into(),
+        cn: cn.to_string(),
         uid: 0,
         groups: vec![],
         fingerprint: fp,
     };
-    let ctx = ReqCtx { id: &ident, req_id: 0, fp_hex };
+    let ctx = ReqCtx { id: &ident, req_id, fp_hex };
     match op {
         Op::Rotate => rotate_reply(svc, &ctx, payload).await,
         Op::SetPolicy | Op::SetRevoked => control_reply(svc, &ctx, op, payload).await,

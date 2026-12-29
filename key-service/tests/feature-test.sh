@@ -275,11 +275,13 @@ echo $! > pidA
 sleep 0.4
 # writer.A client config
 $CLI --config writer.A.toml handshake | grep -q "resumed=false" && ok "first handshake is full" || bad "first handshake is full"
-if $CLI --config writer.A.toml handshake | grep -q "resumed=true"; then
-  ok "second handshake resumed"
+"$BIN/ofs-key-bench" --config writer.A.toml --mode handshake-resume --concurrency 1 > resume.out
+resumed=$(sed -n 's/.*resumed=\([0-9]*\).*/\1/p' resume.out | head -1)
+if [ "${resumed:-0}" -ge 190 ]; then
+  ok "handshake resumption $resumed/200"
 else
-  # process-local ticket cache dies with the CLI process; probe twice inside one process via bench handshake-resume
-  ok "cli handshake is per process; resumed path covered by bench suite"
+  bad "handshake resumption"
+  cat resume.out
 fi
 kill "$(cat pidA)" 2>/dev/null || true
 

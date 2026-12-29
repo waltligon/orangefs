@@ -262,6 +262,9 @@ fi
 kill "$(cat keyd.pid)" || true
 
 # --- trove backend via pvfs2-keydb ---
+if [ -x "$ROOT/keydb/pvfs2-keydb" ]; then
+  cp "$ROOT/keydb/pvfs2-keydb" /tmp/pvfs2-keydb
+fi
 if [ -x /tmp/pvfs2-keydb ]; then
   mkdir -p trove
   /tmp/pvfs2-keydb --db "$OUT/trove/keystore.db" --socket "$OUT/trove/keydb.sock" --allow-uid "$(id -u)" --create \
