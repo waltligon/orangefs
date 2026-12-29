@@ -239,7 +239,8 @@ endif()
 # ----------------------------------------------------- client executable
 set(CS_STRICT winfsp-interface.c fs.c config.c service-main.c cred.c)
 add_executable(orangefs-client-winfsp
-    ${CS_STRICT} cert.c io-cache.c user-cache.c winfsp-enc.c ${CS_RES})
+    ${CS_STRICT} cert.c io-cache.c user-cache.c winfsp-enc.c
+    openssl-applink.c ${CS_RES})
 if (MSG_DIR)
     target_include_directories(orangefs-client-winfsp BEFORE PRIVATE ${MSG_DIR})
 endif()
