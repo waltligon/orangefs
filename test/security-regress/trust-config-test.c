@@ -152,6 +152,34 @@ int main(void)
     PINT_config_release(&c);
 #endif
 
+#if defined(ENABLE_SECURITY_KEY) || defined(ENABLE_SECURITY_CERT)
+#if defined(ENABLE_SECURITY_KEY)
+#define TS_LINE "\t\tTrustStore /etc/ofs/trust\n"
+#else
+#define TS_LINE "\t\tTrustStore /etc/ofs/ca.pem\n"
+#endif
+    r = parse(SK TS_LINE "\t\tRevokedKeyIDsFile /etc/ofs/revoked-kids\n"
+              "\t\tRevokedKeyIDs 00112233445566778899aabbccddeeff\n", &c);
+    CHECK(r == 0 && eq(c.revoked_key_ids_file, "/etc/ofs/revoked-kids") &&
+          eq(c.revoked_key_ids, "00112233445566778899aabbccddeeff"),
+          "RevokedKeyIDsFile stored alongside inline RevokedKeyIDs");
+    CHECK(r == 0 && c.max_credential_timeout == 3600 &&
+          c.credential_timeout == 3600,
+          "MaxCredentialTimeoutSecs defaults to 3600 s");
+    PINT_config_release(&c);
+    r = parse(SK TS_LINE "\t\tMaxCredentialTimeoutSecs 7200\n", &c);
+    CHECK(r == 0 && c.max_credential_timeout == 7200 &&
+          !c.revoked_key_ids_file,
+          "MaxCredentialTimeoutSecs 7200 stored; no RevokedKeyIDsFile");
+    PINT_config_release(&c);
+    r = parse(SK TS_LINE "\t\tMaxCredentialTimeoutSecs 0\n", &c);
+    CHECK(r != 0, "MaxCredentialTimeoutSecs 0 is a configuration error");
+    PINT_config_release(&c);
+    r = parse(SK TS_LINE "\t\tMaxCredentialTimeoutSecs 315360001\n", &c);
+    CHECK(r != 0, "MaxCredentialTimeoutSecs above ten years is an error");
+    PINT_config_release(&c);
+#endif
+
     {
         char cmd[300];
         snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);

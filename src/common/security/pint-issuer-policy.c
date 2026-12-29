@@ -99,6 +99,20 @@ int PINT_issuer_cap_precheck(const char *issuer, uint64_t timeout,
     return PINT_CAP_PRECHECK_OK;
 }
 
+int PINT_cred_lifetime_check(uint64_t timeout, uint64_t now,
+                             uint64_t max_lifetime)
+{
+    if (now > timeout)
+    {
+        return PINT_CRED_LIFETIME_EXPIRED;
+    }
+    if (timeout - now > max_lifetime)
+    {
+        return PINT_CRED_LIFETIME_TOO_LONG;
+    }
+    return PINT_CRED_LIFETIME_OK;
+}
+
 /*
  * Local variables:
  *  c-indent-level: 4

@@ -49,6 +49,16 @@ if [ -f "$SEC/pint-crypto-agile.c" ]; then
 else
   echo "== crypto-agile-test skipped (tree has no pint-crypto-agile.c)"
 fi
+# optional client-side object encryption (stand-alone, OpenSSL only)
+if [ -f "$SEC/pint-crypto-enc.c" ]; then
+  echo "== crypto-enc-test ($OBJ)"
+  $CC -g -O1 -Wall -Wextra -Wno-unused-parameter -I"$SEC" \
+      "$HERE/crypto-enc-test.c" "$SEC/pint-crypto-enc.c" \
+      -o "$OUT/crypto-enc-test" -lcrypto || exit 2
+  "$OUT/crypto-enc-test" || rc=1
+else
+  echo "== crypto-enc-test skipped (tree has no pint-crypto-enc.c)"
+fi
 # pre-consolidation review fixes: issuer roles, capability lifetime
 # ceiling, fail-closed issuers, AdminIssuers squash, canonical payloads
 if [ -f "$SEC/pint-issuer-policy.c" ]; then

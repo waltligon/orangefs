@@ -160,8 +160,8 @@ int main(int argc, char **argv)
       if(ret != 0)
       {
          fprintf(stderr, "Error stating [%s]\n", user_opts.pszFiles[i]);
+         ret_agg = 1;
       }
-      ret_agg |= ret;
    }
 
    PVFS_sys_finalize();

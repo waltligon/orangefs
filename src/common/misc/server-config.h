@@ -228,6 +228,7 @@ typedef struct server_configuration_s
     char *allowed_algorithms;        /* AllowedAlgorithms */
     char *legacy_crypto_compat;      /* LegacyCryptoCompat yes|no */
     char *revoked_key_ids;           /* RevokedKeyIDs */
+    char *revoked_key_ids_file;      /* RevokedKeyIDsFile */
     char *ca_key_path;               /* CAKeyFile (certificate mode) */
     char *admin_issuers;             /* AdminIssuers (see pint-security.h) */
     char *trust_store;               /* TrustStore: KeyStore (key mode) or
@@ -253,6 +254,9 @@ typedef struct server_configuration_s
     int ldap_search_timeout;         /* search timeout in seconds */
 
     int credential_timeout;          /* credential timeout in seconds */
+    int max_credential_timeout;      /* MaxCredentialTimeoutSecs: longest
+                                      * remaining lifetime accepted on a
+                                      * client credential */
     int capability_timeout;          /* capability timeout in seconds */
 
     int bypass_timeout_check;        /* Correlates to TurnOffTimeouts in server conf file */

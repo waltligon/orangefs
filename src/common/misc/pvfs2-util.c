@@ -225,9 +225,365 @@ void debug_gencred(char *args[])
     free(str);
 }
 
+#ifdef ENABLE_SECURITY_KEY
+/*
+ * In-process key-mode credential signing.
+ *
+ * pvfs2-gencred costs a fork()+exec() (several milliseconds) per fresh
+ * credential.  When this process can read the client key itself and is
+ * asking for a credential pvfs2-gencred would sign without consulting the
+ * service-user file (its own uid/gid, or any user when running as
+ * root:root), the credential is built and signed here with the same
+ * canonical OFS-CRED-v1 payload, issuer, group list, timeout and
+ * PVFS2_SIGNING_ALG choice as pvfs2-gencred.  The parsed key is cached and
+ * reloaded when the key file's path, inode, size or mtime changes (key
+ * rotation needs no client restart).
+ *
+ * Anything else falls back to executing pvfs2-gencred unchanged: an
+ * unreadable key (e.g. a root-owned key used through a setuid
+ * pvfs2-gencred), a setuid/setgid caller, another user's credential,
+ * an unknown user, a group list that cannot be resolved, or
+ * PVFS2_FORCE_GENCRED_EXEC=1.
+ */
+#include <pwd.h>
+#include <grp.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/err.h>
+#include "pint-crypto-agile.h"
+
+#ifndef HOST_NAME_MAX
+#define HOST_NAME_MAX 64
+#endif
+
+static gen_mutex_t inproc_key_mutex = GEN_MUTEX_INITIALIZER;
+static struct
+{
+    char path[PATH_MAX];
+    dev_t dev;
+    ino_t ino;
+    off_t size;
+    struct timespec mtime;
+    EVP_PKEY *key;
+} inproc_key;
+
+static int inproc_force_exec(void)
+{
+    const char *v = getenv("PVFS2_FORCE_GENCRED_EXEC");
+
+    return v != NULL && v[0] != '\0' && strcmp(v, "0") != 0;
+}
+
+/* return a referenced EVP_PKEY for keypath, or NULL to fall back */
+static EVP_PKEY *inproc_get_key(const char *keypath)
+{
+    struct stat st;
+    EVP_PKEY *key = NULL;
+    FILE *f;
+    int fd;
+
+    if (strlen(keypath) >= PATH_MAX)
+    {
+        return NULL;
+    }
+    fd = open(keypath, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+    {
+        /* typically EACCES: let pvfs2-gencred handle the key */
+        gossip_debug(GOSSIP_SECURITY_DEBUG, "in-process credential "
+                     "signing: cannot open %s (%s); using pvfs2-gencred\n",
+                     keypath, strerror(errno));
+        return NULL;
+    }
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+    {
+        close(fd);
+        return NULL;
+    }
+
+    gen_mutex_lock(&inproc_key_mutex);
+    if (inproc_key.key != NULL && strcmp(inproc_key.path, keypath) == 0 &&
+        inproc_key.dev == st.st_dev && inproc_key.ino == st.st_ino &&
+        inproc_key.size == st.st_size &&
+        inproc_key.mtime.tv_sec == st.st_mtim.tv_sec &&
+        inproc_key.mtime.tv_nsec == st.st_mtim.tv_nsec)
+    {
+        key = inproc_key.key;
+        EVP_PKEY_up_ref(key);
+        gen_mutex_unlock(&inproc_key_mutex);
+        close(fd);
+        return key;
+    }
+
+    f = fdopen(fd, "rb");
+    if (f == NULL)
+    {
+        gen_mutex_unlock(&inproc_key_mutex);
+        close(fd);
+        return NULL;
+    }
+    if (st.st_mode & (S_IROTH | S_IWOTH))
+    {
+        gossip_err("warning: insecure permissions on key file (%s)\n",
+                   keypath);
+    }
+    key = PEM_read_PrivateKey(f, NULL, NULL, NULL);
+    fclose(f);
+    if (key == NULL)
+    {
+        ERR_clear_error();
+        gen_mutex_unlock(&inproc_key_mutex);
+        gossip_debug(GOSSIP_SECURITY_DEBUG, "in-process credential "
+                     "signing: cannot parse %s; using pvfs2-gencred\n",
+                     keypath);
+        return NULL;
+    }
+    if (inproc_key.key != NULL)
+    {
+        EVP_PKEY_free(inproc_key.key);
+    }
+    strcpy(inproc_key.path, keypath);
+    inproc_key.dev = st.st_dev;
+    inproc_key.ino = st.st_ino;
+    inproc_key.size = st.st_size;
+    inproc_key.mtime = st.st_mtim;
+    inproc_key.key = key;
+    EVP_PKEY_up_ref(key);
+    gen_mutex_unlock(&inproc_key_mutex);
+    gossip_debug(GOSSIP_SECURITY_DEBUG, "in-process credential signing: "
+                 "loaded client key %s\n", keypath);
+    return key;
+}
+
+/* parse a uid/gid argument the way pvfs2-gencred does */
+static int inproc_parse_id(const char *str, unsigned long *id)
+{
+    const char *p;
+    char *end;
+
+    if (str == NULL || *str == '\0')
+    {
+        return -1;
+    }
+    for (p = str; *p; p++)
+    {
+        if (!isdigit((unsigned char) *p))
+        {
+            return -1;
+        }
+    }
+    errno = 0;
+    *id = strtoul(str, &end, 10);
+    if (errno != 0 || *id > PVFS_UID_MAX)
+    {
+        return -1;
+    }
+    return 0;
+}
+
+/* returns 0 when cred was signed in-process, 1 to fall back to exec */
+static int PINT_inproc_gen_credential(const char *user, const char *group,
+                                      unsigned int timeout,
+                                      const char *keypath,
+                                      PVFS_credential *cred)
+{
+    uid_t curr_uid = getuid(), cred_uid;
+    gid_t curr_gid = getgid(), cred_gid;
+    gid_t groups[PVFS_REQ_LIMIT_GROUPS];
+    PVFS_gid pgroups[PVFS_REQ_LIMIT_GROUPS];
+    char hostname[HOST_NAME_MAX+1];
+    char issuer[PVFS_REQ_LIMIT_ISSUER+1];
+    struct passwd pwd, *pres = NULL;
+    char pwbuf[16384];
+    PINT_sig_seg segs[PINT_SIG_MAX_PAYLOAD_SEGS];
+    PINT_sig_cred_fields fields;
+    unsigned char *canon = NULL;
+    unsigned char sig[PVFS_REQ_LIMIT_SIGNATURE];
+    uint32_t sig_len = 0;
+    const char *sigalg;
+    PVFS_credential tmp;
+    EVP_PKEY *key = NULL;
+    unsigned long id;
+    int ngroups, i, alg, preferred = 0, nsegs, ret = 1;
+
+    if (inproc_force_exec())
+    {
+        return 1;
+    }
+    /* a setuid/setgid caller keeps the historical exec path */
+    if (geteuid() != curr_uid || getegid() != curr_gid)
+    {
+        return 1;
+    }
+    cred_uid = curr_uid;
+    cred_gid = curr_gid;
+    if (user)
+    {
+        if (inproc_parse_id(user, &id))
+        {
+            return 1;
+        }
+        cred_uid = (uid_t) id;
+    }
+    if (group)
+    {
+        if (inproc_parse_id(group, &id))
+        {
+            return 1;
+        }
+        cred_gid = (gid_t) id;
+    }
+    if (cred_uid == (uid_t) PVFS_UID_MAX || cred_gid == (gid_t) PVFS_GID_MAX)
+    {
+        return 1;
+    }
+    /* pvfs2-gencred's rule without the service-user file: root:root may
+       sign for anyone, everyone else only for themselves */
+    if (!(curr_uid == 0 && curr_gid == 0) &&
+        !(cred_uid == curr_uid && cred_gid == curr_gid))
+    {
+        return 1;
+    }
+    if (getpwuid_r(cred_uid, &pwd, pwbuf, sizeof(pwbuf), &pres) != 0 ||
+        pres == NULL)
+    {
+        return 1;
+    }
+
+#ifdef HAVE_GETGROUPLIST
+    ngroups = PVFS_REQ_LIMIT_GROUPS;
+#ifdef HAVE_GETGROUPLIST_INT
+    {
+        int gi[PVFS_REQ_LIMIT_GROUPS];
+        if (getgrouplist(pwd.pw_name, (int) cred_gid, gi, &ngroups) == -1)
+        {
+            return 1;
+        }
+        for (i = 0; i < ngroups; i++)
+        {
+            if (gi[i] < 0)
+            {
+                return 1;
+            }
+            groups[i] = (gid_t) gi[i];
+        }
+    }
+#else
+    if (getgrouplist(pwd.pw_name, cred_gid, groups, &ngroups) == -1)
+    {
+        return 1;
+    }
+#endif
+    if (ngroups < 1)
+    {
+        return 1;
+    }
+    /* primary gid may be in first or last position */
+    if (groups[0] != cred_gid)
+    {
+        if (groups[ngroups-1] != cred_gid)
+        {
+            return 1;
+        }
+        groups[ngroups-1] = groups[0];
+        groups[0] = cred_gid;
+    }
+#else
+    return 1;
+#endif
+
+    key = inproc_get_key(keypath ? keypath :
+                         PVFS2_DEFAULT_CREDENTIAL_KEYPATH);
+    if (key == NULL)
+    {
+        return 1;
+    }
+
+    /* issuer "C:<hostname>", as pvfs2-gencred builds it */
+    memset(issuer, 0, sizeof(issuer));
+    issuer[0] = 'C';
+    issuer[1] = ':';
+    gethostname(hostname, HOST_NAME_MAX);
+    hostname[sizeof(hostname)-1] = '\0';
+    strncpy(issuer+2, hostname, PVFS_REQ_LIMIT_ISSUER-2);
+
+    for (i = 0; i < ngroups; i++)
+    {
+        pgroups[i] = (PVFS_gid) groups[i];
+    }
+
+    sigalg = getenv("PVFS2_SIGNING_ALG");
+    if (sigalg != NULL && sigalg[0] != '\0' && strcmp(sigalg, "auto") != 0)
+    {
+        preferred = PINT_sig_alg_from_name(sigalg);
+        if (preferred <= 0)
+        {
+            goto out;   /* let pvfs2-gencred report the bad name */
+        }
+    }
+    alg = PINT_sig_alg_for_key(key, preferred);
+    if (alg <= 0)
+    {
+        goto out;
+    }
+
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.userid = (PVFS_uid) pwd.pw_uid;
+    tmp.num_groups = (uint32_t) ngroups;
+    tmp.group_array = pgroups;
+    tmp.issuer = issuer;
+    tmp.timeout = (PVFS_time) (time(NULL) +
+        (timeout ? (time_t) timeout : PVFS2_DEFAULT_CREDENTIAL_TIMEOUT));
+
+    fields.userid = (uint32_t) tmp.userid;
+    fields.num_groups = tmp.num_groups;
+    fields.groups = (const uint32_t *) tmp.group_array;
+    fields.issuer = tmp.issuer;
+    fields.timeout = (uint64_t) tmp.timeout;
+    nsegs = PINT_sig_cred_payload(&fields,
+                                  alg == PINT_SIG_ALG_LEGACY_RSA_SHA1,
+                                  segs, &canon);
+    if (nsegs <= 0)
+    {
+        goto out;
+    }
+    if (PINT_sig_sign(PINT_SIG_CTX_CREDENTIAL, alg, key, segs, nsegs, sig,
+                      sizeof(sig), &sig_len) != PINT_SIG_OK)
+    {
+        ERR_clear_error();
+        goto out;
+    }
+    tmp.signature = (PVFS_signature) sig;
+    tmp.sig_size = sig_len;
+
+    ret = PINT_copy_credential(&tmp, cred);
+    if (ret != 0)
+    {
+        ret = 1;
+        goto out;
+    }
+    gossip_debug(GOSSIP_SECURITY_DEBUG, "in-process credential signing: "
+                 "signed credential for uid %u (%s, %d groups)\n",
+                 (unsigned) tmp.userid, PINT_sig_alg_name(alg), ngroups);
+    ret = 0;
+
+out:
+    if (canon != NULL)
+    {
+        PINT_sig_payload_free(canon);
+    }
+    EVP_PKEY_free(key);
+    return ret;
+}
+#endif /* ENABLE_SECURITY_KEY */
+
 /* PVFS_util_gen_credential
  * 
- * Generate signed credential object using external app pvfs2-gencred.
+ * Generate signed credential object: in key mode it is signed in-process
+ * when the client key is readable (see PINT_inproc_gen_credential),
+ * otherwise by the external app pvfs2-gencred.
  *
  * user - string representation of numeric uid
  * group - string representation of numeric gid
@@ -254,6 +610,14 @@ int PVFS_util_gen_credential(const char *user, const char *group,
     if (!certpath && getenv("PVFS2CERT_FILE"))
     {
         certpath = getenv("PVFS2CERT_FILE");
+    }
+#endif
+
+#ifdef ENABLE_SECURITY_KEY
+    /* sign in-process when we can read the key ourselves */
+    if (PINT_inproc_gen_credential(user, group, timeout, keypath, cred) == 0)
+    {
+        return 0;
     }
 #endif
 

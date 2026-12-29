@@ -94,7 +94,8 @@ enum PINT_sig_error
     PINT_SIG_EISSUER       = -10, /* key not bound to the claimed issuer */
     PINT_SIG_EKEYTYPE      = -11, /* alg_id does not match the key */
     PINT_SIG_EBADSIG       = -12, /* cryptographic verification failed */
-    PINT_SIG_ECRYPTO       = -13  /* OpenSSL failure */
+    PINT_SIG_ECRYPTO       = -13, /* OpenSSL failure */
+    PINT_SIG_EIO           = -14  /* file missing or unreadable (errno) */
 };
 
 /* one piece of the signed payload, hashed in order */

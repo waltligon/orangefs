@@ -150,6 +150,7 @@ const char *PINT_sig_strerror(int err)
     case PINT_SIG_EKEYTYPE:    return "algorithm does not match key";
     case PINT_SIG_EBADSIG:     return "signature verification failed";
     case PINT_SIG_ECRYPTO:     return "OpenSSL error";
+    case PINT_SIG_EIO:         return "file missing or unreadable";
     default:                   return "unknown error";
     }
 }
