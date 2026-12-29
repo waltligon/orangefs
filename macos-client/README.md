@@ -83,7 +83,8 @@ KEK ids and a move of a whole directory, is refused with `EXDEV`
 (`NFS3ERR_XDEV`). `mv` and `FileManager` fall back to copy-then-delete after `EXDEV`.
 The copy is written under the destination directory policy. A caller
 that issues `rename(2)` itself and does not fall back sees `EXDEV`.
-Finder fallback is recorded only after a same-volume control move.
+On this VM the Finder control move timed out, so Finder fallback is
+not claimed. `FileManager` fallback was verified.
 
 Writes, appends and truncates of an `OFSENC1` object stage a new
 ciphertext under a fresh DEK and replace the header. The name, mode,

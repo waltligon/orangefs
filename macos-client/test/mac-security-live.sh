@@ -171,6 +171,18 @@ mount_export() {
     ofs_mount_nfs "$PORT_NFS" fs1 "$MNT"
 }
 
+auth_denied() {
+    local log="$1" i
+    # Redirected daemon logs are block-buffered, so wait for the denial line.
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        if grep -Eiq 'permission|credential|certificate|signature|expired|revok|untrusted|denied|not permitted|auth|NFS3ERR_PERM' "$log" /tmp/ofs-mac-sec-server.log 2>/dev/null; then
+            return 0
+        fi
+        sleep 0.2
+    done
+    return 1
+}
+
 probe_mount() {
     # label expect conf bin
     local label="$1" expect="$2" conf="$3" bin="$4"
@@ -178,7 +190,7 @@ probe_mount() {
     local marker="sec-$label-$$"
     if ! start_daemon "$conf" "$log" "$bin"; then
         if [ "$expect" = "deny" ]; then
-            if grep -Eiq 'permission|credential|certificate|signature|expired|revok|untrusted|denied|not permitted|auth' "$log" 2>/dev/null; then
+            if auth_denied "$log"; then
                 pass "$label (daemon refused credentials)"
             else
                 fail "$label (daemon exited without an authentication error)"
@@ -201,7 +213,7 @@ probe_mount() {
         else
             ofs_unmount "$MNT"
             if [ "$expect" = "deny" ]; then
-                if grep -Eiq 'permission|credential|certificate|signature|expired|revok|untrusted|denied|not permitted|auth' "$log" /tmp/ofs-mac-sec-server.log 2>/dev/null; then
+                if auth_denied "$log"; then
                     pass "$label"
                 else
                     fail "$label (denied without an authentication error)"
@@ -214,7 +226,7 @@ probe_mount() {
         fi
     else
         if [ "$expect" = "deny" ]; then
-            if grep -Eiq 'permission|credential|certificate|signature|expired|revok|untrusted|denied|not permitted|auth' "$log" /tmp/ofs-mac-sec-server.log 2>/dev/null; then
+            if auth_denied "$log"; then
                 pass "$label"
             else
                 fail "$label (mount failed without an authentication error)"
