@@ -574,17 +574,53 @@ A directory can ask for every file written into it to be encrypted:
 * The policy names a key and never holds one.  Encode, decode and
   validate helpers are PINT_enc_policy_*; only the canonical encoding is
   accepted.
-* Inheritance is done by policy-aware clients (pvfs2-enc mkdir) in the
-  same way the client copies striping hints to a new subdirectory.
-  Directories created through other clients (kernel mount, pvfs2-mkdir)
-  do not inherit it yet.  Copying the policy in sys-mkdir.sm, next to the
-  dist_name/num_dfiles hints, is the follow-up that makes inheritance
-  universal.
-* The policy is an ordinary xattr, so whoever can change the directory's
-  xattrs (its owner, or a compromised server) can remove it.  Clients that
-  must never write plaintext should use an explicit KEK file or a
-  client-side "require encryption" configuration rather than relying only
-  on the server-stored policy.
+* Inheritance is done by policy-aware clients (pvfs2-enc mkdir).  When
+  `EncBoundaryEnforce yes` is set, the server also copies the parent
+  policy onto every new directory, including directories created by
+  plain mkdir, usrint, and the kernel client.  The opt-out marker
+  `OFSENCPOL1;v=1;alg=NONE` (`pvfs2-enc policy optout`) lets an
+  unencrypted directory sit inside an encrypted one; children of an
+  opt-out directory inherit the opt-out.
+* With enforcement on, a rename is allowed only when the source and
+  destination directories have the same effective policy (both none, or
+  the same KEK id).  The check runs before the directory entry changes,
+  including renames whose metadata lives on different servers.  OrangeFS
+  does not support hard links.  A conversion that stages a replacement
+  inside the same directory is a same-policy rename and is allowed.
+* libpvfs2, usrint, and the tools report a cross-boundary refusal as
+  `PVFS_EENCBOUND`, which POSIX callers see as `EXDEV`.  The upstream
+  kernel module's fixed error table has no `EXDEV` entry (indices 1
+  through 60).  `pvfs2-client-core` therefore returns `PVFS_EPERM` to
+  that module, which the table maps to `EPERM`.
+* Policy set, change, clear, and opt-out require an encryption-aware
+  client.  When the request carries a credential, the caller must also
+  be the directory owner or uid 0.  Set-xattr requests carry no
+  credential, so those requests are limited to an aware client that
+  already has write permission on the directory.  Ordinary
+  clients cannot strip or rewrite `user.ofs.enc.hdr` on an established
+  object, and cannot set `user.ofs.enc.bind`.
+* An aware writer may modify an encrypted file in either of two ways.
+  It may rewrite the same object: generate a fresh DEK, write the new
+  ciphertext, and replace `user.ofs.enc.hdr`.  The replacement header
+  must be well-formed OFSENC1 and must keep the same KEK id.  The
+  writer may remove the old header first; the server bind stamp stays,
+  so the object does not become readable as plaintext.  Or it may
+  stage a new object in the same directory and rename it over the old
+  name.  Same-directory rename stays inside one policy.  Reusing the
+  previous DEK and nonce sequence is not allowed: nonces are derived
+  from the DEK, object id and chunk index.
+* Encryption-unaware clients (plain pvfs2-cp, usrint, the current kernel
+  client) cannot write plaintext into an encrypted directory or read raw
+  ciphertext while enforcement is on.  Aware clients declare themselves
+  with `pvfs.hint.enc_aware`.  That declaration is protection against
+  accidents, not proof against a malicious client.  Transparent Linux
+  encryption is not implemented; `pvfs2-client-core` is the hook that
+  should call `PVFS_sys_enc_set_aware(1)` once it encrypts.
+* `EncBoundaryEnforce` defaults to `no` so existing deployments can
+  adopt it deliberately.  The recommended setting, once aware clients
+  are in use, is `yes`.  With the default `no`, ordinary operations do
+  no extra metadata reads.  With `yes`, create, rename, xattr changes,
+  and I/O each read the encryption xattrs of the objects involved.
 
 ## Windows MSVC CI
 

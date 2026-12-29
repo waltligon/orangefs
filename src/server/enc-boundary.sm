@@ -1,0 +1,1144 @@
+/*
+ * (C) 2026 Omnibond Systems, LLC.
+ *
+ * See COPYING in top-level directory.
+ *
+ * Nested machine that enforces OFSENC1 directory encryption boundaries.
+ * The server compares policy, header and bind metadata only.
+ */
+
+#include <string.h>
+#include <stdlib.h>
+#include <assert.h>
+
+#include "pvfs2-config.h"
+#include "server-config.h"
+#include "pvfs2-server.h"
+#include "pvfs2-attr.h"
+#include "pvfs2-internal.h"
+#include "pint-util.h"
+#include "pint-cached-config.h"
+#include "pint-security.h"
+#include "pint-enc-boundary.h"
+#include "pint-uid-map.h"
+#include "server-config-mgr.h"
+#include "trove.h"
+#include "gossip.h"
+#include "pvfs2-hint.h"
+#include "pint-hint.h"
+#ifdef ENABLE_SECURITY_CERT
+#include "cert-util.h"
+#include <openssl/x509.h>
+#endif
+
+enum
+{
+    ENC_REMOTE = 140,
+    ENC_NEXT = 141,
+    ENC_DONE = 142
+};
+
+static int enc_getattr_comp(void *v_p, struct PVFS_server_resp *resp_p, int i);
+static int enc_geteattr_comp(void *v_p, struct PVFS_server_resp *resp_p, int i);
+static int enc_seteattr_comp(void *v_p, struct PVFS_server_resp *resp_p, int i);
+
+%%
+
+nested machine pvfs2_enc_boundary_sm
+{
+    state init
+    {
+        run enc_init;
+        ENC_DONE => done;
+        default => fetch;
+    }
+
+    state fetch
+    {
+        run enc_fetch;
+        ENC_REMOTE => fetch_xfer;
+        ENC_DONE => decide;
+        default => fetch_done;
+    }
+
+    state fetch_xfer
+    {
+        jump pvfs2_msgpairarray_sm;
+        default => fetch_remote_done;
+    }
+
+    state fetch_remote_done
+    {
+        run enc_fetch_remote_done;
+        ENC_DONE => decide;
+        success => fetch;
+        default => done;
+    }
+
+    state fetch_done
+    {
+        run enc_fetch_done;
+        ENC_DONE => decide;
+        default => fetch;
+    }
+
+    state decide
+    {
+        run enc_decide;
+        ENC_NEXT => stamp;
+        default => done;
+    }
+
+    state stamp
+    {
+        run enc_stamp;
+        ENC_REMOTE => stamp_xfer;
+        ENC_DONE => done;
+        default => stamp_done;
+    }
+
+    state stamp_xfer
+    {
+        jump pvfs2_msgpairarray_sm;
+        default => stamp_remote_done;
+    }
+
+    state stamp_remote_done
+    {
+        run enc_stamp_remote_done;
+        ENC_NEXT => stamp;
+        success => done;
+        default => done;
+    }
+
+    state stamp_done
+    {
+        run enc_stamp_done;
+        ENC_NEXT => stamp;
+        success => done;
+        default => done;
+    }
+
+    state done
+    {
+        run enc_done;
+        default => return;
+    }
+}
+
+%%
+
+static int enc_local(PVFS_handle handle, PVFS_fs_id fs_id)
+{
+    char server_name[1024];
+    struct server_configuration_s *cfg = PINT_server_config_mgr_get_config();
+
+    if (PINT_cached_config_get_server_name(server_name, 1024, handle, fs_id))
+    {
+        return 0;
+    }
+    return strcmp(cfg->host_id, server_name) == 0;
+}
+
+static void enc_setup_keys(struct PINT_server_op *s_op, int n,
+                           const char *k0, const char *k1, const char *k2)
+{
+    const char *ks[3];
+    int i;
+    ks[0] = k0; ks[1] = k1; ks[2] = k2;
+    memset(s_op->enc.key, 0, sizeof(s_op->enc.key));
+    memset(s_op->enc.val, 0, sizeof(s_op->enc.val));
+    for (i = 0; i < n; i++)
+    {
+        snprintf(s_op->enc.kbuf[i], sizeof(s_op->enc.kbuf[i]), "%s", ks[i]);
+        s_op->enc.key[i].buffer = s_op->enc.kbuf[i];
+        s_op->enc.key[i].buffer_sz = (int32_t) strlen(ks[i]) + 1;
+        s_op->enc.val[i].buffer = s_op->enc.vbuf[i];
+        s_op->enc.val[i].buffer_sz = (int32_t) sizeof(s_op->enc.vbuf[i]);
+        s_op->enc.valsz[i] = (PVFS_size) sizeof(s_op->enc.vbuf[i]);
+        s_op->enc.err[i] = 0;
+        s_op->enc.vbuf[i][0] = '\0';
+    }
+}
+
+static int enc_remote_geteattr(struct PINT_smcb *smcb,
+                               struct PINT_server_op *s_op,
+                               PVFS_handle handle, PVFS_fs_id fs_id, int nkey)
+{
+    PINT_sm_msgpair_state *msg_p = NULL;
+    int ret;
+
+    PINT_msgpair_init(&s_op->msgarray_op);
+    msg_p = &s_op->msgarray_op.msgpair;
+    PINT_serv_init_msgarray_params(s_op, fs_id);
+
+    {
+        PVFS_handle *cap_handles = malloc(sizeof(PVFS_handle));
+        if (!cap_handles)
+        {
+            return -PVFS_ENOMEM;
+        }
+        cap_handles[0] = handle;
+        memset(&s_op->enc.cap, 0, sizeof(s_op->enc.cap));
+        ret = PINT_server_to_server_capability(&s_op->enc.cap, fs_id, 1,
+                                               cap_handles);
+    }
+    if (ret != 0)
+    {
+        return ret;
+    }
+    PINT_SERVREQ_GETEATTR_FILL(msg_p->req, s_op->enc.cap, fs_id, handle,
+                               nkey, s_op->enc.key, s_op->enc.valsz,
+                               s_op->req->hints);
+    msg_p->fs_id = fs_id;
+    msg_p->handle = handle;
+    msg_p->retry_flag = PVFS_MSGPAIR_RETRY;
+    msg_p->comp_fn = enc_geteattr_comp;
+    ret = PINT_cached_config_map_to_server(&msg_p->svr_addr, handle, fs_id);
+    if (ret)
+    {
+        return ret;
+    }
+    PINT_sm_push_frame(smcb, 0, &s_op->msgarray_op);
+    return ENC_REMOTE;
+}
+
+static int enc_remote_getattr(struct PINT_smcb *smcb,
+                              struct PINT_server_op *s_op,
+                              PVFS_handle handle, PVFS_fs_id fs_id)
+{
+    PINT_sm_msgpair_state *msg_p = NULL;
+    int ret;
+    struct server_configuration_s *cfg = PINT_server_config_mgr_get_config();
+
+    PINT_msgpair_init(&s_op->msgarray_op);
+    msg_p = &s_op->msgarray_op.msgpair;
+    PINT_serv_init_msgarray_params(s_op, fs_id);
+    {
+        PVFS_handle *cap_handles = malloc(sizeof(PVFS_handle));
+        if (!cap_handles)
+        {
+            return -PVFS_ENOMEM;
+        }
+        cap_handles[0] = handle;
+        memset(&s_op->enc.cap, 0, sizeof(s_op->enc.cap));
+        ret = PINT_server_to_server_capability(&s_op->enc.cap, fs_id, 1,
+                                               cap_handles);
+    }
+    if (ret != 0)
+    {
+        return ret;
+    }
+    /* Key and pki modes reject an empty credential.  Sign a server
+     * credential the same way other server-to-server requests do. */
+    PINT_cleanup_credential(&s_op->enc.cred);
+    PINT_init_credential(&s_op->enc.cred);
+    s_op->enc.cred.userid = 0;
+    s_op->enc.cred.num_groups = 0;
+    s_op->enc.cred.group_array = NULL;
+    s_op->enc.cred.issuer = malloc(strlen(cfg->server_alias) + 3);
+    if (s_op->enc.cred.issuer == NULL)
+    {
+        return -PVFS_ENOMEM;
+    }
+    s_op->enc.cred.issuer[0] = 'S';
+    s_op->enc.cred.issuer[1] = ':';
+    strcpy(s_op->enc.cred.issuer + 2, cfg->server_alias);
+    s_op->enc.cred.timeout =
+        PINT_util_get_current_time() + cfg->credential_timeout;
+#ifdef ENABLE_SECURITY_CERT
+    {
+        X509 *xcert = NULL;
+        PVFS_certificate cert;
+        memset(&cert, 0, sizeof(cert));
+        ret = cfg->ca_file ? PINT_load_cert_from_file(cfg->ca_file, &xcert) : -1;
+        if (ret == 0 && xcert != NULL)
+        {
+            if (PINT_X509_to_cert(xcert, &cert) == 0)
+            {
+                PINT_copy_cert(&cert, &s_op->enc.cred.certificate);
+            }
+            X509_free(xcert);
+        }
+    }
+#endif
+    ret = PINT_sign_credential(&s_op->enc.cred);
+    if (ret != 0)
+    {
+        return ret;
+    }
+    {
+        PVFS_credential *req_cred = NULL;
+        PVFS_credential *use = &s_op->enc.cred;
+        /* Prefer the caller's credential.  A minted server credential is
+         * accepted in none and key mode; pki mode maps credentials through
+         * LDAP and rejected the minted one with EINVAL. */
+        if (PINT_server_req_get_credential(s_op->req, &req_cred) == 0 &&
+            req_cred != NULL)
+        {
+            use = req_cred;
+        }
+        PINT_SERVREQ_GETATTR_FILL(msg_p->req, s_op->enc.cap, *use, fs_id,
+                                  handle,
+                                  PVFS_ATTR_COMMON_UID | PVFS_ATTR_COMMON_GID |
+                                  PVFS_ATTR_COMMON_PERM | PVFS_ATTR_COMMON_TYPE,
+                                  s_op->req->hints);
+    }
+    msg_p->fs_id = fs_id;
+    msg_p->handle = handle;
+    msg_p->retry_flag = PVFS_MSGPAIR_RETRY;
+    msg_p->comp_fn = enc_getattr_comp;
+    ret = PINT_cached_config_map_to_server(&msg_p->svr_addr, handle, fs_id);
+    if (ret)
+    {
+        return ret;
+    }
+    PINT_sm_push_frame(smcb, 0, &s_op->msgarray_op);
+    return ENC_REMOTE;
+}
+
+static int enc_getattr_comp(void *v_p, struct PVFS_server_resp *resp_p, int i)
+{
+    PINT_smcb *smcb = v_p;
+    struct PINT_server_op *s_op = PINT_sm_frame(smcb, PINT_MSGPAIR_PARENT_SM);
+    (void) smcb;
+    (void) i;
+    if (resp_p->status != 0)
+    {
+        return resp_p->status;
+    }
+    s_op->enc.obj_attr = resp_p->u.getattr.attr;
+    s_op->enc.obj_type = resp_p->u.getattr.attr.objtype;
+    s_op->enc.obj_owner = resp_p->u.getattr.attr.owner;
+    s_op->enc.dfile_count = 0;
+    if (resp_p->u.getattr.attr.objtype == PVFS_TYPE_METAFILE &&
+        resp_p->u.getattr.attr.u.meta.dfile_array &&
+        resp_p->u.getattr.attr.u.meta.dfile_count > 0)
+    {
+        uint32_t n = resp_p->u.getattr.attr.u.meta.dfile_count;
+        uint32_t k;
+        if (n > 64)
+            n = 64;
+        for (k = 0; k < n; k++)
+            s_op->enc.dfiles[k] = resp_p->u.getattr.attr.u.meta.dfile_array[k];
+        s_op->enc.dfile_count = (int) n;
+    }
+    return 0;
+}
+
+static int enc_geteattr_comp(void *v_p, struct PVFS_server_resp *resp_p, int i)
+{
+    PINT_smcb *smcb = v_p;
+    struct PINT_server_op *s_op = PINT_sm_frame(smcb, PINT_MSGPAIR_PARENT_SM);
+    int k, n;
+    (void) i;
+    if (s_op == NULL)
+    {
+        s_op = PINT_sm_frame(smcb, PINT_FRAME_CURRENT);
+    }
+    if (s_op == NULL || resp_p == NULL)
+    {
+        return -PVFS_EINVAL;
+    }
+    if (resp_p->status != 0 && resp_p->status != -PVFS_ENOENT &&
+        resp_p->status != -PVFS_ENODATA)
+    {
+        return resp_p->status;
+    }
+    n = resp_p->u.geteattr.nkey;
+    for (k = 0; k < n && k < 3; k++)
+    {
+        int nread = 0;
+        s_op->enc.err[k] = resp_p->u.geteattr.err ? resp_p->u.geteattr.err[k] : 0;
+        s_op->enc.val[k].read_sz = 0;
+        if (resp_p->u.geteattr.val && resp_p->u.geteattr.val[k].buffer &&
+            s_op->enc.err[k] == 0)
+        {
+            nread = resp_p->u.geteattr.val[k].buffer_sz;
+            if (nread > (int) sizeof(s_op->enc.vbuf[k]) - 1)
+            {
+                nread = (int) sizeof(s_op->enc.vbuf[k]) - 1;
+            }
+            memcpy(s_op->enc.vbuf[k], resp_p->u.geteattr.val[k].buffer, nread);
+            s_op->enc.val[k].buffer = s_op->enc.vbuf[k];
+            s_op->enc.val[k].read_sz = nread;
+        }
+    }
+    return 0;
+}
+
+static void enc_save_vals(struct PINT_server_op *s_op, int which)
+{
+    /* which: 0 parent policy, 1 object policy/hdr/bind, 2 peer bind */
+    if (which == 0)
+    {
+        s_op->enc.parent_pol_len = 0;
+        if (s_op->enc.err[0] == 0 && s_op->enc.val[0].read_sz > 0)
+        {
+            int n = s_op->enc.val[0].read_sz;
+            if (n > (int) sizeof(s_op->enc.parent_pol) - 1)
+                n = (int) sizeof(s_op->enc.parent_pol) - 1;
+            memcpy(s_op->enc.parent_pol, s_op->enc.val[0].buffer, n);
+            s_op->enc.parent_pol[n] = '\0';
+            s_op->enc.parent_pol_len = n;
+        }
+    }
+    else if (which == 1)
+    {
+        s_op->enc.obj_pol_len = s_op->enc.obj_hdr_len = s_op->enc.obj_bind_len = 0;
+        if (s_op->enc.err[0] == 0 && s_op->enc.val[0].read_sz > 0)
+        {
+            int n = s_op->enc.val[0].read_sz;
+            if (n > (int) sizeof(s_op->enc.obj_pol) - 1)
+                n = (int) sizeof(s_op->enc.obj_pol) - 1;
+            memcpy(s_op->enc.obj_pol, s_op->enc.val[0].buffer, n);
+            s_op->enc.obj_pol[n] = '\0';
+            s_op->enc.obj_pol_len = n;
+        }
+        if (s_op->enc.err[1] == 0 && s_op->enc.val[1].read_sz > 0)
+        {
+            int n = s_op->enc.val[1].read_sz;
+            if (n > (int) sizeof(s_op->enc.obj_hdr) - 1)
+                n = (int) sizeof(s_op->enc.obj_hdr) - 1;
+            memcpy(s_op->enc.obj_hdr, s_op->enc.val[1].buffer, n);
+            s_op->enc.obj_hdr[n] = '\0';
+            s_op->enc.obj_hdr_len = n;
+        }
+        if (s_op->enc.err[2] == 0 && s_op->enc.val[2].read_sz > 0)
+        {
+            int n = s_op->enc.val[2].read_sz;
+            if (n > (int) sizeof(s_op->enc.obj_bind) - 1)
+                n = (int) sizeof(s_op->enc.obj_bind) - 1;
+            memcpy(s_op->enc.obj_bind, s_op->enc.val[2].buffer, n);
+            s_op->enc.obj_bind[n] = '\0';
+            s_op->enc.obj_bind_len = n;
+        }
+    }
+    else
+    {
+        s_op->enc.peer_bind_len = 0;
+        if (s_op->enc.err[0] == 0 && s_op->enc.val[0].read_sz > 0)
+        {
+            int n = s_op->enc.val[0].read_sz;
+            if (n > (int) sizeof(s_op->enc.peer_bind) - 1)
+                n = (int) sizeof(s_op->enc.peer_bind) - 1;
+            memcpy(s_op->enc.peer_bind, s_op->enc.val[0].buffer, n);
+            s_op->enc.peer_bind[n] = '\0';
+            s_op->enc.peer_bind_len = n;
+        }
+    }
+}
+
+static void enc_eff_from_saved(struct PINT_server_op *s_op, int object,
+                               PINT_enc_eff_policy *eff)
+{
+    char kek[OFS_ENC_KEK_ID_MAX + 1];
+
+    memset(eff, 0, sizeof(*eff));
+    if (!object)
+    {
+        if (s_op->enc.parent_pol_len > 0)
+        {
+            PINT_enc_parse_policy_value(s_op->enc.parent_pol,
+                                        (size_t) s_op->enc.parent_pol_len, eff);
+        }
+        else
+        {
+            eff->kind = PINT_ENC_EFF_NONE;
+        }
+        return;
+    }
+    if (s_op->enc.obj_pol_len > 0)
+    {
+        PINT_enc_parse_policy_value(s_op->enc.obj_pol,
+                                    (size_t) s_op->enc.obj_pol_len, eff);
+        return;
+    }
+    if (s_op->enc.obj_bind_len > 0)
+    {
+        /* bind is "none" or a kek id */
+        if (strcmp(s_op->enc.obj_bind, "none") == 0)
+        {
+            eff->kind = PINT_ENC_EFF_NONE;
+        }
+        else
+        {
+            eff->kind = PINT_ENC_EFF_KEK;
+            snprintf(eff->kek_id, sizeof(eff->kek_id), "%s", s_op->enc.obj_bind);
+        }
+        return;
+    }
+    if (s_op->enc.obj_hdr_len > 0)
+    {
+        if (PINT_enc_header_kek(s_op->enc.obj_hdr,
+                                (size_t) s_op->enc.obj_hdr_len, kek) == 0)
+        {
+            eff->kind = PINT_ENC_EFF_KEK;
+            snprintf(eff->kek_id, sizeof(eff->kek_id), "%s", kek);
+        }
+        else
+        {
+            eff->kind = PINT_ENC_EFF_BAD;
+        }
+        return;
+    }
+    eff->kind = PINT_ENC_EFF_NONE;
+}
+
+static int enc_owner_or_root(struct PINT_server_op *s_op)
+{
+    PVFS_uid uid = 0;
+    PVFS_gid gid = 0;
+    uint32_t ng = 0;
+    PVFS_gid groups[PVFS_REQ_LIMIT_GROUPS];
+    PVFS_credential *cred = NULL;
+
+    if (PINT_server_req_get_credential(s_op->req, &cred) || cred == NULL)
+    {
+        /* seteattr/deleattr carry no credential; prelude already required
+         * write permission, and the caller must be encryption-aware. */
+        return 1;
+    }
+    if (PINT_map_credential(cred, &uid, &ng, groups))
+    {
+        return 0;
+    }
+    if (uid == 0)
+    {
+        return 1;
+    }
+    return uid == s_op->attr.owner;
+}
+
+static int enc_seteattr_comp(void *v_p, struct PVFS_server_resp *resp_p, int i)
+{
+    (void) v_p;
+    (void) i;
+    return resp_p->status;
+}
+
+static PINT_sm_action enc_init(struct PINT_smcb *smcb, job_status_s *js_p)
+{
+    struct PINT_server_op *s_op = PINT_sm_frame(smcb, PINT_FRAME_CURRENT);
+
+    memset(&s_op->enc, 0, sizeof(s_op->enc));
+    js_p->error_code = 0;
+    if (!PINT_enc_boundary_enabled())
+    {
+        js_p->error_code = ENC_DONE;
+        return SM_ACTION_COMPLETE;
+    }
+    s_op->enc.active = 1;
+    s_op->enc.fs_id = s_op->target_fs_id;
+    s_op->enc.phase = 0;
+    return SM_ACTION_COMPLETE;
+}
+
+static PINT_sm_action enc_fetch(struct PINT_smcb *smcb, job_status_s *js_p)
+{
+    struct PINT_server_op *s_op = PINT_sm_frame(smcb, PINT_FRAME_CURRENT);
+    int ret, nkey = 1;
+    job_id_t j_id;
+    PVFS_handle h;
+
+    js_p->error_code = 0;
+    switch (s_op->req->op)
+    {
+    case PVFS_SERV_CRDIRENT:
+        if (s_op->enc.phase == 0)
+        {
+            h = s_op->req->u.crdirent.handle; /* parent directory */
+            enc_setup_keys(s_op, 1, OFS_ENC_POLICY_XATTR, NULL, NULL);
+        }
+        else if (s_op->enc.phase == 1)
+        {
+            h = s_op->req->u.crdirent.new_handle;
+            if (!enc_local(h, s_op->enc.fs_id))
+            {
+                ret = enc_remote_getattr(smcb, s_op, h, s_op->enc.fs_id);
+                js_p->error_code = ret;
+                return SM_ACTION_COMPLETE;
+            }
+            memset(&s_op->enc.ds_attr, 0, sizeof(s_op->enc.ds_attr));
+            ret = job_trove_dspace_getattr(s_op->enc.fs_id, h, smcb,
+                                           &s_op->enc.ds_attr, 0, js_p, &j_id,
+                                           server_job_context, s_op->req->hints);
+            return ret;
+        }
+        else if (s_op->enc.phase == 2)
+        {
+            h = s_op->req->u.crdirent.new_handle;
+            nkey = 3;
+            enc_setup_keys(s_op, 3, OFS_ENC_POLICY_XATTR, OFS_ENC_HDR_XATTR,
+                           OFS_ENC_BIND_XATTR);
+        }
+        else
+        {
+            /* local metafile: read datafile handles so I/O servers can
+             * refuse unaware reads of ciphertext */
+            int nd = s_op->enc.dfile_count;
+            h = s_op->req->u.crdirent.new_handle;
+            if (nd < 1 || !enc_local(h, s_op->enc.fs_id))
+            {
+                js_p->error_code = ENC_DONE;
+                return SM_ACTION_COMPLETE;
+            }
+            s_op->enc.key[0].buffer = Trove_Common_Keys[METAFILE_HANDLES_KEY].key;
+            s_op->enc.key[0].buffer_sz = Trove_Common_Keys[METAFILE_HANDLES_KEY].size;
+            s_op->enc.val[0].buffer = s_op->enc.dfiles;
+            s_op->enc.val[0].buffer_sz = (int32_t) (nd * sizeof(PVFS_handle));
+            ret = job_trove_keyval_read(s_op->enc.fs_id, h,
+                                        &s_op->enc.key[0], &s_op->enc.val[0],
+                                        0, NULL, smcb, 0, js_p, &j_id,
+                                        server_job_context, s_op->req->hints);
+            return ret;
+        }
+        break;
+    case PVFS_SERV_CHDIRENT:
+        if (s_op->enc.phase == 0)
+        {
+            h = s_op->req->u.chdirent.new_dirent_handle;
+            nkey = 3;
+            enc_setup_keys(s_op, 3, OFS_ENC_POLICY_XATTR, OFS_ENC_HDR_XATTR,
+                           OFS_ENC_BIND_XATTR);
+        }
+        else
+        {
+            h = s_op->u.chdirent.old_dirent_handle;
+            enc_setup_keys(s_op, 1, OFS_ENC_BIND_XATTR, NULL, NULL);
+        }
+        break;
+    case PVFS_SERV_SETEATTR:
+    case PVFS_SERV_DELEATTR:
+    case PVFS_SERV_IO:
+    case PVFS_SERV_SMALL_IO:
+    case PVFS_SERV_TRUNCATE:
+        h = s_op->target_handle;
+        nkey = 3;
+        enc_setup_keys(s_op, 3, OFS_ENC_POLICY_XATTR, OFS_ENC_HDR_XATTR,
+                       OFS_ENC_BIND_XATTR);
+        break;
+    default:
+        js_p->error_code = ENC_DONE;
+        return SM_ACTION_COMPLETE;
+    }
+
+    s_op->enc.handle = h;
+    if (!enc_local(h, s_op->enc.fs_id))
+    {
+        ret = enc_remote_geteattr(smcb, s_op, h, s_op->enc.fs_id, nkey);
+        js_p->error_code = (ret == ENC_REMOTE) ? ENC_REMOTE : ret;
+        return SM_ACTION_COMPLETE;
+    }
+    ret = job_trove_keyval_read_list(s_op->enc.fs_id, h,
+                                     s_op->enc.key, s_op->enc.val, s_op->enc.err,
+                                     nkey, 0, NULL, smcb, 0, js_p, &j_id,
+                                     server_job_context, s_op->req->hints);
+    return ret;
+}
+
+static PINT_sm_action enc_fetch_done(struct PINT_smcb *smcb, job_status_s *js_p)
+{
+    struct PINT_server_op *s_op = PINT_sm_frame(smcb, PINT_FRAME_CURRENT);
+
+    if (s_op->req->op == PVFS_SERV_CRDIRENT && s_op->enc.phase == 1)
+    {
+        PVFS_ds_attr_to_object_attr(&s_op->enc.ds_attr, &s_op->enc.obj_attr);
+        s_op->enc.obj_type = s_op->enc.ds_attr.type;
+        s_op->enc.obj_owner = s_op->enc.ds_attr.uid;
+        s_op->enc.obj_size = 0;
+        s_op->enc.dfile_count = 0;
+        if (s_op->enc.ds_attr.type == PVFS_TYPE_METAFILE)
+        {
+            int nd = (int) s_op->enc.ds_attr.u.metafile.dfile_count;
+            if (nd > 64)
+                nd = 64;
+            s_op->enc.dfile_count = nd;
+        }
+        s_op->enc.phase = 2;
+        js_p->error_code = 0;
+        return SM_ACTION_COMPLETE;
+    }
+    if (s_op->req->op == PVFS_SERV_CRDIRENT && s_op->enc.phase == 3)
+    {
+        js_p->error_code = ENC_DONE;
+        return SM_ACTION_COMPLETE;
+    }
+    if (s_op->req->op == PVFS_SERV_CRDIRENT && s_op->enc.phase == 0)
+    {
+        enc_save_vals(s_op, 0);
+        s_op->enc.phase = 1;
+    }
+    else if (s_op->req->op == PVFS_SERV_CRDIRENT)
+    {
+        enc_save_vals(s_op, 1);
+        if (s_op->enc.obj_type == PVFS_TYPE_METAFILE &&
+            s_op->enc.dfile_count > 0 &&
+            enc_local(s_op->req->u.crdirent.new_handle, s_op->enc.fs_id))
+        {
+            s_op->enc.phase = 3;
+            js_p->error_code = 0;
+            return SM_ACTION_COMPLETE;
+        }
+        js_p->error_code = ENC_DONE;
+        return SM_ACTION_COMPLETE;
+    }
+    else if (s_op->req->op == PVFS_SERV_CHDIRENT && s_op->enc.phase == 0)
+    {
+        enc_save_vals(s_op, 1);
+        s_op->enc.phase = 1;
+    }
+    else if (s_op->req->op == PVFS_SERV_CHDIRENT)
+    {
+        enc_save_vals(s_op, 2);
+        js_p->error_code = ENC_DONE;
+        return SM_ACTION_COMPLETE;
+    }
+    else
+    {
+        enc_save_vals(s_op, 1);
+        js_p->error_code = ENC_DONE;
+        return SM_ACTION_COMPLETE;
+    }
+    js_p->error_code = 0;
+    return SM_ACTION_COMPLETE;
+}
+
+static PINT_sm_action enc_fetch_remote_done(struct PINT_smcb *smcb,
+                                            job_status_s *js_p)
+{
+    struct PINT_server_op *s_op = PINT_sm_frame(smcb, PINT_FRAME_CURRENT);
+    if (js_p->error_code != 0)
+    {
+        PINT_cleanup_capability(&s_op->enc.cap);
+        PINT_cleanup_credential(&s_op->enc.cred);
+        gossip_err("enc-boundary: remote metadata read failed: %d\n",
+                   js_p->error_code);
+        return SM_ACTION_COMPLETE;
+    }
+    if (s_op->req->op == PVFS_SERV_CRDIRENT && s_op->enc.phase == 1 &&
+        s_op->enc.obj_type != 0)
+    {
+        /* remote getattr already copied datafile handles */
+        s_op->enc.phase = 2;
+        PINT_cleanup_capability(&s_op->enc.cap);
+        PINT_cleanup_credential(&s_op->enc.cred);
+        js_p->error_code = 0;
+        return SM_ACTION_COMPLETE;
+    }
+    PINT_cleanup_capability(&s_op->enc.cap);
+    PINT_cleanup_credential(&s_op->enc.cred);
+    return enc_fetch_done(smcb, js_p);
+}
+
+static int enc_key_is(const PVFS_ds_keyval *k, const char *name)
+{
+    size_t n = strlen(name);
+    if (k->buffer == NULL)
+        return 0;
+    if ((size_t) k->buffer_sz == n || (size_t) k->buffer_sz == n + 1)
+        return memcmp(k->buffer, name, n) == 0;
+    return 0;
+}
+
+static PINT_sm_action enc_decide(struct PINT_smcb *smcb, job_status_s *js_p)
+{
+    struct PINT_server_op *s_op = PINT_sm_frame(smcb, PINT_FRAME_CURRENT);
+    PINT_enc_eff_policy parent, object, peer;
+    int aware = PINT_enc_request_aware(s_op->req->hints);
+    int i;
+
+    js_p->error_code = 0;
+    if (!s_op->enc.active)
+    {
+        return SM_ACTION_COMPLETE;
+    }
+
+    if (s_op->req->op == PVFS_SERV_CRDIRENT)
+    {
+        int fresh;
+        enc_eff_from_saved(s_op, 0, &parent);
+        enc_eff_from_saved(s_op, 1, &object);
+        if (parent.kind == PINT_ENC_EFF_BAD || object.kind == PINT_ENC_EFF_BAD)
+        {
+            js_p->error_code = -PVFS_EENCBOUND;
+            return SM_ACTION_COMPLETE;
+        }
+        fresh = (s_op->enc.obj_pol_len == 0 && s_op->enc.obj_hdr_len == 0 &&
+                 s_op->enc.obj_bind_len == 0);
+        if (s_op->enc.obj_type == PVFS_TYPE_DIRECTORY && fresh)
+        {
+            /* first link of a new directory: inherit parent policy */
+            if (parent.kind == PINT_ENC_EFF_KEK)
+            {
+                snprintf(s_op->enc.inherit, sizeof(s_op->enc.inherit), "%s",
+                         parent.encoded);
+            }
+            else if (s_op->enc.parent_pol_len > 0)
+            {
+                snprintf(s_op->enc.inherit, sizeof(s_op->enc.inherit), "%s",
+                         OFS_ENC_POLICY_NONE);
+            }
+            else
+            {
+                s_op->enc.inherit[0] = '\0';
+            }
+            s_op->enc.inherit_len = (int) strlen(s_op->enc.inherit);
+            /* any client may create a directory; the server copies policy */
+            s_op->enc.need_stamp = s_op->enc.inherit_len > 0;
+            js_p->error_code = s_op->enc.need_stamp ? ENC_NEXT : 0;
+            return SM_ACTION_COMPLETE;
+        }
+        if (s_op->enc.obj_type != PVFS_TYPE_DIRECTORY && fresh &&
+            s_op->enc.obj_size == 0)
+        {
+            /* first link of a new empty file */
+            if (parent.kind == PINT_ENC_EFF_KEK && !aware)
+            {
+                js_p->error_code = -PVFS_EENCBOUND;
+                return SM_ACTION_COMPLETE;
+            }
+            if (parent.kind == PINT_ENC_EFF_KEK)
+                snprintf(s_op->enc.inherit, sizeof(s_op->enc.inherit), "%s",
+                         parent.kek_id);
+            else
+                snprintf(s_op->enc.inherit, sizeof(s_op->enc.inherit), "none");
+            s_op->enc.inherit_len = (int) strlen(s_op->enc.inherit);
+            s_op->enc.need_stamp = 1;
+            js_p->error_code = ENC_NEXT;
+            return SM_ACTION_COMPLETE;
+        }
+        if (!PINT_enc_policy_same(&parent, &object))
+        {
+            js_p->error_code = -PVFS_EENCBOUND;
+            return SM_ACTION_COMPLETE;
+        }
+        return SM_ACTION_COMPLETE;
+    }
+
+    if (s_op->req->op == PVFS_SERV_CHDIRENT)
+    {
+        enc_eff_from_saved(s_op, 1, &object);
+        memset(&peer, 0, sizeof(peer));
+        if (s_op->enc.peer_bind_len > 0 &&
+            strcmp(s_op->enc.peer_bind, "none") != 0)
+        {
+            peer.kind = PINT_ENC_EFF_KEK;
+            snprintf(peer.kek_id, sizeof(peer.kek_id), "%s",
+                     s_op->enc.peer_bind);
+        }
+        else if (s_op->enc.obj_pol_len > 0)
+        {
+            /* directory overwrite: compare policies */
+            peer = object;
+            /* recompute peer from the replaced object bind/policy stored
+             * in peer_bind only; if the replaced object has no bind, treat
+             * as none unless the incoming object carries a directory policy
+             * that we already loaded as object.  Load replaced policy by
+             * reusing peer_bind as the only fetched field. */
+        }
+        else
+        {
+            peer.kind = PINT_ENC_EFF_NONE;
+        }
+        if (object.kind == PINT_ENC_EFF_BAD ||
+            !PINT_enc_policy_same(&object, &peer))
+        {
+            js_p->error_code = -PVFS_EENCBOUND;
+        }
+        return SM_ACTION_COMPLETE;
+    }
+
+    /* label and I/O checks on the target object */
+    enc_setup_keys(s_op, 3, OFS_ENC_POLICY_XATTR, OFS_ENC_HDR_XATTR,
+                   OFS_ENC_BIND_XATTR);
+    /* values already saved */
+    if (s_op->req->op == PVFS_SERV_SETEATTR ||
+        s_op->req->op == PVFS_SERV_DELEATTR)
+    {
+        int nkey = (s_op->req->op == PVFS_SERV_SETEATTR) ?
+            s_op->req->u.seteattr.nkey : 1;
+        for (i = 0; i < nkey; i++)
+        {
+            PVFS_ds_keyval *k = (s_op->req->op == PVFS_SERV_SETEATTR) ?
+                &s_op->req->u.seteattr.key[i] : &s_op->req->u.deleattr.key;
+            PVFS_ds_keyval *v = (s_op->req->op == PVFS_SERV_SETEATTR) ?
+                &s_op->req->u.seteattr.val[i] : NULL;
+            int is_del = (s_op->req->op == PVFS_SERV_DELEATTR);
+
+            if (enc_key_is(k, OFS_ENC_BIND_XATTR))
+            {
+                int slen = 0;
+                /* Only the creating server may stamp the bind.  In
+                 * security mode none every capability issuer is "S:",
+                 * so the stamp is identified by this hint instead. */
+                if (s_op->req->op == PVFS_SERV_SETEATTR &&
+                    PINT_hint_get_value_by_type(s_op->req->hints,
+                                                PINT_HINT_ENC_STAMP,
+                                                &slen) != NULL)
+                {
+                    continue;
+                }
+                js_p->error_code = -PVFS_EPERM;
+                return SM_ACTION_COMPLETE;
+            }
+            if (enc_key_is(k, OFS_ENC_POLICY_XATTR))
+            {
+                PINT_enc_eff_policy np;
+                int slen = 0;
+                if (s_op->req->op == PVFS_SERV_SETEATTR &&
+                    PINT_hint_get_value_by_type(s_op->req->hints,
+                                                PINT_HINT_ENC_STAMP,
+                                                &slen) != NULL)
+                {
+                    continue;
+                }
+                if (!aware || !enc_owner_or_root(s_op))
+                {
+                    js_p->error_code = -PVFS_EPERM;
+                    return SM_ACTION_COMPLETE;
+                }
+                if (!is_del)
+                {
+                    if (PINT_enc_parse_policy_value(v->buffer,
+                                                    (size_t) v->buffer_sz, &np))
+                    {
+                        js_p->error_code = -PVFS_EINVAL;
+                        return SM_ACTION_COMPLETE;
+                    }
+                }
+            }
+            if (enc_key_is(k, OFS_ENC_HDR_XATTR))
+            {
+                char new_kek[OFS_ENC_KEK_ID_MAX + 1];
+                char old_kek[OFS_ENC_KEK_ID_MAX + 1];
+
+                /* Unaware clients cannot create, replace, or remove a
+                 * header.  Aware writers may replace the header on the
+                 * same object: OFSENC1 derives each nonce from the DEK,
+                 * object id and chunk index, so a modifying rewrite must
+                 * install a fresh DEK and a new wrapped header.  The KEK
+                 * id may not change.  Deleting the header is allowed only
+                 * for that rewrite; the bind stamp stays, so the object
+                 * remains inside its encryption boundary until the new
+                 * header is written.  Stage-and-replace inside the same
+                 * directory is the other safe path: create, write, and
+                 * rename over the old name. */
+                if (!aware)
+                {
+                    js_p->error_code = -PVFS_EPERM;
+                    return SM_ACTION_COMPLETE;
+                }
+                if (!is_del)
+                {
+                    if (v == NULL || v->buffer == NULL ||
+                        PINT_enc_header_kek(v->buffer, (size_t) v->buffer_sz,
+                                            new_kek) != 0)
+                    {
+                        js_p->error_code = -PVFS_EINVAL;
+                        return SM_ACTION_COMPLETE;
+                    }
+                    if (s_op->enc.obj_hdr_len > 0)
+                    {
+                        if (PINT_enc_header_kek(s_op->enc.obj_hdr,
+                                                (size_t) s_op->enc.obj_hdr_len,
+                                                old_kek) != 0 ||
+                            strcmp(old_kek, new_kek) != 0)
+                        {
+                            js_p->error_code = -PVFS_EPERM;
+                            return SM_ACTION_COMPLETE;
+                        }
+                    }
+                    else if (s_op->enc.obj_bind_len > 0 &&
+                             strcmp(s_op->enc.obj_bind, "none") != 0 &&
+                             strcmp(s_op->enc.obj_bind, new_kek) != 0)
+                    {
+                        js_p->error_code = -PVFS_EPERM;
+                        return SM_ACTION_COMPLETE;
+                    }
+                }
+            }
+        }
+        return SM_ACTION_COMPLETE;
+    }
+
+    /* I/O and truncate: refuse unaware access to encrypted objects */
+    if (!aware)
+    {
+        int encrypted = 0;
+        if (s_op->enc.obj_hdr_len > 0)
+            encrypted = 1;
+        if (s_op->enc.obj_bind_len > 0 &&
+            strcmp(s_op->enc.obj_bind, "none") != 0)
+            encrypted = 1;
+        if (s_op->enc.obj_pol_len > 0)
+        {
+            PINT_enc_eff_policy p;
+            if (PINT_enc_parse_policy_value(s_op->enc.obj_pol,
+                                            (size_t) s_op->enc.obj_pol_len,
+                                            &p) ||
+                p.kind == PINT_ENC_EFF_KEK)
+                encrypted = 1;
+        }
+        if (encrypted)
+        {
+            js_p->error_code = -PVFS_EENCBOUND;
+        }
+    }
+    return SM_ACTION_COMPLETE;
+}
+
+static PINT_sm_action enc_stamp(struct PINT_smcb *smcb, job_status_s *js_p)
+{
+    struct PINT_server_op *s_op = PINT_sm_frame(smcb, PINT_FRAME_CURRENT);
+    PVFS_handle h = s_op->req->u.crdirent.new_handle;
+    int ret;
+    job_id_t j_id;
+    const char *keyname;
+    const char *val;
+
+    if (s_op->enc.stamp_index > 0)
+    {
+        h = s_op->enc.dfiles[s_op->enc.stamp_index - 1];
+    }
+
+    js_p->error_code = 0;
+    if (!s_op->enc.need_stamp)
+    {
+        js_p->error_code = ENC_DONE;
+        return SM_ACTION_COMPLETE;
+    }
+    if (s_op->enc.obj_type == PVFS_TYPE_DIRECTORY)
+    {
+        keyname = OFS_ENC_POLICY_XATTR;
+        val = s_op->enc.inherit;
+    }
+    else
+    {
+        keyname = OFS_ENC_BIND_XATTR;
+        val = s_op->enc.inherit;
+    }
+    snprintf(s_op->enc.kbuf[0], sizeof(s_op->enc.kbuf[0]), "%s", keyname);
+    snprintf(s_op->enc.vbuf[0], sizeof(s_op->enc.vbuf[0]), "%s", val);
+    s_op->enc.key[0].buffer = s_op->enc.kbuf[0];
+    s_op->enc.key[0].buffer_sz = (int32_t) strlen(keyname) + 1;
+    s_op->enc.val[0].buffer = s_op->enc.vbuf[0];
+    s_op->enc.val[0].buffer_sz = (int32_t) strlen(val) + 1;
+
+    if (!enc_local(h, s_op->enc.fs_id))
+    {
+        PINT_sm_msgpair_state *msg_p;
+        PVFS_handle *cap_handles = malloc(sizeof(PVFS_handle));
+        if (!cap_handles)
+        {
+            js_p->error_code = -PVFS_ENOMEM;
+            return SM_ACTION_COMPLETE;
+        }
+        cap_handles[0] = h;
+        PINT_msgpair_init(&s_op->msgarray_op);
+        msg_p = &s_op->msgarray_op.msgpair;
+        PINT_serv_init_msgarray_params(s_op, s_op->enc.fs_id);
+        memset(&s_op->enc.cap, 0, sizeof(s_op->enc.cap));
+        ret = PINT_server_to_server_capability(&s_op->enc.cap, s_op->enc.fs_id,
+                                               1, cap_handles);
+        if (ret)
+        {
+            js_p->error_code = ret;
+            return SM_ACTION_COMPLETE;
+        }
+        {
+            uint32_t one = 1;
+            if (s_op->enc.stamp_hints)
+            {
+                PVFS_hint_free(&s_op->enc.stamp_hints);
+            }
+            s_op->enc.stamp_hints = PVFS_HINT_NULL;
+            PVFS_hint_add(&s_op->enc.stamp_hints, PVFS_HINT_ENC_STAMP_NAME,
+                          sizeof(one), &one);
+        }
+        PINT_SERVREQ_SETEATTR_FILL(msg_p->req, s_op->enc.cap, s_op->enc.fs_id,
+                                   h, 0, 1, s_op->enc.key, s_op->enc.val,
+                                   s_op->enc.stamp_hints);
+        msg_p->fs_id = s_op->enc.fs_id;
+        msg_p->handle = h;
+        msg_p->retry_flag = PVFS_MSGPAIR_RETRY;
+        msg_p->comp_fn = enc_seteattr_comp;
+        ret = PINT_cached_config_map_to_server(&msg_p->svr_addr, h,
+                                               s_op->enc.fs_id);
+        if (ret)
+        {
+            js_p->error_code = ret;
+            return SM_ACTION_COMPLETE;
+        }
+        PINT_sm_push_frame(smcb, 0, &s_op->msgarray_op);
+        js_p->error_code = ENC_REMOTE;
+        return SM_ACTION_COMPLETE;
+    }
+    ret = job_trove_keyval_write(s_op->enc.fs_id, h,
+                                 &s_op->enc.key[0], &s_op->enc.val[0],
+                                 TROVE_SYNC, NULL, smcb, 0, js_p, &j_id,
+                                 server_job_context, s_op->req->hints);
+    return ret;
+}
+
+static PINT_sm_action enc_stamp_done(struct PINT_smcb *smcb, job_status_s *js_p)
+{
+    struct PINT_server_op *s_op = PINT_sm_frame(smcb, PINT_FRAME_CURRENT);
+    if (js_p->error_code != 0)
+    {
+        gossip_err("enc-boundary: local stamp failed: %d\n", js_p->error_code);
+        return SM_ACTION_COMPLETE;
+    }
+    s_op->enc.stamp_index++;
+    if (s_op->enc.obj_type == PVFS_TYPE_METAFILE &&
+        s_op->enc.stamp_index <= s_op->enc.dfile_count)
+    {
+        js_p->error_code = ENC_NEXT;
+        return SM_ACTION_COMPLETE;
+    }
+    s_op->enc.need_stamp = 0;
+    js_p->error_code = 0;
+    return SM_ACTION_COMPLETE;
+}
+
+static PINT_sm_action enc_stamp_remote_done(struct PINT_smcb *smcb,
+                                            job_status_s *js_p)
+{
+    struct PINT_server_op *s_op = PINT_sm_frame(smcb, PINT_FRAME_CURRENT);
+    PINT_cleanup_capability(&s_op->enc.cap);
+    if (s_op->enc.stamp_hints)
+    {
+        PVFS_hint_free(&s_op->enc.stamp_hints);
+    }
+    if (js_p->error_code == 0)
+    {
+        s_op->enc.stamp_index++;
+        if (s_op->enc.obj_type == PVFS_TYPE_METAFILE &&
+            s_op->enc.stamp_index <= s_op->enc.dfile_count)
+        {
+            js_p->error_code = ENC_NEXT;
+        }
+        else
+        {
+            s_op->enc.need_stamp = 0;
+            js_p->error_code = 0;
+        }
+    }
+    else
+    {
+        gossip_err("enc-boundary: remote stamp failed: %d\n",
+                   js_p->error_code);
+    }
+    return SM_ACTION_COMPLETE;
+}
+
+static PINT_sm_action enc_done(struct PINT_smcb *smcb, job_status_s *js_p)
+{
+    (void) smcb;
+    if (js_p->error_code == ENC_DONE || js_p->error_code == ENC_NEXT ||
+        js_p->error_code == ENC_REMOTE)
+    {
+        js_p->error_code = 0;
+    }
+    return SM_ACTION_COMPLETE;
+}

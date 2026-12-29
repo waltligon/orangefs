@@ -373,6 +373,44 @@ typedef struct
     int nentries;
 } split_msg_boundary;
 
+struct PINT_server_enc_scratch
+{
+    int active;
+    int phase;
+    PVFS_handle handle;
+    PVFS_fs_id fs_id;
+    PVFS_ds_keyval key[3];
+    PVFS_ds_keyval val[3];
+    PVFS_error err[3];
+    PVFS_size valsz[3];
+    char kbuf[3][32];
+    char vbuf[3][520];
+    PVFS_capability cap;
+    PVFS_credential cred;
+    PVFS_object_attr obj_attr;
+    PVFS_ds_attributes ds_attr;
+    int obj_type;
+    PVFS_size obj_size;
+    PVFS_uid obj_owner;
+    char parent_pol[168];
+    int parent_pol_len;
+    char obj_pol[168];
+    int obj_pol_len;
+    char obj_hdr[520];
+    int obj_hdr_len;
+    char obj_bind[88];
+    int obj_bind_len;
+    char peer_bind[88];
+    int peer_bind_len;
+    char inherit[168];
+    int inherit_len;
+    int need_stamp;
+    PVFS_hint stamp_hints;
+    int stamp_index;
+    int dfile_count;
+    PVFS_handle dfiles[64];
+};
+
 struct PINT_server_crdirent_op
 {
     PVFS_credential credential;
@@ -698,6 +736,9 @@ typedef struct PINT_server_op
 
     int num_pjmp_frames;
 
+    /* encryption-boundary scratch; not part of the per-op union */
+    struct PINT_server_enc_scratch enc;
+
     union
     {
         /* request-specific scratch spaces for use during processing */
@@ -907,6 +948,7 @@ extern struct PINT_state_machine_s pvfs2_get_attr_sm;
 extern struct PINT_state_machine_s pvfs2_get_attr_work_sm;
 extern struct PINT_state_machine_s pvfs2_get_attr_with_prelude_sm;
 extern struct PINT_state_machine_s pvfs2_prelude_sm;
+extern struct PINT_state_machine_s pvfs2_enc_boundary_sm;
 extern struct PINT_state_machine_s pvfs2_prelude_work_sm;
 extern struct PINT_state_machine_s pvfs2_final_response_sm;
 extern struct PINT_state_machine_s pvfs2_check_entry_not_exist_sm;

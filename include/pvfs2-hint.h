@@ -27,6 +27,10 @@
 #define PVFS_HINT_LOCAL_UID_NAME     "pvfs.hint.local_uid"
 /* owner gid for file creation */
 #define PVFS_HINT_OWNER_GID_NAME     "pvfs.hint.owner_gid"
+/* encryption-aware client declaration; accident protection only */
+#define PVFS_HINT_ENC_AWARE_NAME     "pvfs.hint.enc_aware"
+/* server-only stamp of inherited policy or bind; not a client API */
+#define PVFS_HINT_ENC_STAMP_NAME     "pvfs.hint.enc_stamp"
 
 typedef struct PVFS_hint_s *PVFS_hint;
 

@@ -23,6 +23,11 @@
 #include "pvfs2-types.h"
 #include "pvfs2-request.h"
 
+/* Declare this client encryption-aware.  The declaration stops accidental
+ * plaintext I/O; it is not proof against a malicious client. */
+void PVFS_sys_enc_set_aware(int aware);
+int PVFS_sys_enc_get_aware(void);
+
 /** Options supported by get_info() and set_info(). */
 enum PVFS_sys_setinfo_opt
 {
