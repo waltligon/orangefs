@@ -74,6 +74,10 @@ impl CredSource {
         {
             let c = self.cur.read().unwrap();
             if !self.refresh || c.timeout() > now() + 60 {
+                if c.timeout() <= now() {
+                    tracing::error!("expired credential");
+                    return Err(FsError::Access);
+                }
                 return Ok(c.clone());
             }
         }
@@ -92,6 +96,10 @@ impl CredSource {
         })?;
         let fresh = Arc::new(fresh);
         *self.cur.write().unwrap() = fresh.clone();
+        if fresh.timeout() <= now() {
+            tracing::error!("expired credential");
+            return Err(FsError::Access);
+        }
         Ok(fresh)
     }
 }
