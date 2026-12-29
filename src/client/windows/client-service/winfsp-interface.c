@@ -71,7 +71,9 @@ int sys_lookup_follow_links(PVFS_fs_id fs_id, char *fs_path,
                             PVFS_sysresp_lookup *resp,
                             PVFS_sys_attr *attr);
 
-#define OFS_DIR_BATCH        64
+/* readdirplus rejects counts above PVFS_SYS_LIMIT_DIRENT_COUNT_READDIRPLUS
+   (60). Dokan used the same cap as PVFS2_FIND_FILES_MAX. */
+#define OFS_DIR_BATCH        PVFS_SYS_LIMIT_DIRENT_COUNT_READDIRPLUS
 #define OFS_SECTOR_SIZE      4096
 #define OFS_SECTORS_PER_AU   1
 #define OFS_FILE_INFO_TIMEOUT_MS 1000
@@ -1066,7 +1068,7 @@ static int resolve_mount(orangefs_mount_t *m, char *err, size_t err_len)
     cleanup_credential(&cred);
     if (ret != 0)
     {
-        _snprintf(err, err_len, "mount %s: root %s not found (%d)",
+        _snprintf(err, err_len, "mount %s: could not resolve root %s (%d)",
                   m->cfg.mount_point, m->cfg.root, ret);
         return ret;
     }
