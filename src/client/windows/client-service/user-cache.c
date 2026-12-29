@@ -211,6 +211,109 @@ int remove_user(char *user_name)
 }
 */
 
+void user_cache_flush(void)
+{
+    int i;
+    struct qhash_head *head;
+    struct user_entry *entry;
+
+    if (user_cache == NULL)
+        return;
+
+    gen_mutex_lock(&user_cache_mutex);
+    for (i = 0; i < user_cache->table_size; i++)
+    {
+        while ((head = qhash_search_at_index(user_cache, i)) != NULL)
+        {
+            entry = qhash_entry(head, struct user_entry, hash_link);
+            qhash_del(head);
+            PINT_cleanup_credential(&(entry->credential));
+            if (entry->expires != NULL)
+                ASN1_UTCTIME_free(entry->expires);
+            free(entry);
+        }
+    }
+    gen_mutex_unlock(&user_cache_mutex);
+}
+
+static HANDLE user_cache_reload_event;
+static HANDLE user_cache_reload_thread;
+static volatile LONG user_cache_reload_stop_flag;
+
+static DWORD WINAPI user_cache_reload_thread_main(LPVOID unused)
+{
+    HANDLE waits[2];
+
+    (void) unused;
+    waits[0] = user_cache_reload_event;
+    waits[1] = user_cache_stop_event;
+    while (!user_cache_reload_stop_flag)
+    {
+        DWORD n = 2;
+        DWORD rc;
+
+        if (waits[1] == NULL)
+            n = 1;
+        rc = WaitForMultipleObjects(n, waits, FALSE, INFINITE);
+        if (user_cache_reload_stop_flag)
+            break;
+        if (rc == WAIT_OBJECT_0)
+        {
+            user_cache_flush();
+            ResetEvent(user_cache_reload_event);
+        }
+        else
+            break;
+    }
+    return 0;
+}
+
+void user_cache_reload_start(void)
+{
+    SECURITY_DESCRIPTOR sd;
+    SECURITY_ATTRIBUTES sa;
+
+    if (user_cache_reload_thread != NULL)
+        return;
+
+    /* The agent runs as LocalSystem and signals this event after a
+       certificate renewal. Open mounts stay up; the next request
+       reloads the certificate and key. */
+    InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
+    SetSecurityDescriptorDacl(&sd, TRUE, NULL, FALSE);
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = &sd;
+    sa.bInheritHandle = FALSE;
+    user_cache_reload_event = CreateEventA(&sa, TRUE, FALSE,
+                                           "Global\\OrangeFSClientReloadCreds");
+    if (user_cache_reload_event == NULL)
+        user_cache_reload_event = CreateEventA(NULL, TRUE, FALSE,
+                                               "OrangeFSClientReloadCreds");
+    if (user_cache_reload_event == NULL)
+        return;
+    user_cache_reload_stop_flag = 0;
+    user_cache_reload_thread = CreateThread(NULL, 0, user_cache_reload_thread_main,
+                                            NULL, 0, NULL);
+}
+
+void user_cache_reload_stop(void)
+{
+    InterlockedExchange(&user_cache_reload_stop_flag, 1);
+    if (user_cache_reload_event != NULL)
+        SetEvent(user_cache_reload_event);
+    if (user_cache_reload_thread != NULL)
+    {
+        WaitForSingleObject(user_cache_reload_thread, 5000);
+        CloseHandle(user_cache_reload_thread);
+        user_cache_reload_thread = NULL;
+    }
+    if (user_cache_reload_event != NULL)
+    {
+        CloseHandle(user_cache_reload_event);
+        user_cache_reload_event = NULL;
+    }
+}
+
 unsigned int user_cache_thread(void *options)
 {
     int i;

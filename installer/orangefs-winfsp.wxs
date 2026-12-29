@@ -6,7 +6,7 @@
   WinFsp DLL is missing.
 -->
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
-  <Product Id="B7E4C2A1-6D90-4F3B-9C18-2A5E7D4B8F01"
+  <Product Id="C4A81E27-9B50-4D16-8F3A-6E2C1B7D9044"
            Name="OrangeFS WinFsp Client"
            Language="1033"
            Version="$(var.ProductVersion)"
@@ -75,13 +75,37 @@
             <File Id="VcRuntime140_1"
                   Source="$(var.StageDir)\vcruntime140_1.dll" />
           </Component>
-          <Component Id="SampleConfig" Guid="A1B2C3D4-1111-4A01-8B01-000000000005" Win64="yes">
+          <Component Id="SampleConfig" Guid="A1B2C3D4-1111-4A01-8B01-000000000005" Win64="yes" Permanent="yes" NeverOverwrite="yes">
             <File Id="SampleCfg"
                   Source="$(var.StageDir)\orangefs.cfg.sample"
                   KeyPath="yes" />
             <File Id="LiveCfg"
                   Source="$(var.StageDir)\orangefs.cfg.sample"
                   Name="orangefs.cfg" />
+          </Component>
+          <Component Id="AgentExe" Guid="A1B2C3D4-1111-4A01-8B01-000000000009" Win64="yes">
+            <File Id="AgentExeFile"
+                  Source="$(var.StageDir)\ofs-agent.exe"
+                  KeyPath="yes" />
+            <ServiceInstall Id="OrangeFSAgentService"
+                            Name="OrangeFSAgent"
+                            DisplayName="OrangeFS Agent"
+                            Description="OrangeFS client auto-configuration agent"
+                            Type="ownProcess"
+                            Start="auto"
+                            ErrorControl="normal"
+                            Account="LocalSystem"
+                            Arguments="service" />
+            <ServiceControl Id="OrangeFSAgentServiceControl"
+                            Name="OrangeFSAgent"
+                            Stop="both"
+                            Remove="uninstall"
+                            Wait="yes" />
+          </Component>
+          <Component Id="PanelExe" Guid="A1B2C3D4-1111-4A01-8B01-00000000000A" Win64="yes">
+            <File Id="PanelExeFile"
+                  Source="$(var.StageDir)\ofs-panel.exe"
+                  KeyPath="yes" />
           </Component>
           <Component Id="Docs" Guid="A1B2C3D4-1111-4A01-8B01-000000000006" Win64="yes">
             <File Id="ClientDoc"
@@ -110,6 +134,10 @@
                       Name="OrangeFS sample configuration"
                       Target="[INSTALLDIR]orangefs.cfg"
                       WorkingDirectory="INSTALLDIR" />
+            <Shortcut Id="PanelShortcut"
+                      Name="OrangeFS"
+                      Target="[INSTALLDIR]ofs-panel.exe"
+                      WorkingDirectory="INSTALLDIR" />
             <RemoveFolder Id="RemoveAppMenuDir" On="uninstall" />
             <RegistryValue Root="HKCU"
                            Key="Software\OrangeFS\WinFspClient"
@@ -128,11 +156,43 @@
       <ComponentRef Id="OpenSslSsl" />
       <ComponentRef Id="VcRuntime" />
       <ComponentRef Id="SampleConfig" />
+      <ComponentRef Id="AgentExe" />
+      <ComponentRef Id="PanelExe" />
       <ComponentRef Id="Docs" />
       <ComponentRef Id="InstallDirCleanup" />
       <ComponentRef Id="StartMenuShortcut" />
     </Feature>
 
+    <Property Id="JOINURL" Secure="yes" />
+    <CustomAction Id="BackupCfg"
+                  Directory="TARGETDIR"
+                  ExeCommand="cmd.exe /D /C if exist &quot;[INSTALLDIR]orangefs.cfg&quot; copy /Y &quot;[INSTALLDIR]orangefs.cfg&quot; C:\ProgramData\OrangeFS\orangefs.cfg.upgrade"
+                  Execute="immediate"
+                  Return="ignore" />
+    <CustomAction Id="RestoreCfg"
+                  Directory="TARGETDIR"
+                  ExeCommand="cmd.exe /D /C if exist C:\ProgramData\OrangeFS\orangefs.cfg.upgrade copy /Y C:\ProgramData\OrangeFS\orangefs.cfg.upgrade &quot;[INSTALLDIR]orangefs.cfg&quot;"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+    <CustomAction Id="SaveJoinUrl"
+                  Directory="TARGETDIR"
+                  ExeCommand="cmd.exe /D /C if not &quot;[JOINURL]&quot;==&quot;&quot; (mkdir &quot;C:\ProgramData\OrangeFS&quot; &amp; echo [JOINURL]&gt; &quot;C:\ProgramData\OrangeFS\join.url&quot;)"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+    <CustomAction Id="EnsureIncludeDir"
+                  Directory="TARGETDIR"
+                  ExeCommand="cmd.exe /D /C findstr /I /C:&quot;include-dir&quot; &quot;[INSTALLDIR]orangefs.cfg&quot; &gt;nul || echo include-dir &quot;C:\ProgramData\OrangeFS\managed.d&quot;&gt;&gt; &quot;[INSTALLDIR]orangefs.cfg&quot;"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+    <CustomAction Id="RemoveManagedState"
+                  Directory="TARGETDIR"
+                  ExeCommand="cmd.exe /D /C rd /S /Q C:\ProgramData\OrangeFS\managed.d &amp; rd /S /Q C:\ProgramData\OrangeFS\certs &amp; rd /S /Q C:\ProgramData\OrangeFS\users"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
     <CustomAction Id="CleanupInstallDir"
                   Directory="System64Folder"
                   ExeCommand="cmd.exe /D /C if not &quot;[INSTALLDIR]&quot;==&quot;&quot; (del /F /Q &quot;[INSTALLDIR]service.log&quot; &amp; rd &quot;[INSTALLDIR].&quot;)"
@@ -140,6 +200,21 @@
                   Impersonate="no"
                   Return="ignore" />
     <InstallExecuteSequence>
+      <Custom Action="BackupCfg" Before="InstallInitialize">
+        <![CDATA[NOT Installed]]>
+      </Custom>
+      <Custom Action="RestoreCfg" After="InstallFiles">
+        <![CDATA[NOT REMOVE]]>
+      </Custom>
+      <Custom Action="SaveJoinUrl" After="InstallFiles">
+        <![CDATA[NOT Installed AND JOINURL]]>
+      </Custom>
+      <Custom Action="EnsureIncludeDir" After="InstallFiles">
+        <![CDATA[NOT REMOVE]]>
+      </Custom>
+      <Custom Action="RemoveManagedState" After="RemoveFiles">
+        <![CDATA[REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE]]>
+      </Custom>
       <Custom Action="CleanupInstallDir" After="RemoveFiles">
         <![CDATA[REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE]]>
       </Custom>

@@ -6,6 +6,23 @@ use tauri::tray::TrayIconBuilder;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
 #[tauri::command]
+fn pending_join_url() -> Option<String> {
+    if let Ok(url) = std::env::var("ORANGEFS_JOIN_URL") {
+        if !url.is_empty() {
+            return Some(url);
+        }
+    }
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--join") {
+        return args.get(i + 1).cloned();
+    }
+    std::fs::read_to_string(r"C:\ProgramData\OrangeFS\join.url")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+#[tauri::command]
 fn agent_rpc(method: String, params: Option<Value>) -> Result<Value, String> {
     let req = json!({
         "jsonrpc": "2.0",
@@ -14,15 +31,16 @@ fn agent_rpc(method: String, params: Option<Value>) -> Result<Value, String> {
         "params": params.unwrap_or(json!({}))
     });
     let endpoint = std::env::var("ORANGEFS_AGENT_SOCKET").unwrap_or_else(|_| {
-        ofs_agent::join::state_dir()
-            .join("agent.sock")
-            .display()
-            .to_string()
+        if cfg!(windows) {
+            r"\\.\pipe\orangefs-agent".to_string()
+        } else {
+            ofs_agent::join::state_dir()
+                .join("agent.sock")
+                .display()
+                .to_string()
+        }
     });
-    let resp = match ofs_agent::ipc::client_call(&endpoint, &req) {
-        Ok(v) => v,
-        Err(_) => ofs_agent::rpc::handle(&req),
-    };
+    let resp = ofs_agent::ipc::client_call(&endpoint, &req).map_err(|e| e.to_string())?;
     if let Some(err) = resp.get("error") {
         return Err(err
             .get("message")
@@ -35,7 +53,7 @@ fn agent_rpc(method: String, params: Option<Value>) -> Result<Value, String> {
 
 fn main() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![agent_rpc])
+        .invoke_handler(tauri::generate_handler![agent_rpc, pending_join_url])
         .setup(|app| {
             let show = MenuItem::with_id(app, "show", "Open OrangeFS", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
@@ -57,8 +75,12 @@ fn main() {
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                     .title("OrangeFS")
                     .inner_size(720.0, 560.0)
-                    .visible(false)
+                    .visible(true)
                     .build()?;
+            }
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.show();
+                let _ = w.set_focus();
             }
             Ok(())
         })

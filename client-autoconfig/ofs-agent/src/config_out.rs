@@ -48,15 +48,15 @@ pub fn generate(
         "security-timeout {}\n",
         profile.security.credential_ttl_secs
     ));
-    // cert-dir-prefix is expanded for %USERNAME%, then the client appends
-    // \orangefs-cert.pem. key-file is the key path after the same expansion.
+    // The Windows client expands %USERNAME% and then loads cert-dir-prefix
+    // as the certificate file itself. key-file is the matching key path.
     let win_cert_dir = format!(
         "{}\\%USERNAME%",
         cert_dir.display().to_string().trim_end_matches(['\\', '/'])
     );
     windows.push_str(&format!(
         "cert-dir-prefix {}\n",
-        quote_win(&win_cert_dir)
+        quote_win(&format!("{win_cert_dir}\\orangefs-cert.pem"))
     ));
     windows.push_str(&format!(
         "key-file {}\n",

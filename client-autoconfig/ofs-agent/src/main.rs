@@ -19,12 +19,33 @@ enum Cmd {
     /// Register the Windows service. Requires Administrator.
     InstallService,
     Rpc,
+    /// Write the Windows managed config the agent would generate for a profile.
+    EmitWindowsConfig {
+        profile: PathBuf,
+        out: PathBuf,
+    },
 }
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
     match Cli::parse().cmd {
         Cmd::Rpc => ofs_agent::rpc::serve_stdio(),
+        Cmd::EmitWindowsConfig { profile, out } => {
+            let raw = std::fs::read(&profile)?;
+            let parsed: ofs_profile::schema::ClientProfile = serde_json::from_slice(&raw)?;
+            let generated = ofs_agent::config_out::generate(
+                &parsed,
+                "https://fs.example",
+                "user",
+                std::path::Path::new(r"C:\ProgramData\OrangeFS\certs\fs.example"),
+                std::path::Path::new(r"C:\ProgramData\OrangeFS\users\user\device.key"),
+                std::path::Path::new(r"C:\ProgramData\OrangeFS\certs\fs.example\user.pem"),
+                std::path::Path::new(r"C:\ProgramData\OrangeFS\ca-bundle.pem"),
+                std::path::Path::new(r"C:\ProgramData\OrangeFS\managed.tab"),
+            );
+            std::fs::write(out, generated.windows)?;
+            Ok(())
+        }
         Cmd::Service => {
             #[cfg(windows)]
             {

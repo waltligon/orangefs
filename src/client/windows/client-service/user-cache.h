@@ -42,5 +42,8 @@ int remove_user(char *user_name); */
 unsigned int user_cache_thread(void *options);
 void user_cache_thread_prepare(void);
 void user_cache_thread_stop(void);
+void user_cache_flush(void);
+void user_cache_reload_start(void);
+void user_cache_reload_stop(void);
 
 #endif

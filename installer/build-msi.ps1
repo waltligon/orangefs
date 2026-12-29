@@ -4,7 +4,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$StageDir,
     [string]$OutDir = "dist",
-    [string]$ProductVersion = "2.10.3",
+    [string]$ProductVersion = "2.11.0",
     [string]$WinFspMsi = ""
 )
 # WinFspMsi is copied beside the product MSI as the runtime prerequisite.
@@ -21,7 +21,9 @@ $needed = @(
     "vcruntime140.dll",
     "vcruntime140_1.dll",
     "orangefs.cfg.sample",
-    "windows-winfsp-client.md"
+    "windows-winfsp-client.md",
+    "ofs-agent.exe",
+    "ofs-panel.exe"
 )
 foreach ($n in $needed) {
     if (-not (Test-Path (Join-Path $StageDir $n))) {

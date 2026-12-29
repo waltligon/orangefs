@@ -3,6 +3,7 @@
 ofs-panel/src-tauri/target
 ofs-panel/node_modules
 ofs-panel/src-tauri/gen
+ofs-panel/src-tauri/icons/icon.ico
 *.pem
 *.key
 !ofs-profile/testdata/**

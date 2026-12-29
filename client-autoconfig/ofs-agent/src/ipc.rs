@@ -175,7 +175,20 @@ mod windows_pipe {
                 {
                     let line = String::from_utf8_lossy(&buf[..read as usize]);
                     let req: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
-                    let resp = handle(&req).to_string() + "\n";
+                    let resp = match identify_pipe_caller(pipe) {
+                        Ok(caller) => {
+                            crate::caller::set_caller(caller);
+                            let resp = handle(&req);
+                            crate::caller::clear_caller();
+                            resp
+                        }
+                        Err(e) => serde_json::json!({
+                            "jsonrpc":"2.0",
+                            "error":{"code":-32001,"message": e.to_string()}
+                        }),
+                    }
+                    .to_string()
+                        + "\n";
                     let mut written = 0u32;
                     WriteFile(
                         pipe,
@@ -190,11 +203,96 @@ mod windows_pipe {
             }
         }
     }
+
+    fn identify_pipe_caller(
+        pipe: windows_sys::Win32::Foundation::HANDLE,
+    ) -> Result<crate::caller::Caller> {
+        use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
+        use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+        use windows_sys::Win32::Security::{
+            GetTokenInformation, LookupAccountSidW, RevertToSelf, TokenUser, TOKEN_QUERY,
+            TOKEN_USER,
+        };
+        use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+
+        unsafe {
+            if ImpersonateNamedPipeClient(pipe) == 0 {
+                return Err(anyhow!("could not impersonate the named-pipe caller"));
+            }
+            let mut token = std::ptr::null_mut();
+            let opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token);
+            let result = if opened == 0 {
+                Err(anyhow!("could not read the named-pipe caller token"))
+            } else {
+                let mut needed = 0u32;
+                GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+                let mut buf = vec![0u8; needed as usize];
+                if GetTokenInformation(
+                    token,
+                    TokenUser,
+                    buf.as_mut_ptr() as *mut _,
+                    needed,
+                    &mut needed,
+                ) == 0
+                {
+                    Err(anyhow!("TokenUser lookup failed"))
+                } else {
+                    let user = &*(buf.as_ptr() as *const TOKEN_USER);
+                    let mut sid_text: *mut u16 = std::ptr::null_mut();
+                    if ConvertSidToStringSidW(user.User.Sid, &mut sid_text) == 0 {
+                        Err(anyhow!("caller SID conversion failed"))
+                    } else {
+                        let sid = wide_to_string(sid_text);
+                        LocalFree(sid_text as _);
+                        let mut name = vec![0u16; 256];
+                        let mut name_len = name.len() as u32;
+                        let mut domain = vec![0u16; 256];
+                        let mut domain_len = domain.len() as u32;
+                        let mut sid_type = 0i32;
+                        if LookupAccountSidW(
+                            std::ptr::null(),
+                            user.User.Sid,
+                            name.as_mut_ptr(),
+                            &mut name_len,
+                            domain.as_mut_ptr(),
+                            &mut domain_len,
+                            &mut sid_type,
+                        ) == 0
+                        {
+                            Err(anyhow!("caller account lookup failed"))
+                        } else {
+                            Ok(crate::caller::Caller {
+                                sid,
+                                name: String::from_utf16_lossy(&name[..name_len as usize]),
+                            })
+                        }
+                    }
+                }
+            };
+            if !token.is_null() {
+                CloseHandle(token);
+            }
+            RevertToSelf();
+            result
+        }
+    }
+
+    fn wide_to_string(ptr: *const u16) -> String {
+        if ptr.is_null() {
+            return String::new();
+        }
+        unsafe {
+            let mut len = 0usize;
+            while *ptr.add(len) != 0 {
+                len += 1;
+            }
+            String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+        }
+    }
 }
 
 pub fn client_call(endpoint: &str, req: &Value) -> Result<Value> {
-    #[cfg(windows)]
-    let _ = (endpoint, req);
     #[cfg(unix)]
     {
         use std::os::unix::net::UnixStream;
@@ -207,7 +305,20 @@ pub fn client_call(endpoint: &str, req: &Value) -> Result<Value> {
     }
     #[cfg(windows)]
     {
-        let _ = endpoint;
-        Err(anyhow!("use the named pipe client on Windows"))
+        use std::io::{BufRead, BufReader, Write};
+        let path = if endpoint.is_empty() {
+            r"\\.\pipe\orangefs-agent"
+        } else {
+            endpoint
+        };
+        let mut stream = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)?;
+        writeln!(stream, "{}", serde_json::to_string(req)?)?;
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        Ok(serde_json::from_str(&line)?)
     }
 }

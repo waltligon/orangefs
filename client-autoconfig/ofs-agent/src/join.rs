@@ -29,6 +29,16 @@ pub struct AgentState {
     pub mounts: Vec<String>,
 }
 
+pub fn user_dir() -> PathBuf {
+    let caller = crate::caller::current_caller();
+    let safe: String = caller
+        .sid
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+        .collect();
+    state_dir().join("users").join(safe)
+}
+
 pub fn state_dir() -> PathBuf {
     if let Ok(p) = std::env::var("ORANGEFS_AGENT_STATE") {
         return PathBuf::from(p);
@@ -63,9 +73,11 @@ pub fn save_state(dir: &Path, state: &AgentState) -> Result<()> {
 
 pub fn preview_join(url: &str) -> Result<serde_json::Value> {
     let dir = state_dir();
+    let user = user_dir();
     std::fs::create_dir_all(&dir)?;
+    std::fs::create_dir_all(&user)?;
     let policy = load_policy(&dir);
-    let mut store = SeqStore::load(&default_store_path(&dir))?;
+    let mut store = SeqStore::load(&default_store_path(&user))?;
     let verified = verify_join(
         &ReqwestFetcher,
         VerifyRequest {
@@ -77,7 +89,7 @@ pub fn preview_join(url: &str) -> Result<serde_json::Value> {
             pin: pin_from_url(url).as_deref(),
         },
     )?;
-    store.save(&default_store_path(&dir))?;
+    store.save(&default_store_path(&user))?;
     Ok(serde_json::json!({
         "org": verified.organization_name,
         "trust_chain": verified.trust_chain,
@@ -92,12 +104,14 @@ pub fn preview_join(url: &str) -> Result<serde_json::Value> {
 
 pub fn join(url: &str, mounts: &[String], headless: bool) -> Result<AgentState> {
     let dir = state_dir();
+    let user = user_dir();
     std::fs::create_dir_all(&dir)?;
+    std::fs::create_dir_all(&user)?;
     let policy = load_policy(&dir);
     if !policy.allow_user_join && policy.profile_urls.is_empty() {
         anyhow::bail!("user join is disabled by policy");
     }
-    let mut store = SeqStore::load(&default_store_path(&dir))?;
+    let mut store = SeqStore::load(&default_store_path(&user))?;
     let verified = verify_join(
         &ReqwestFetcher,
         VerifyRequest {
@@ -109,7 +123,7 @@ pub fn join(url: &str, mounts: &[String], headless: bool) -> Result<AgentState> 
             pin: pin_from_url(url).as_deref(),
         },
     )?;
-    store.save(&default_store_path(&dir))?;
+    store.save(&default_store_path(&user))?;
 
     if verified.profile.transport.mode == "fvpn-required"
         && std::env::var("ORANGEFS_VPN_UP").ok().as_deref() != Some("1")
@@ -125,7 +139,7 @@ pub fn join(url: &str, mounts: &[String], headless: bool) -> Result<AgentState> 
         );
     }
 
-    let key_path = dir.join("device.key");
+    let key_path = user.join("device.key");
     let key = if key_path.exists() {
         DeviceKey::load(&key_path)?
     } else {
@@ -177,11 +191,22 @@ pub fn join(url: &str, mounts: &[String], headless: bool) -> Result<AgentState> 
 
     let user_cert_dir = cert_dir.join(local_user_name());
     std::fs::create_dir_all(&user_cert_dir)?;
-    std::fs::write(user_cert_dir.join("orangefs-cert.pem"), cert)?;
-    std::fs::copy(&key_path, user_cert_dir.join("orangefs-cert-key.pem"))?;
+    let cert_file = user_cert_dir.join("orangefs-cert.pem");
+    let key_file = user_cert_dir.join("orangefs-cert-key.pem");
+    std::fs::write(&cert_file, cert)?;
+    std::fs::copy(&key_path, &key_file)?;
+    crate::protect::restrict_user_secret(&user_cert_dir)?;
+    crate::protect::restrict_user_secret(&cert_file)?;
+    crate::protect::restrict_user_secret(&key_file)?;
+    crate::protect::restrict_ca_bundle(&dir.join("ca-bundle.pem"))?;
+    std::fs::write(user.join("profile.json"), serde_json::to_vec_pretty(&verified.profile)?)?;
     let tab_path = dir.join(format!("managed-{}.tab", host_of(&verified.entity_id)));
+    let mut profile = verified.profile.clone();
+    if !mounts.is_empty() {
+        profile.mounts.retain(|m| mounts.iter().any(|id| id == &m.id));
+    }
     let generated = generate(
-        &verified.profile,
+        &profile,
         &verified.entity_id,
         &username,
         &cert_dir,
@@ -191,6 +216,7 @@ pub fn join(url: &str, mounts: &[String], headless: bool) -> Result<AgentState> 
         &tab_path,
     );
     write_managed(&dir, &host_of(&verified.entity_id), &generated)?;
+    crate::protect::restrict_managed_dir(&dir.join("managed.d"))?;
 
     let state = AgentState {
         entity_id: Some(verified.entity_id),
@@ -206,15 +232,21 @@ pub fn join(url: &str, mounts: &[String], headless: bool) -> Result<AgentState> 
         enrollment_endpoint: Some(verified.enrollment_endpoint),
         refresh_token: tokens.refresh_token,
         idp_issuer: Some(idp.issuer),
-        mounts: verified.profile.mounts.iter().map(|m| m.id.clone()).collect(),
+        mounts: if mounts.is_empty() {
+            verified.profile.mounts.iter().map(|m| m.id.clone()).collect()
+        } else {
+            mounts.to_vec()
+        },
     };
-    save_state(&dir, &state)?;
+    save_state(&user, &state)?;
+    crate::apply::restart_client();
     Ok(state)
 }
 
 pub fn renew() -> Result<AgentState> {
     let dir = state_dir();
-    let mut state = load_state(&dir);
+    let user = user_dir();
+    let mut state = load_state(&user);
     let endpoint = state
         .enrollment_endpoint
         .clone()
@@ -227,7 +259,7 @@ pub fn renew() -> Result<AgentState> {
         .refresh_token
         .clone()
         .ok_or_else(|| anyhow!("missing refresh token"))?;
-    let key = DeviceKey::load(&dir.join("device.key"))?;
+    let key = DeviceKey::load(&user.join("device.key"))?;
     let token_endpoint = format!("{}/token", issuer.trim_end_matches('/'));
     let refreshed = http::post_form(
         &token_endpoint,
@@ -260,18 +292,24 @@ pub fn renew() -> Result<AgentState> {
     std::fs::create_dir_all(&cert_dir)?;
     let user_cert_dir = cert_dir.join(local_user_name());
     std::fs::create_dir_all(&user_cert_dir)?;
-    std::fs::write(user_cert_dir.join("orangefs-cert.pem"), cert)?;
+    let cert_file = user_cert_dir.join("orangefs-cert.pem");
+    std::fs::write(&cert_file, cert)?;
     std::fs::write(cert_dir.join(format!("{username}.pem")), cert)?;
+    crate::protect::restrict_user_secret(&cert_file)?;
     state.cert_exp = enrolled["cert_exp"].as_i64();
     state.next_renew = enrolled["renew_after"].as_i64();
     state.kid = enrolled["kid"].as_str().map(|s| s.to_string());
-    save_state(&dir, &state)?;
+    save_state(&user, &state)?;
+    /* Renewal replaces the certificate in place. The client reloads
+       credentials on the next request and keeps its mounts. */
+    crate::apply::reload_credentials();
     Ok(state)
 }
 
 pub fn leave() -> Result<()> {
     let dir = state_dir();
-    let state = load_state(&dir);
+    let user = user_dir();
+    let state = load_state(&user);
     if let (Some(endpoint), Some(kid), Some(issuer), Some(refresh)) = (
         state.enrollment_endpoint.clone(),
         state.kid.clone(),
@@ -295,10 +333,52 @@ pub fn leave() -> Result<()> {
             }
         }
     }
-    let _ = std::fs::remove_file(dir.join("device.key"));
-    let _ = std::fs::remove_file(dir.join("state.json"));
-    let _ = std::fs::remove_dir_all(dir.join("certs"));
-    let _ = std::fs::remove_dir_all(dir.join("managed.d"));
+    let _ = std::fs::remove_file(user.join("device.key"));
+    let _ = std::fs::remove_file(user.join("device.key.dpapi"));
+    let _ = std::fs::remove_file(user.join("state.json"));
+    let _ = std::fs::remove_file(user.join("profile.json"));
+    if let Some(name) = state.username.as_ref() {
+        let _ = name;
+    }
+    let user_name = local_user_name();
+    if let Some(entity) = state.entity_id.as_ref() {
+        let host = host_of(entity);
+        let _ = std::fs::remove_dir_all(dir.join("certs").join(&host).join(&user_name));
+        let _ = std::fs::remove_file(dir.join("managed.d").join(format!("{host}.cfg")));
+    }
+    crate::apply::restart_client();
+    Ok(())
+}
+
+pub fn rewrite_mounts(enabled: &[String]) -> Result<()> {
+    let dir = state_dir();
+    let user = user_dir();
+    let state = load_state(&user);
+    let entity = state
+        .entity_id
+        .clone()
+        .ok_or_else(|| anyhow!("not joined"))?;
+    let raw = std::fs::read(user.join("profile.json"))?;
+    let mut profile: ofs_profile::schema::ClientProfile = serde_json::from_slice(&raw)?;
+    profile.mounts.retain(|m| enabled.iter().any(|id| id == &m.id));
+    let host = host_of(&entity);
+    let cert_dir = dir.join("certs").join(&host);
+    let username = state.username.clone().unwrap_or_else(|| "user".into());
+    let cert_path = cert_dir.join(format!("{username}.pem"));
+    let tab_path = dir.join(format!("managed-{host}.tab"));
+    let generated = generate(
+        &profile,
+        &entity,
+        &username,
+        &cert_dir,
+        &user.join("device.key"),
+        &cert_path,
+        &dir.join("ca-bundle.pem"),
+        &tab_path,
+    );
+    write_managed(&dir, &host, &generated)?;
+    crate::protect::restrict_managed_dir(&dir.join("managed.d"))?;
+    crate::apply::restart_client();
     Ok(())
 }
 
@@ -519,9 +599,7 @@ fn urlencoding(s: &str) -> String {
 }
 
 fn local_user_name() -> String {
-    std::env::var("USERNAME")
-        .or_else(|_| std::env::var("USER"))
-        .unwrap_or_else(|_| "user".into())
+    crate::caller::current_caller().name
 }
 
 fn pin_from_url(url: &str) -> Option<String> {

@@ -12,6 +12,11 @@
 #
 # Replace ofs-server.example.org and the file system name (orangefs)
 # with your config server and the Name of the FileSystem in fs.conf.
+#
+# Managed configuration written by the OrangeFS agent is loaded from
+# this directory. A missing directory is ignored, so a hand-written
+# orangefs.cfg keeps working.
+include-dir "C:\ProgramData\OrangeFS\managed.d"
 
 # Drive letter mount of the whole file system
 mount O: tcp://ofs-server.example.org:3334/orangefs label=OrangeFS

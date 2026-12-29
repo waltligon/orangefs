@@ -1,4 +1,6 @@
-use crate::join::{join, leave, load_state, preview_join, renew, save_state, state_dir};
+use crate::join::{
+    join, leave, load_state, preview_join, renew, rewrite_mounts, save_state, user_dir,
+};
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -14,7 +16,7 @@ pub fn handle(req: &Value) -> Value {
 }
 
 fn dispatch(method: &str, params: &Value) -> Result<Value> {
-    let dir = state_dir();
+    let dir = user_dir();
     match method {
         "profiles.list" => {
             let st = load_state(&dir);
@@ -65,6 +67,7 @@ fn dispatch(method: &str, params: &Value) -> Result<Value> {
                     st.mounts.retain(|m| m != id);
                 }
                 save_state(&dir, &st)?;
+                rewrite_mounts(&st.mounts)?;
             }
             Ok(json!({"mounts": st.mounts}))
         }

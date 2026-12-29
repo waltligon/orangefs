@@ -65,6 +65,7 @@ static KEYWORD_CB(signing_alg);
 static KEYWORD_CB(security_timeout);
 static KEYWORD_CB(cert_security);
 static KEYWORD_CB(enc_key);
+static KEYWORD_CB(include_dir);
 
 /* keyword processing callback definitions */
 CONFIG_KEYWORD_DEF config_keyword_defs[] = 
@@ -90,8 +91,13 @@ CONFIG_KEYWORD_DEF config_keyword_defs[] =
     { "cert-file", 1, 1, keyword_cb_cert_security },
     { "kek-file", 1, 1, keyword_cb_enc_key },
     { "kek-ring", 1, 1, keyword_cb_enc_key },
+    { "include-dir", 1, 1, keyword_cb_include_dir },
     { NULL, 0, 0, NULL }
 };
+
+static int g_include_depth;
+static int parse_config_stream(PORANGEFS_OPTIONS options, FILE *config_file,
+                               char *error_msg, unsigned int error_msg_len);
 
 /* get the directory where exe resides
    module_dir should be MAX_PATH */
@@ -606,6 +612,99 @@ static KEYWORD_CB(cert_security)
     return 0;
 }
 
+static int cfg_name_cmp(const void *a, const void *b)
+{
+    return _stricmp(*(char * const *) a, *(char * const *) b);
+}
+
+/* Load every *.cfg in the directory, in name order. A missing directory
+   is not an error, so a hand-written orangefs.cfg keeps working before
+   the agent has written managed files. Included files cannot include
+   another directory. */
+static KEYWORD_CB(include_dir)
+{
+    char pattern[MAX_PATH], path[MAX_PATH];
+    char *names[64];
+    int count = 0, i;
+    WIN32_FIND_DATAA find;
+    HANDLE h;
+    DWORD attr;
+    int ret = 0;
+
+    if (g_include_depth > 0)
+    {
+        _snprintf(error_msg, ERROR_MSG_LEN, "Fatal: configuration file - "
+            "include-dir cannot be nested");
+        return KEYWORD_ERR_INVALID_ARGS;
+    }
+
+    attr = GetFileAttributesA(args[0]);
+    if (attr == INVALID_FILE_ATTRIBUTES)
+        return 0;
+    if ((attr & FILE_ATTRIBUTE_DIRECTORY) == 0)
+    {
+        _snprintf(error_msg, ERROR_MSG_LEN, "Fatal: configuration file - "
+            "include-dir %s is not a directory", args[0]);
+        return KEYWORD_ERR_INVALID_ARGS;
+    }
+
+    _snprintf(pattern, MAX_PATH, "%s\\*.cfg", args[0]);
+    pattern[MAX_PATH - 1] = '\0';
+    h = FindFirstFileA(pattern, &find);
+    if (h == INVALID_HANDLE_VALUE)
+        return 0;
+
+    do
+    {
+        if (find.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            continue;
+        if (count >= 64)
+        {
+            FindClose(h);
+            _snprintf(error_msg, ERROR_MSG_LEN, "Fatal: configuration file - "
+                "include-dir %s has too many files", args[0]);
+            ret = KEYWORD_ERR_INVALID_ARGS;
+            goto include_done;
+        }
+        names[count] = _strdup(find.cFileName);
+        if (names[count] == NULL)
+        {
+            FindClose(h);
+            ret = KEYWORD_ERR_INVALID_ARGS;
+            goto include_done;
+        }
+        count++;
+    } while (FindNextFileA(h, &find));
+    FindClose(h);
+
+    qsort(names, count, sizeof(names[0]), cfg_name_cmp);
+    g_include_depth++;
+    for (i = 0; i < count; i++)
+    {
+        FILE *inc;
+        _snprintf(path, MAX_PATH, "%s\\%s", args[0], names[i]);
+        path[MAX_PATH - 1] = '\0';
+        inc = fopen(path, "r");
+        if (inc == NULL)
+        {
+            _snprintf(error_msg, ERROR_MSG_LEN, "Fatal: configuration file - "
+                "could not open included file %s", path);
+            ret = KEYWORD_ERR_INVALID_ARGS;
+            break;
+        }
+        ret = parse_config_stream(options, inc, error_msg, ERROR_MSG_LEN);
+        fclose(inc);
+        if (ret != 0)
+            break;
+    }
+    g_include_depth--;
+
+include_done:
+    for (i = 0; i < count; i++)
+        free(names[i]);
+    return ret;
+}
+
 static KEYWORD_CB(enc_key)
 {
     if (!stricmp(keyword, "kek-file"))
@@ -835,9 +934,7 @@ int get_config(PORANGEFS_OPTIONS options,
                unsigned int error_msg_len)
 {
     FILE *config_file;
-    PCONFIG_KEYWORD_DEF keyword_def;
-    char line[STR_BUF_LEN+8], *pline, keyword[STR_BUF_LEN], args[STR_BUF_LEN];
-    int line_num, ret = 0, i, debug_file_flag = FALSE;
+    int ret = 0;
 
     config_file = open_config_file(error_msg, error_msg_len);
     if (config_file == NULL)
@@ -849,88 +946,9 @@ int get_config(PORANGEFS_OPTIONS options,
     /* initialize user list */
     /*INIT_QLIST_HEAD(&user_list);*/
 
-    /* parse options from the file */
-    line_num = 1;
-    while (!feof(config_file))
-    {
-        ZeroMemory(line, sizeof(line));
-        fgets(line, sizeof(line), config_file);
-        line[sizeof(line)-1] = '\0';
-        /* check for line that exceeds maximum length */
-        if (strlen(line) > STR_BUF_LEN) {
-            _snprintf(error_msg, ERROR_MSG_LEN, "Fatal: configuration file - line %d is too long",
-                line_num);
-            return -1;
-        }
-
-        /* remove \n */        
-        if (strlen(line) > 0 && line[strlen(line)-1] == '\n')
-            line[strlen(line)-1] = '\0';
-        
-        /* check line -- # used for comments */
-        if (strlen(line) > 0)
-        {
-            /* skip whitespace and comments */
-            pline = line;
-            EAT_WS(pline);
-            if (!(*pline) || *pline == '#')
-                continue;
-
-            /* get keyword */
-            i = 0;
-            while (*pline && (*pline != ' ' || *pline == '\t') &&
-                (i < sizeof(keyword)-1))
-            {
-                keyword[i++] = *pline++;
-            }
-            keyword[i] = '\0';
-
-            /* get arguments */
-            EAT_WS(pline);
-            i = 0;
-            while (*pline && (i < sizeof(args)-1))
-            {
-                args[i++] = *pline++;
-            }
-            args[i] = '\0';
-            
-            memset(error_msg, 0, error_msg_len);
-
-            /* locate and call keyword callback */
-            i = 0;
-            ret = KEYWORD_ERR_UNEXPECTED;
-            keyword_def = &config_keyword_defs[i];
-            while (keyword_def->keyword != NULL)
-            {
-                if (!stricmp(keyword_def->keyword, keyword)) {
-                    /* parse argments into array */
-                    char** arglist = get_args(args, keyword, keyword_def->min_args, 
-                        keyword_def->max_args, error_msg);
-                    if (arglist == NULL) {
-                        /* exit - error msg already set */
-                        ret = -1;
-                        goto get_config_exit;
-                    }
-                    /* call callback */
-                    ret = keyword_def->keyword_cb(options, keyword, arglist, error_msg);
-                    break;
-                }
-                keyword_def = &config_keyword_defs[++i];
-            }
-
-            if (ret != 0)
-            {
-                if (ret == KEYWORD_ERR_UNEXPECTED)
-                {
-                    _snprintf(error_msg, error_msg_len, "Fatal: configuration file - "
-                        "could not process line %s", line);
-                }
-                close_config_file(config_file);
-                return ret;
-            }            
-        }
-        line_num++;
-    } /* feof */
+    ret = parse_config_stream(options, config_file, error_msg, error_msg_len);
+    if (ret != 0)
+        goto get_config_exit;
 
     /* cross-mount checks (duplicates, nesting, drive conflicts) */
     if (ofs_mount_list_validate(&options->mounts, error_msg,
@@ -1000,18 +1018,6 @@ int get_config(PORANGEFS_OPTIONS options,
         options->user_mode = USER_MODE_SERVER;
     }
 
-    /* 
-    if (options->user_mode == USER_MODE_LDAP &&
-        (strlen(options->ldap.host) == 0 ||
-         strlen(options->ldap.search_root) == 0))
-    {        
-        _snprintf(error_msg, error_msg_len, 
-            "Fatal: configuration file - "
-            "missing ldap option: ldap-host, or ldap-search-root");
-        ret = -1;
-    }
-    */
-
     /* gossip can only print to either a file or stderr */
     if (options->debug_stderr && options->debug_file_flag)
     {
@@ -1021,15 +1027,100 @@ int get_config(PORANGEFS_OPTIONS options,
         ret = -1;
     }
 
-    /* 
-    if (options->user_mode == USER_MODE_LDAP &&
-        options->ldap.port == 0)
-        options->ldap.port = options->ldap.secure ? 636 : 389;
-    */
-
 get_config_exit:
 
     close_config_file(config_file);
+
+    return ret;
+}
+
+static int parse_config_stream(PORANGEFS_OPTIONS options, FILE *config_file,
+                               char *error_msg, unsigned int error_msg_len)
+{
+    PCONFIG_KEYWORD_DEF keyword_def;
+    char line[STR_BUF_LEN+8], *pline, keyword[STR_BUF_LEN], args[STR_BUF_LEN];
+    int line_num, ret = 0, i;
+
+    line_num = 1;
+    while (!feof(config_file))
+    {
+        ZeroMemory(line, sizeof(line));
+        fgets(line, sizeof(line), config_file);
+        line[sizeof(line)-1] = '\0';
+        /* check for line that exceeds maximum length */
+        if (strlen(line) > STR_BUF_LEN) {
+            _snprintf(error_msg, ERROR_MSG_LEN, "Fatal: configuration file - line %d is too long",
+                line_num);
+            return -1;
+        }
+
+        /* remove \n */        
+        if (strlen(line) > 0 && line[strlen(line)-1] == '\n')
+            line[strlen(line)-1] = '\0';
+        
+        /* check line -- # used for comments */
+        if (strlen(line) > 0)
+        {
+            /* skip whitespace and comments */
+            pline = line;
+            EAT_WS(pline);
+            if (!(*pline) || *pline == '#')
+                continue;
+
+            /* get keyword */
+            i = 0;
+            while (*pline && (*pline != ' ' || *pline == '\t') &&
+                (i < sizeof(keyword)-1))
+            {
+                keyword[i++] = *pline++;
+            }
+            keyword[i] = '\0';
+
+            /* get arguments */
+            EAT_WS(pline);
+            i = 0;
+            while (*pline && (i < sizeof(args)-1))
+            {
+                args[i++] = *pline++;
+            }
+            args[i] = '\0';
+            
+            memset(error_msg, 0, error_msg_len);
+
+            /* locate and call keyword callback */
+            i = 0;
+            ret = KEYWORD_ERR_UNEXPECTED;
+            keyword_def = &config_keyword_defs[i];
+            while (keyword_def->keyword != NULL)
+            {
+                if (!stricmp(keyword_def->keyword, keyword)) {
+                    /* parse argments into array */
+                    char** arglist = get_args(args, keyword, keyword_def->min_args, 
+                        keyword_def->max_args, error_msg);
+                    if (arglist == NULL) {
+                        /* exit - error msg already set */
+                        ret = -1;
+                        return -1;
+                    }
+                    /* call callback */
+                    ret = keyword_def->keyword_cb(options, keyword, arglist, error_msg);
+                    break;
+                }
+                keyword_def = &config_keyword_defs[++i];
+            }
+
+            if (ret != 0)
+            {
+                if (ret == KEYWORD_ERR_UNEXPECTED)
+                {
+                    _snprintf(error_msg, error_msg_len, "Fatal: configuration file - "
+                        "could not process line %s", line);
+                }
+                return ret;
+            }            
+        }
+        line_num++;
+    } /* feof */
 
     return ret;
 }

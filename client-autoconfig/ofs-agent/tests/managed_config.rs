@@ -24,7 +24,11 @@ fn windows_config_matches_security_branch_keywords() {
     assert!(g.windows.contains("security-mode=certificate"));
     assert!(!g.windows.contains("security-mode=cert\n"));
     assert!(g.windows.contains("%USERNAME%"));
+    assert!(g.windows.contains("orangefs-cert.pem"));
     assert!(g.windows.contains("orangefs-cert-key.pem"));
+    assert!(g.windows.contains(
+        r"cert-dir-prefix C:\ProgramData\OrangeFS\certs\fs.org-b.example\%USERNAME%\orangefs-cert.pem"
+    ));
     assert!(g.windows.contains("ca-file"));
     assert!(!g.windows.contains("BEGIN PRIVATE KEY"));
 }
@@ -42,7 +46,7 @@ fn windows_quotes_paths_that_contain_spaces() {
         Path::new(r"C:\Program Files\OrangeFS\ca-bundle.pem"),
         Path::new(r"C:\Program Files\OrangeFS\managed.tab"),
     );
-    assert!(g.windows.contains("cert-dir-prefix \"C:\\Program Files\\OrangeFS\\certs\\org\\%USERNAME%\""));
+    assert!(g.windows.contains("cert-dir-prefix \"C:\\Program Files\\OrangeFS\\certs\\org\\%USERNAME%\\orangefs-cert.pem\""));
     assert!(g.windows.contains("ca-file \"C:\\Program Files\\OrangeFS\\ca-bundle.pem\""));
 }
 

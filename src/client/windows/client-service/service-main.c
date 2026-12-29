@@ -794,6 +794,8 @@ DWORD cache_thread_start()
         err = GetLastError();
         report_error("CreateThread (user cache) failed: ", err);
     }
+    else
+        user_cache_reload_start();
 
     return err;
 }
@@ -806,6 +808,7 @@ DWORD cache_thread_stop()
     {
         /* Ask the thread to leave its sleep and join it. TerminateThread
            can stop the thread inside the heap lock and corrupt later frees. */
+        user_cache_reload_stop();
         user_cache_thread_stop();
         if (WaitForSingleObject(hcache_thread, 15000) != WAIT_OBJECT_0)
         {

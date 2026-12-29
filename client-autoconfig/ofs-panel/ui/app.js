@@ -75,5 +75,9 @@ async function refresh() {
   });
 }
 
+(async () => {
+  const pending = invoke ? await invoke("pending_join_url") : null;
+  if (pending) document.getElementById("url").value = pending;
+})();
 refresh();
 setInterval(refresh, 30000);
