@@ -13,6 +13,9 @@ nfsserve = { path = "vendor/nfsserve" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "io-util"] }
 async-trait = "0.1"
 libc = "0.2"
+# File handle MAC (HMAC-SHA256 truncated to 128 bits).
+hmac = "0.12"
+sha2 = "0.10"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

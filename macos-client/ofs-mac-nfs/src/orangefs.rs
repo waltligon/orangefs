@@ -199,8 +199,7 @@ impl OrangeFsBackend {
     async fn stat(&self, h: u64) -> FsResult<ffi::OfsStat> {
         let c = self.creds.get()?;
         let fs = self.fs;
-        let parent = self.parent_of(h);
-        self.pool.run(move || ffi::stat(&c, fs, h, parent)).await.map_err(map_err)
+        self.pool.run(move || ffi::stat(&c, fs, h)).await.map_err(map_err)
     }
 
     async fn lookup_child(&self, dir: u64, name: &str) -> FsResult<(u64, ffi::OfsStat)> {
@@ -224,7 +223,13 @@ impl FsBackend for OrangeFsBackend {
     }
 
     fn note_parent(&self, obj: ObjId, parent: ObjId) {
-        self.remember(parent, obj);
+        if parent != obj {
+            self.parents.lock().unwrap().entry(obj).or_insert(parent);
+        }
+    }
+
+    fn write_generation(&self) -> u64 {
+        ffi::write_generation()
     }
 
     fn parent_of(&self, obj: ObjId) -> ObjId {
@@ -364,8 +369,7 @@ impl FsBackend for OrangeFsBackend {
     async fn commit(&self, id: ObjId) -> FsResult<()> {
         let c = self.creds.get()?;
         let fs = self.fs;
-        let parent = self.parent_of(id);
-        self.pool.run(move || ffi::commit(&c, fs, id, parent)).await.map_err(map_err)
+        self.pool.run(move || ffi::commit(&c, fs, id)).await.map_err(map_err)
     }
 
     async fn create(&self, dir: ObjId, name: &str, set: &SetAttr, exclusive: bool) -> FsResult<(ObjId, Attr)> {

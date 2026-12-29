@@ -80,7 +80,58 @@ pub async fn build_exports(cfg: &Config) -> Result<MultiExport, String> {
         tracing::info!("export /{} -> {}", e.name, backend.describe());
         exports.push(Export { name: e.name.clone(), backend });
     }
-    Ok(MultiExport::new(exports, cfg.read_only))
+    let key = load_handle_key(cfg.handle_key.as_deref())?;
+    Ok(MultiExport::new(exports, cfg.read_only, key))
+}
+
+/// Default location of the per-install handle key.
+pub fn default_handle_key_path() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    if cfg!(target_os = "macos") {
+        return home.map(|h| h.join("Library/Application Support/OrangeFS/ofs-mac-nfs-handle.key"));
+    }
+    if let Some(s) = std::env::var_os("XDG_STATE_HOME") {
+        return Some(std::path::PathBuf::from(s).join("ofs-mac-nfs/handle.key"));
+    }
+    home.map(|h| h.join(".local/state/ofs-mac-nfs/handle.key"))
+}
+
+/// Reads the 32-byte handle key, creating it (mode 0600) on first use. The
+/// key must survive restarts, or clients' handles go stale.
+pub fn load_handle_key(path: Option<&std::path::Path>) -> Result<[u8; 32], String> {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let path = match path {
+        Some(p) => p.to_path_buf(),
+        None => default_handle_key_path().ok_or("no handle_key path and no HOME")?,
+    };
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() && !dir.exists() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("handle key dir {}: {e}", dir.display()))?;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+        Ok(mut f) => {
+            let mut k = [0u8; 32];
+            std::fs::File::open("/dev/urandom")
+                .and_then(|mut r| r.read_exact(&mut k))
+                .map_err(|e| format!("handle key: random source: {e}"))?;
+            f.write_all(&k).and_then(|_| f.sync_all()).map_err(|e| format!("handle key {}: {e}", path.display()))?;
+            Ok(k)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::metadata(&path).map_err(|e| format!("handle key {}: {e}", path.display()))?;
+            if meta.permissions().mode() & 0o077 != 0 {
+                return Err(format!("handle key {} must not be readable by group or others", path.display()));
+            }
+            let mut k = [0u8; 32];
+            let mut f = std::fs::File::open(&path).map_err(|e| format!("handle key {}: {e}", path.display()))?;
+            f.read_exact(&mut k).map_err(|_| format!("handle key {} is not 32 bytes", path.display()))?;
+            Ok(k)
+        }
+        Err(e) => Err(format!("handle key {}: {e}", path.display())),
+    }
 }
 
 /// Bind strictly to the configured loopback address.

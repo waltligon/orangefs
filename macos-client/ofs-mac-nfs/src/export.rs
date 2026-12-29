@@ -40,6 +40,34 @@ pub struct MultiExport {
     exports: Vec<Export>,
     ids: Mutex<IdMap>,
     read_only: bool,
+    /// Per-install secret that authenticates file handles.
+    handle_key: [u8; 32],
+    /// Changes on every start, so the write verifier does too.
+    boot: u64,
+}
+
+/// Handle layout: "OFS2" | export u32 | fs i32 | object u64 | parent u64 | mac[16].
+const FH_BODY: usize = 28;
+const FH_MAC: usize = 16;
+const FH_LEN: usize = FH_BODY + FH_MAC;
+
+fn handle_mac(key: &[u8; 32], body: &[u8]) -> [u8; FH_MAC] {
+    use hmac::{Hmac, Mac};
+    let mut m = <Hmac<sha2::Sha256> as Mac>::new_from_slice(key).expect("hmac key");
+    m.update(body);
+    let full = m.finalize().into_bytes();
+    let mut out = [0u8; FH_MAC];
+    out.copy_from_slice(&full[..FH_MAC]);
+    out
+}
+
+/// fileid derived from (export, object), so it is the same after a restart.
+fn derive_fileid(export: usize, obj: ObjId) -> fileid3 {
+    let mut z = obj ^ ((export as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    z
 }
 
 fn nfs_err(e: FsError) -> nfsstat3 {
@@ -60,6 +88,7 @@ fn nfs_err(e: FsError) -> nfsstat3 {
         FsError::NameTooLong => nfsstat3::NFS3ERR_NAMETOOLONG,
         FsError::Stale => nfsstat3::NFS3ERR_STALE,
         FsError::NotSupp => nfsstat3::NFS3ERR_NOTSUPP,
+        FsError::Jukebox => nfsstat3::NFS3ERR_JUKEBOX,
     }
 }
 
@@ -113,11 +142,17 @@ fn synth_attr(id: fileid3, nchildren: usize) -> fattr3 {
 }
 
 impl MultiExport {
-    pub fn new(exports: Vec<Export>, read_only: bool) -> Self {
+    pub fn new(exports: Vec<Export>, read_only: bool, handle_key: [u8; 32]) -> Self {
+        let boot = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
         MultiExport {
             exports,
             ids: Mutex::new(IdMap { next: SYNTH_ROOT, ..Default::default() }),
             read_only,
+            handle_key,
+            boot,
         }
     }
 
@@ -130,8 +165,12 @@ impl MultiExport {
         if let Some(&id) = m.fwd.get(&(export, obj)) {
             return id;
         }
-        m.next += 1;
-        let id = m.next;
+        // Probe past the synthetic root and the (unlikely) collision.
+        let mut id = derive_fileid(export, obj);
+        while id <= SYNTH_ROOT || m.rev.contains_key(&id) {
+            id = id.wrapping_add(1);
+        }
+        m.next = m.next.max(id);
         m.fwd.insert((export, obj), id);
         m.rev.insert(id, (export, obj));
         id
@@ -252,9 +291,17 @@ impl NFSFileSystem for MultiExport {
         SYNTH_ROOT
     }
 
+    fn serverid(&self) -> cookieverf3 {
+        let mut v = self.boot;
+        for e in &self.exports {
+            v = v.wrapping_add(e.backend.write_generation().wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        }
+        v.to_le_bytes()
+    }
+
     fn id_to_fh(&self, id: fileid3) -> nfs_fh3 {
-        let mut data = Vec::new();
-        data.extend_from_slice(b"OFS1");
+        let mut data = Vec::with_capacity(FH_LEN);
+        data.extend_from_slice(b"OFS2");
         if id == SYNTH_ROOT {
             data.extend_from_slice(&u32::MAX.to_le_bytes());
             data.extend_from_slice(&0i32.to_le_bytes());
@@ -267,11 +314,22 @@ impl NFSFileSystem for MultiExport {
             data.extend_from_slice(&obj.to_le_bytes());
             data.extend_from_slice(&parent.to_le_bytes());
         }
+        if data.len() == FH_BODY {
+            let mac = handle_mac(&self.handle_key, &data);
+            data.extend_from_slice(&mac);
+        }
         nfs_fh3 { data }
     }
 
     fn fh_to_id(&self, fh: &nfs_fh3) -> Result<fileid3, nfsstat3> {
-        if fh.data.len() != 28 || &fh.data[0..4] != b"OFS1" {
+        if fh.data.len() != FH_LEN || &fh.data[0..4] != b"OFS2" {
+            return Err(nfsstat3::NFS3ERR_BADHANDLE);
+        }
+        // Constant-time compare of the handle MAC: forged or edited handles
+        // never reach the id table or the backend.
+        let want = handle_mac(&self.handle_key, &fh.data[..FH_BODY]);
+        let diff = want.iter().zip(&fh.data[FH_BODY..]).fold(0u8, |a, (x, y)| a | (x ^ y));
+        if diff != 0 {
             return Err(nfsstat3::NFS3ERR_BADHANDLE);
         }
         let ex = u32::from_le_bytes(fh.data[4..8].try_into().unwrap());

@@ -52,6 +52,8 @@ pub struct Config {
     pub kek_ring: Option<PathBuf>,
     pub kek_file: Option<PathBuf>,
     pub io_threads: usize,
+    /// File holding the per-install handle key (created on first start).
+    pub handle_key: Option<PathBuf>,
     pub exports: Vec<ExportCfg>,
 }
 
@@ -71,6 +73,7 @@ impl Default for Config {
             kek_ring: None,
             kek_file: None,
             io_threads: 1,
+            handle_key: None,
             exports: Vec::new(),
         }
     }
@@ -142,6 +145,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
             "cred_refresh" => cfg.cred_refresh = parse_bool(&v)?,
             "kek_ring" => cfg.kek_ring = Some(PathBuf::from(v)),
             "kek_file" => cfg.kek_file = Some(PathBuf::from(v)),
+            "handle_key" => cfg.handle_key = Some(PathBuf::from(v)),
             "io_threads" => cfg.io_threads = v.parse().map_err(|_| format!("line {}: invalid io_threads", lineno + 1))?,
             "security" => {
                 if !matches!(v.as_str(), "none" | "key" | "pki") {

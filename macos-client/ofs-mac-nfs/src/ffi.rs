@@ -16,6 +16,29 @@ fn with_lib<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// Returned by the C shim when another bridge holds the file's lock, or a
+/// read raced a publish. The call changed nothing and can be repeated.
+const LOCK_BUSY: c_int = -10001;
+/// How long one NFS request waits before the client is told to retry
+/// later (NFS3ERR_JUKEBOX).
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Runs a shim call that may report LOCK_BUSY. The library lock is released
+/// while sleeping between attempts, so other requests keep running.
+fn with_lib_retry(mut f: impl FnMut() -> c_int) -> c_int {
+    let start = std::time::Instant::now();
+    loop {
+        let rc = with_lib(&mut f);
+        if rc != LOCK_BUSY {
+            return rc;
+        }
+        if start.elapsed() >= LOCK_WAIT {
+            return -libc::EBUSY;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
 pub const T_FILE: i32 = 1;
 pub const T_DIR: i32 = 2;
 pub const T_SYMLINK: i32 = 3;
@@ -57,13 +80,13 @@ extern "C" {
     fn ofs_mkdir(cred: *const c_void, fs: i32, parent: u64, name: *const c_char, uid: u32, gid: u32, mode: u32, out: *mut u64) -> c_int;
     fn ofs_remove(cred: *const c_void, fs: i32, parent: u64, name: *const c_char) -> c_int;
     fn ofs_rename(cred: *const c_void, fs: i32, oldp: u64, oldname: *const c_char, newp: u64, newname: *const c_char) -> c_int;
-    fn ofs_io(cred: *const c_void, fs: i32, h: u64, is_write: c_int, offset: u64, buf: *mut c_void, len: u64, done: *mut u64) -> c_int;
+    fn ofs_io(cred: *const c_void, fs: i32, h: u64, parent: u64, is_write: c_int, offset: u64, buf: *mut c_void, len: u64, done: *mut u64) -> c_int;
     fn ofs_readdir(cred: *const c_void, fs: i32, dir: u64, token: *mut u64, max: i32, out: *mut *mut OfsDirent, count: *mut u32) -> c_int;
     fn ofs_free(p: *mut c_void);
     fn ofs_setattr(cred: *const c_void, fs: i32, h: u64, mask: u32, mode: u32, uid: u32, gid: u32, atime: u64, mtime: u64) -> c_int;
-    fn ofs_truncate(cred: *const c_void, fs: i32, h: u64, size: u64) -> c_int;
+    fn ofs_truncate(cred: *const c_void, fs: i32, h: u64, parent: u64, size: u64) -> c_int;
     fn ofs_commit(cred: *const c_void, fs: i32, h: u64) -> c_int;
-    fn ofs_set_parent(parent: u64);
+    fn ofs_write_generation() -> u64;
     fn ofs_symlink(cred: *const c_void, fs: i32, parent: u64, name: *const c_char, target: *const c_char, uid: u32, gid: u32, out: *mut u64) -> c_int;
     fn ofs_readlink(cred: *const c_void, fs: i32, h: u64, buf: *mut c_char, buflen: usize) -> c_int;
     fn ofs_statfs(cred: *const c_void, fs: i32, total: *mut u64, avail: *mut u64) -> c_int;
@@ -187,13 +210,16 @@ pub fn lookup_root(c: &Cred, fs: i32) -> R<u64> {
     Ok(h)
 }
 
-pub fn stat(c: &Cred, fs: i32, h: u64, parent: u64) -> R<OfsStat> {
+pub fn stat(c: &Cred, fs: i32, h: u64) -> R<OfsStat> {
     let mut st = OfsStat::default();
-    chk(with_lib(|| unsafe {
-        ofs_set_parent(parent);
-        ofs_stat(c.p(), fs, h, 1, &mut st)
-    }))?;
+    chk(with_lib_retry(|| unsafe { ofs_stat(c.p(), fs, h, 1, &mut st) }))?;
     Ok(st)
+}
+
+/// Changes whenever buffered UNSTABLE writes were discarded.
+pub fn write_generation() -> u64 {
+    // A plain counter read; it does not touch libpvfs2.
+    unsafe { ofs_write_generation() }
 }
 
 pub fn lookup1(c: &Cred, fs: i32, parent: u64, name: &str) -> R<(u64, OfsStat)> {
@@ -249,17 +275,11 @@ pub fn setattr(c: &Cred, fs: i32, h: u64, mask: u32, mode: u32, uid: u32, gid: u
 }
 
 pub fn truncate(c: &Cred, fs: i32, h: u64, parent: u64, size: u64) -> R<()> {
-    chk(with_lib(|| unsafe {
-        ofs_set_parent(parent);
-        ofs_truncate(c.p(), fs, h, size)
-    }))
+    chk(with_lib_retry(|| unsafe { ofs_truncate(c.p(), fs, h, parent, size) }))
 }
 
-pub fn commit(c: &Cred, fs: i32, h: u64, parent: u64) -> R<()> {
-    chk(with_lib(|| unsafe {
-        ofs_set_parent(parent);
-        ofs_commit(c.p(), fs, h)
-    }))
+pub fn commit(c: &Cred, fs: i32, h: u64) -> R<()> {
+    chk(with_lib_retry(|| unsafe { ofs_commit(c.p(), fs, h) }))
 }
 
 pub fn statfs(c: &Cred, fs: i32) -> R<(u64, u64)> {
@@ -292,10 +312,9 @@ pub fn masks() -> Masks {
 /// One chunk of I/O. Returns bytes transferred.
 pub fn io(c: &Cred, fs: i32, h: u64, parent: u64, is_write: bool, offset: u64, buf: &mut [u8]) -> R<u64> {
     let mut done = 0u64;
-    chk(with_lib(|| unsafe {
-        ofs_set_parent(parent);
-        ofs_io(c.p(), fs, h, is_write as c_int, offset, buf.as_mut_ptr() as *mut c_void, buf.len() as u64, &mut done)
-    }))?;
+    let ptr = buf.as_mut_ptr() as *mut c_void;
+    let len = buf.len() as u64;
+    chk(with_lib_retry(|| unsafe { ofs_io(c.p(), fs, h, parent, is_write as c_int, offset, ptr, len, &mut done) }))?;
     Ok(done)
 }
 
