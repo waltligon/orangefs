@@ -146,8 +146,15 @@ bundle_mode() {
     OFS_PREFIX="$prefix" bundle_dylibs "$libdir"
     install -m 0755 "$DIST/ofs-mac-nfs-$mode" "$bin"
     retarget_binary "$bin" "$libdir"
-    install_name_tool -delete_rpath @executable_path/../lib "$bin" 2>/dev/null || true
-    install_name_tool -add_rpath "@executable_path/../lib/$mode" "$bin" 2>/dev/null || true
+    local rp
+    for rp in $(otool -l "$bin" | awk '/cmd LC_RPATH/ {getline; getline; print $2}'); do
+        install_name_tool -delete_rpath "$rp" "$bin"
+    done
+    install_name_tool -add_rpath "@executable_path/../lib/$mode" "$bin"
+    if otool -l "$bin" | awk '/cmd LC_RPATH/ {getline; getline; print $2}' | grep -v "^@executable_path/../lib/$mode$"; then
+        echo "bundled $mode binary still has an out-of-bundle rpath" >&2
+        exit 1
+    fi
     # Drop build and Homebrew paths left by the link step.
     if otool -L "$bin" "$libdir/libpvfs2.dylib" "$libdir/libssl.3.dylib" "$libdir/libcrypto.3.dylib" | awk '/^\t/ {print}' | grep -E '/opt/homebrew|/usr/local/opt|opt-orangefs|/repos/'; then
         echo "bundled $mode binary depends on a build or Homebrew path" >&2

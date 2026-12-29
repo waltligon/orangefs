@@ -172,10 +172,11 @@ mount_export() {
 }
 
 auth_denied() {
-    local log="$1" i
-    # Redirected daemon logs are block-buffered, so wait for the denial line.
+    local log="$1" start="$2" i slice
+    # Only lines written during this probe count.
     for i in 1 2 3 4 5 6 7 8 9 10; do
-        if grep -Eiq 'permission|credential|certificate|signature|expired|revok|untrusted|denied|not permitted|auth|NFS3ERR_PERM' "$log" /tmp/ofs-mac-sec-server.log 2>/dev/null; then
+        slice="$(tail -n +"$((start + 1))" "$log" 2>/dev/null || true)"
+        if printf '%s\n' "$slice" | grep -Eq 'NFS3ERR_PERM|NFS3ERR_ACCES|expired credential|Operation not permitted'; then
             return 0
         fi
         sleep 0.2
@@ -188,9 +189,10 @@ probe_mount() {
     local label="$1" expect="$2" conf="$3" bin="$4"
     local log="/tmp/ofs-mac-sec-daemon.log"
     local marker="sec-$label-$$"
+    local log_start=0
     if ! start_daemon "$conf" "$log" "$bin"; then
         if [ "$expect" = "deny" ]; then
-            if auth_denied "$log"; then
+            if auth_denied "$log" 0; then
                 pass "$label (daemon refused credentials)"
             else
                 fail "$label (daemon exited without an authentication error)"
@@ -201,6 +203,7 @@ probe_mount() {
         fi
         return
     fi
+    log_start="$(wc -l < "$log" | tr -d ' ')"
     if mount_export; then
         if echo "$marker" > "$MNT/.sec-probe" 2>/dev/null && [ "$(cat "$MNT/.sec-probe" 2>/dev/null)" = "$marker" ]; then
             rm -f "$MNT/.sec-probe"
@@ -213,7 +216,7 @@ probe_mount() {
         else
             ofs_unmount "$MNT"
             if [ "$expect" = "deny" ]; then
-                if auth_denied "$log"; then
+                if auth_denied "$log" "$log_start"; then
                     pass "$label"
                 else
                     fail "$label (denied without an authentication error)"
@@ -226,7 +229,7 @@ probe_mount() {
         fi
     else
         if [ "$expect" = "deny" ]; then
-            if auth_denied "$log"; then
+            if auth_denied "$log" "$log_start"; then
                 pass "$label"
             else
                 fail "$label (mount failed without an authentication error)"
@@ -300,8 +303,8 @@ PY
     else
         fail "$mode cross-policy rename did not return EXDEV"
     fi
-    mv "$MNT/$tree/plain/note.txt" "$MNT/$tree/enc-a/moved-in.txt"
-    mv "$MNT/$tree/enc-a/moved-in.txt" "$MNT/$tree/plain/moved-out.txt"
+    mv "$MNT/$tree/plain/note.txt" "$MNT/$tree/enc-a/moved-in.txt" || fail "$mode mv into encrypted folder"
+    mv "$MNT/$tree/enc-a/moved-in.txt" "$MNT/$tree/plain/moved-out.txt" || fail "$mode mv out of encrypted folder"
     if [ "$(cat "$MNT/$tree/plain/moved-out.txt")" = "PLAINTEXT-MARKER-mac" ]; then
         pass "$mode mv falls back across encryption boundary both ways"
     else
@@ -316,15 +319,16 @@ PY
     fi
 
     rm -rf "/tmp/ofs-mix-copy-$mode"
-    cp -R "$MNT/$tree" "/tmp/ofs-mix-copy-$mode"
-    if [ "$(cat "/tmp/ofs-mix-copy-$mode/enc-a/secret.txt")" = "PLAINTEXT-MARKER-mac" ]; then
+    if cp -R "$MNT/$tree" "/tmp/ofs-mix-copy-$mode" 2>"/tmp/ofs-mix-copy-$mode.err" \
+        && diff -rq "$MNT/$tree" "/tmp/ofs-mix-copy-$mode" >/dev/null; then
         pass "$mode cp -R of mixed tree"
     else
         fail "$mode cp -R of mixed tree"
+        cat "/tmp/ofs-mix-copy-$mode.err" || true
     fi
     rm -rf "/tmp/ofs-mix-rsync-$mode"
-    rsync -a "$MNT/$tree/" "/tmp/ofs-mix-rsync-$mode/"
-    if [ "$(cat "/tmp/ofs-mix-rsync-$mode/enc-b/other.txt")" = "PLAINTEXT-MARKER-mac" ]; then
+    if perl -e 'alarm 60; exec @ARGV' rsync -a "$MNT/$tree/" "/tmp/ofs-mix-rsync-$mode/" \
+        && diff -rq "$MNT/$tree" "/tmp/ofs-mix-rsync-$mode" >/dev/null; then
         pass "$mode rsync of mixed tree"
     else
         fail "$mode rsync of mixed tree"

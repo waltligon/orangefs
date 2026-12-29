@@ -137,6 +137,9 @@ static void aio_progress_notification(union sigval sig)
                          "aio_error/aio_return on block %d; "
                          "skipping\n", ret, strerror(ret), i);
 
+            /* Release the AIO result, including the Darwin status slot. */
+            (void) op_p->u.b_rw_list.aio_ops->aio_return(&aiocb_p[i]);
+            aiocb_p[i].aio_lio_opcode = LIO_NOP;
             ret = -trove_errno_to_trove_error(ret);
             goto final_threaded_aio_cleanup;
         }

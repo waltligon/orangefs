@@ -18,12 +18,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/time.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <limits.h>
 #include <pthread.h>
 
 #include <openssl/evp.h>
+#include <openssl/rand.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
 #include <openssl/bio.h>
@@ -47,6 +49,9 @@ static uint64_t parent_of(uint64_t h);
 int ofs_commit(const void *cred, int32_t fs, uint64_t h);
 static int dirty_size(int32_t fs, uint64_t h, uint64_t *out);
 static int dirty_flush_stale(const void *cred);
+static int enc_recover(const void *cred, int32_t fs, uint64_t h);
+void ofs_drop_dirty(int32_t fs, uint64_t h);
+void ofs_set_parent(uint64_t parent);
 static pthread_mutex_t g_dirty_lock = PTHREAD_MUTEX_INITIALIZER;
 
 #define OFS_ENC_MAX_PLAIN (256ull * 1024ull * 1024ull)
@@ -322,6 +327,10 @@ int ofs_stat(const void *cred, int32_t fs, uint64_t h, int want_size, ofs_stat_t
     int ret;
     if (want_size) mask |= PVFS_ATTR_SYS_SIZE;
     dirty_flush_stale(cred);
+    if (want_size) {
+        int rr = enc_recover(cred, fs, h);
+        if (rr < 0) return rr;
+    }
     memset(&resp, 0, sizeof(resp));
     ret = PVFS_sys_getattr(mkref(fs, h), mask, (const PVFS_credential *) cred, &resp, NULL);
     if (ret < 0) return to_errno(ret);
@@ -416,6 +425,12 @@ int ofs_mkdir(const void *cred, int32_t fs, uint64_t parent, const char *name,
 
 int ofs_remove(const void *cred, int32_t fs, uint64_t parent, const char *name)
 {
+    PVFS_sysresp_lookup resp;
+    memset(&resp, 0, sizeof(resp));
+    if (PVFS_sys_ref_lookup(fs, (char *) name, mkref(fs, parent),
+                            (const PVFS_credential *) cred, &resp,
+                            PVFS2_LOOKUP_LINK_NO_FOLLOW, NULL) >= 0)
+        ofs_drop_dirty(fs, resp.ref.handle);
     return to_errno(PVFS_sys_remove((char *) name, mkref(fs, parent),
                                     (const PVFS_credential *) cred, NULL));
 }
@@ -535,8 +550,12 @@ int ofs_truncate(const void *cred, int32_t fs, uint64_t h, uint64_t size)
     int ret;
     ret = ofs_commit(cred, fs, h);
     if (ret < 0) return ret;
+    if (size > OFS_ENC_MAX_PLAIN) return -EFBIG;
+    ret = enc_recover(cred, fs, h);
+    if (ret < 0) return ret;
     ret = ofs_plain_size(cred, fs, h, &cur);
     if (ret == -ENOENT) {
+        if (!parent_of(h)) return -EACCES;
         return to_errno(PVFS_sys_truncate(mkref(fs, h), (PVFS_size) size,
                                           (const PVFS_credential *) cred, NULL));
     } else if (ret < 0) {
@@ -545,7 +564,7 @@ int ofs_truncate(const void *cred, int32_t fs, uint64_t h, uint64_t size)
     keep = size < cur ? size : cur;
     if (keep) {
         uint64_t got = 0;
-        plain = malloc((size_t) size);
+        plain = malloc(size ? (size_t) size : 1);
         if (!plain) return -ENOMEM;
         memset(plain, 0, (size_t) size);
         ret = ofs_read_plain(cred, fs, h, 0, plain, keep, &got);
@@ -644,12 +663,12 @@ static int raw_io(const void *cred, int32_t fs, uint64_t h, int is_write,
     if (len == 0) return 0;
     /* Split large transfers. A single multi-megabyte sys_io previously
      * overflowed the Darwin server flow path. */
-    if (len > (1u << 20)) {
+    if (len > (256u << 10)) {
         uint64_t off = 0;
         while (off < len) {
             uint64_t chunk = len - off;
             uint64_t got = 0;
-            if (chunk > (1u << 20)) chunk = 1u << 20;
+            if (chunk > (256u << 10)) chunk = 256u << 10;
             ret = raw_io(cred, fs, h, is_write, offset + off,
                          (char *) buf + off, chunk, &got);
             if (ret < 0) return ret;
@@ -759,33 +778,34 @@ static int ofs_plain_size(const void *cred, int32_t fs, uint64_t h, uint64_t *ou
     return -ENOENT; /* caller keeps the getattr size */
 }
 
-#define PARENT_SLOTS 4096
-static struct { uint64_t h, parent; } g_parents[PARENT_SLOTS];
-static pthread_mutex_t g_parent_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_req_parent;
+
+void ofs_set_parent(uint64_t parent)
+{
+    g_req_parent = parent;
+}
 
 static void remember_parent(uint64_t h, uint64_t parent)
 {
-    unsigned i = (unsigned) (h % PARENT_SLOTS);
-    pthread_mutex_lock(&g_parent_lock);
-    g_parents[i].h = h;
-    g_parents[i].parent = parent;
-    pthread_mutex_unlock(&g_parent_lock);
+    (void) h;
+    if (parent) g_req_parent = parent;
 }
 
 static uint64_t parent_of(uint64_t h)
 {
-    unsigned i = (unsigned) (h % PARENT_SLOTS);
-    uint64_t p = 0;
-    pthread_mutex_lock(&g_parent_lock);
-    if (g_parents[i].h == h) p = g_parents[i].parent;
-    pthread_mutex_unlock(&g_parent_lock);
-    return p;
+    (void) h;
+    return g_req_parent;
 }
 
 static int fault_now(const char *step)
 {
+#ifdef OFS_ENC_FAULTS
     const char *f = getenv("OFS_ENC_FAULT");
     return f && strcmp(f, step) == 0;
+#else
+    (void) step;
+    return 0;
+#endif
 }
 
 static int load_plain(const void *cred, int32_t fs, uint64_t h,
@@ -819,6 +839,7 @@ static int load_plain(const void *cred, int32_t fs, uint64_t h,
         if (kek_for(hdr.kek_id, kek) != 0) return -EACCES;
         PINT_enc_oid_from_handle((uint32_t) fs, h, oid);
         if (PINT_enc_ctx_open(&ctx, oid, kek, &hdr) != OFS_ENC_OK) return -EACCES;
+        if (hdr.plaintext_size > OFS_ENC_MAX_PLAIN) { PINT_enc_ctx_cleanse(&ctx); return -EFBIG; }
         *outlen = hdr.plaintext_size;
         if (hdr.plaintext_size == 0) { PINT_enc_ctx_cleanse(&ctx); return 0; }
         *out = malloc((size_t) hdr.plaintext_size);
@@ -852,7 +873,6 @@ static int policy_for_handle(const void *cred, int32_t fs, uint64_t parent, uint
     return get_policy(cred, fs, p, pol);
 }
 
-/* 1 present, 0 absent, -errno on a real error. A missing attribute is not corruption. */
 static int xattr_text(const void *cred, int32_t fs, uint64_t h, const char *name,
                       char *val, size_t vallen)
 {
@@ -863,53 +883,158 @@ static int xattr_text(const void *cred, int32_t fs, uint64_t h, const char *name
     return 1;
 }
 
+static void header_digest(const char *hdr, char out[65])
+{
+    unsigned char md[32];
+    unsigned int n = 0;
+    int i;
+    if (!hdr || !hdr[0]) { strcpy(out, "-"); return; }
+    EVP_Digest(hdr, strlen(hdr), md, &n, EVP_sha256(), NULL);
+    for (i = 0; i < 32; i++) sprintf(out + i * 2, "%02x", md[i]);
+    out[64] = 0;
+}
+
+static int live_header_text(const void *cred, int32_t fs, uint64_t h, char *buf, size_t buflen)
+{
+    return xattr_text(cred, fs, h, OFS_ENC_XATTR_NAME, buf, buflen);
+}
+
+static uint64_t mono_sec(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t) ts.tv_sec;
+}
+
+static char g_lock_nonce[40];
+static uint64_t g_lock_handle;
+static unsigned g_lock_seq;
+
 static int enc_lock(const void *cred, int32_t fs, uint64_t h)
 {
-    char token[64], cur[64];
-    int i, n;
-    snprintf(token, sizeof(token), "%d:%ld", (int) getpid(), (long) time(NULL));
-    for (i = 0; i < 200; i++) {
+    unsigned char rnd[16];
+    char token[80], cur[80], seen[80];
+    uint64_t seen_at = 0;
+    int i;
+    if (RAND_bytes(rnd, sizeof(rnd)) != 1) return -EIO;
+    for (i = 0; i < 16; i++) sprintf(g_lock_nonce + i * 2, "%02x", rnd[i]);
+    g_lock_seq = 1;
+    snprintf(token, sizeof(token), "%s:%u", g_lock_nonce, g_lock_seq);
+    seen[0] = 0;
+    for (i = 0; i < 400; i++) {
         int r = set_xattr_flags(cred, fs, h, OFS_ENC_LOCK_XATTR, token, PVFS_XATTR_CREATE);
-        if (r >= 0) return 0;
+        int n;
+        if (r >= 0) {
+            n = xattr_text(cred, fs, h, OFS_ENC_LOCK_XATTR, cur, sizeof(cur));
+            if (n == 1 && strncmp(cur, g_lock_nonce, 32) == 0) {
+                g_lock_handle = h;
+                return 0;
+            }
+        }
         n = xattr_text(cred, fs, h, OFS_ENC_LOCK_XATTR, cur, sizeof(cur));
         if (n < 0) return n;
         if (n == 1) {
-            long when = 0;
-            char *colon = strchr(cur, ':');
-            if (colon) when = strtol(colon + 1, NULL, 10);
-            if (when && time(NULL) - when > 30)
-                del_xattr(cred, fs, h, OFS_ENC_LOCK_XATTR);
+            if (strcmp(cur, seen) != 0) {
+                snprintf(seen, sizeof(seen), "%s", cur);
+                seen_at = mono_sec();
+            } else if (seen_at && mono_sec() - seen_at >= 60) {
+                char again[80];
+                int m = xattr_text(cred, fs, h, OFS_ENC_LOCK_XATTR, again, sizeof(again));
+                if (m == 1 && strcmp(again, seen) == 0)
+                    del_xattr(cred, fs, h, OFS_ENC_LOCK_XATTR);
+                seen[0] = 0;
+            }
         }
         usleep(20000);
     }
     return -EBUSY;
 }
 
-static void enc_unlock(const void *cred, int32_t fs, uint64_t h)
+static int enc_renew(const void *cred, int32_t fs, uint64_t h)
 {
-    del_xattr(cred, fs, h, OFS_ENC_LOCK_XATTR);
+    char token[80], cur[80];
+    int n = xattr_text(cred, fs, h, OFS_ENC_LOCK_XATTR, cur, sizeof(cur));
+    if (n != 1 || strncmp(cur, g_lock_nonce, 32) != 0) return -EBUSY;
+    g_lock_seq++;
+    snprintf(token, sizeof(token), "%s:%u", g_lock_nonce, g_lock_seq);
+    return set_xattr(cred, fs, h, OFS_ENC_LOCK_XATTR, token) < 0 ? -EIO : 0;
 }
 
-/* Publish staging bytes onto the original handle. The header is replaced,
- * never deleted, so a crash leaves either the previous header or the new one. */
+static void enc_unlock(const void *cred, int32_t fs, uint64_t h)
+{
+    char cur[80];
+    int n = xattr_text(cred, fs, h, OFS_ENC_LOCK_XATTR, cur, sizeof(cur));
+    if (n == 1 && strncmp(cur, g_lock_nonce, 32) == 0)
+        del_xattr(cred, fs, h, OFS_ENC_LOCK_XATTR);
+    g_lock_handle = 0;
+}
+
+static int copy_object(const void *cred, int32_t fs, uint64_t src, uint64_t dst, uint64_t len)
+{
+    unsigned char buf[1 << 20];
+    uint64_t off = 0;
+    while (off < len) {
+        uint64_t chunk = len - off, got = 0, done = 0;
+        int ret;
+        if (chunk > sizeof(buf)) chunk = sizeof(buf);
+        ret = raw_io(cred, fs, src, 0, off, buf, chunk, &got);
+        if (ret < 0 || got != chunk) return ret < 0 ? ret : -EIO;
+        ret = raw_io(cred, fs, dst, 1, off, buf, chunk, &done);
+        if (ret < 0 || done != chunk) return ret < 0 ? ret : -EIO;
+        off += chunk;
+        if (g_lock_handle)
+            enc_renew(cred, fs, g_lock_handle);
+    }
+    return 0;
+}
+
+static int enc_verify_as(const void *cred, int32_t fs, uint64_t data_h, uint64_t oid_h)
+{
+    PINT_enc_header hdr;
+    unsigned char kek[OFS_ENC_KEK_LEN], oid[OFS_ENC_OID_LEN];
+    unsigned char *ct, *plain;
+    PINT_enc_ctx ctx;
+    uint64_t n, i, ondisk;
+    int ret = get_header(cred, fs, data_h, &hdr);
+    if (ret < 0) return ret;
+    if (ret == 0) return -EIO;
+    if (hdr.plaintext_size > OFS_ENC_MAX_PLAIN) return -EFBIG;
+    if (kek_for(hdr.kek_id, kek) != 0) return -EACCES;
+    memset(&ctx, 0, sizeof(ctx));
+    PINT_enc_oid_from_handle((uint32_t) fs, oid_h, oid);
+    if (PINT_enc_ctx_open(&ctx, oid, kek, &hdr) != OFS_ENC_OK) return -EACCES;
+    ondisk = (uint64_t) hdr.chunk_size + OFS_ENC_TAG_LEN;
+    ct = malloc((size_t) ondisk);
+    plain = malloc(hdr.chunk_size ? hdr.chunk_size : 1);
+    if (!ct || !plain) { free(ct); free(plain); PINT_enc_ctx_cleanse(&ctx); return -ENOMEM; }
+    n = PINT_enc_chunk_count(hdr.plaintext_size, hdr.chunk_size);
+    for (i = 0; i < n; i++) {
+        uint32_t pl = PINT_enc_chunk_plain_len(hdr.plaintext_size, hdr.chunk_size, i);
+        uint64_t got = 0;
+        ret = raw_io(cred, fs, data_h, 0, i * ondisk, ct, pl + OFS_ENC_TAG_LEN, &got);
+        if (ret < 0 || got != pl + OFS_ENC_TAG_LEN) {
+            free(ct); free(plain); PINT_enc_ctx_cleanse(&ctx);
+            return ret < 0 ? ret : -EIO;
+        }
+        if (PINT_enc_decrypt_chunk(&ctx, i, ct, pl + OFS_ENC_TAG_LEN, plain) != OFS_ENC_OK) {
+            free(ct); free(plain); PINT_enc_ctx_cleanse(&ctx); return -EIO;
+        }
+    }
+    free(ct); free(plain); PINT_enc_ctx_cleanse(&ctx);
+    return 0;
+}
+
 static int enc_publish(const void *cred, int32_t fs, uint64_t h, uint64_t stage)
 {
     PINT_enc_header hdr;
     char hbuf[OFS_ENC_HDR_MAX];
-    uint64_t disk, got = 0, done = 0;
-    unsigned char *ct = NULL;
-    int ret;
-    ret = get_header(cred, fs, stage, &hdr);
+    uint64_t disk;
+    int ret = get_header(cred, fs, stage, &hdr);
     if (ret != 1) return ret < 0 ? ret : -EIO;
     disk = PINT_enc_disk_size(hdr.plaintext_size, hdr.chunk_size);
     if (disk) {
-        ct = malloc((size_t) disk);
-        if (!ct) return -ENOMEM;
-        ret = raw_io(cred, fs, stage, 0, 0, ct, disk, &got);
-        if (ret < 0 || got != disk) { free(ct); return ret < 0 ? ret : -EIO; }
-        ret = raw_io(cred, fs, h, 1, 0, ct, disk, &done);
-        free(ct);
-        if (ret < 0 || done != disk) return ret < 0 ? ret : -EIO;
+        ret = copy_object(cred, fs, stage, h, disk);
+        if (ret < 0) return ret;
     }
     if (fault_now("after-copy")) return -EIO;
     if (PINT_enc_header_encode(&hdr, hbuf, sizeof(hbuf), NULL) != OFS_ENC_OK) return -EIO;
@@ -922,80 +1047,77 @@ static int enc_publish(const void *cred, int32_t fs, uint64_t h, uint64_t stage)
     return 0;
 }
 
-/* Staging ciphertext is bound to the original handle, not the staging handle. */
-static int enc_verify_as(const void *cred, int32_t fs, uint64_t data_h, uint64_t oid_h)
+static void enc_drop_named(const void *cred, int32_t fs, uint64_t parent, const char *name)
 {
-    PINT_enc_header hdr;
-    unsigned char kek[OFS_ENC_KEK_LEN], oid[OFS_ENC_OID_LEN];
-    PINT_enc_ctx ctx;
-    uint64_t n, i, disk, got = 0;
-    unsigned char *ct, *plain;
-    int ret = get_header(cred, fs, data_h, &hdr);
-    if (ret < 0) return ret;
-    if (ret == 0) return -EIO;
-    if (kek_for(hdr.kek_id, kek) != 0) return -EACCES;
-    memset(&ctx, 0, sizeof(ctx));
-    PINT_enc_oid_from_handle((uint32_t) fs, oid_h, oid);
-    if (PINT_enc_ctx_open(&ctx, oid, kek, &hdr) != OFS_ENC_OK) return -EACCES;
-    disk = PINT_enc_disk_size(hdr.plaintext_size, hdr.chunk_size);
-    if (disk == 0) { PINT_enc_ctx_cleanse(&ctx); return 0; }
-    ct = malloc((size_t) disk);
-    plain = malloc(hdr.chunk_size);
-    if (!ct || !plain) { free(ct); free(plain); PINT_enc_ctx_cleanse(&ctx); return -ENOMEM; }
-    ret = raw_io(cred, fs, data_h, 0, 0, ct, disk, &got);
-    if (ret < 0 || got != disk) {
-        free(ct); free(plain); PINT_enc_ctx_cleanse(&ctx);
-        return ret < 0 ? ret : -EIO;
-    }
-    n = PINT_enc_chunk_count(hdr.plaintext_size, hdr.chunk_size);
-    for (i = 0; i < n; i++) {
-        uint32_t pl = PINT_enc_chunk_plain_len(hdr.plaintext_size, hdr.chunk_size, i);
-        if (PINT_enc_decrypt_chunk(&ctx, i, ct + i * (hdr.chunk_size + OFS_ENC_TAG_LEN),
-                                   pl + OFS_ENC_TAG_LEN, plain) != OFS_ENC_OK) {
-            free(ct); free(plain); PINT_enc_ctx_cleanse(&ctx); return -EIO;
-        }
-    }
-    free(ct);
-    free(plain);
-    PINT_enc_ctx_cleanse(&ctx);
-    return 0;
+    if (!parent || !name || !name[0]) return;
+    PVFS_sys_remove((char *) name, mkref(fs, parent), (const PVFS_credential *) cred, NULL);
 }
 
-static void enc_drop_stage(const void *cred, int32_t fs, uint64_t parent, uint64_t h);
-
-static int enc_recover(const void *cred, int32_t fs, uint64_t h)
+static int enc_recover_locked(const void *cred, int32_t fs, uint64_t h)
 {
-    char val[32];
-    int n = xattr_text(cred, fs, h, OFS_ENC_STAGE_XATTR, val, sizeof(val));
-    uint64_t stage;
-    int ret;
+    char marker[256], live[OFS_ENC_HDR_MAX + 2], dig[65];
+    unsigned long long stage = 0, parent = 0;
+    char oldd[65], newd[65], sname[80];
+    int n = xattr_text(cred, fs, h, OFS_ENC_STAGE_XATTR, marker, sizeof(marker));
+    int lh, ret;
     if (n < 0) return n;
     if (n == 0) return 0;
-    stage = strtoull(val, NULL, 10);
+    if (sscanf(marker, "v1 %llu %llu %64s %64s %79s", &stage, &parent, oldd, newd, sname) != 5)
+        return -EIO;
+    lh = live_header_text(cred, fs, h, live, sizeof(live));
+    if (lh < 0) return lh;
+    header_digest(lh == 1 ? live : "", dig);
+    if (strcmp(dig, newd) == 0) {
+        ret = enc_verify_as(cred, fs, h, h);
+        if (ret == 0) {
+            del_xattr(cred, fs, h, OFS_ENC_STAGE_XATTR);
+            enc_drop_named(cred, fs, parent, sname);
+            return 0;
+        }
+        if (ret == -EACCES || ret == -EAGAIN || ret == -EBUSY) return ret;
+    } else if (strcmp(dig, oldd) != 0) {
+        del_xattr(cred, fs, h, OFS_ENC_STAGE_XATTR);
+        enc_drop_named(cred, fs, parent, sname);
+        return 0;
+    }
     if (!stage) return -EIO;
-    /* A missing key or a transient read error must not rewrite or delete the name. */
-    ret = enc_verify_as(cred, fs, stage, h);
-    if (ret < 0) return ret;
-    ret = enc_publish(cred, fs, h, stage);
-    if (ret == 0) enc_drop_stage(cred, fs, parent_of(h), h);
+    ret = enc_verify_as(cred, fs, (uint64_t) stage, h);
+    if (ret == -EACCES || (ret < 0 && ret != -EIO)) return ret;
+    if (ret < 0) {
+        int live_ok;
+        if (lh != 1) return ret;
+        live_ok = enc_verify_as(cred, fs, h, h);
+        if (live_ok == 0) {
+            del_xattr(cred, fs, h, OFS_ENC_STAGE_XATTR);
+            return 0;
+        }
+        return live_ok < 0 ? live_ok : ret;
+    }
+    ret = enc_publish(cred, fs, h, (uint64_t) stage);
+    if (ret == 0) enc_drop_named(cred, fs, parent, sname);
     return ret;
 }
 
-static void enc_drop_stage(const void *cred, int32_t fs, uint64_t parent, uint64_t h)
+static int enc_recover(const void *cred, int32_t fs, uint64_t h)
 {
-    char stage_name[64];
-    if (!parent) return;
-    snprintf(stage_name, sizeof(stage_name), ".ofs-enc-stg-%llu", (unsigned long long) h);
-    PVFS_sys_remove(stage_name, mkref(fs, parent), (const PVFS_credential *) cred, NULL);
+    char marker[256];
+    int n = xattr_text(cred, fs, h, OFS_ENC_STAGE_XATTR, marker, sizeof(marker));
+    int ret;
+    if (n < 0) return n;
+    if (n == 0) return 0;
+    ret = enc_lock(cred, fs, h);
+    if (ret < 0) return ret;
+    ret = enc_recover_locked(cred, fs, h);
+    enc_unlock(cred, fs, h);
+    return ret;
 }
 
 static int ofs_rewrite(const void *cred, int32_t fs, uint64_t parent, uint64_t h,
                        const unsigned char *plain, uint64_t len)
 {
     PINT_enc_policy pol;
-    PINT_enc_header old;
-    int haspol, hasold;
-    int encrypt = 0;
+    PINT_enc_header old, hdr;
+    int haspol, hasold, encrypt = 0;
     char kek_id[OFS_ENC_KEK_ID_MAX + 1];
     uint32_t cs = PINT_ENC_DEFAULT_CHUNK_SIZE;
     unsigned char kek[OFS_ENC_KEK_LEN];
@@ -1018,8 +1140,7 @@ static int ofs_rewrite(const void *cred, int32_t fs, uint64_t parent, uint64_t h
     if (!encrypt) {
         uint64_t done = 0;
         int ret;
-        /* A headerless object in a policy directory must not be written as plaintext. */
-        if (haspol == 1) return -EACCES;
+        if (!parent) return -EIO;
         ret = PVFS_sys_truncate(mkref(fs, h), 0, (const PVFS_credential *) cred, NULL);
         if (ret < 0) return to_errno(ret);
         if (len == 0) return 0;
@@ -1029,31 +1150,48 @@ static int ofs_rewrite(const void *cred, int32_t fs, uint64_t parent, uint64_t h
     }
     if (kek_for(kek_id, kek) != 0) return -EACCES;
     if (!parent) return -EIO;
-    {
+    if (len == 0 && hasold == 0) {
         unsigned char oid[OFS_ENC_OID_LEN];
         PINT_enc_ctx ctx;
-        PINT_enc_header hdr;
-        char hbuf[OFS_ENC_HDR_MAX], stage_name[64], stage_s[32];
-        uint64_t n, i, disk, done = 0, stage = 0;
-        unsigned char *ct;
+        char hbuf[OFS_ENC_HDR_MAX];
+        int sr;
+        memset(&ctx, 0, sizeof(ctx));
+        PINT_enc_oid_from_handle((uint32_t) fs, h, oid);
+        if (PINT_enc_ctx_create(&ctx, oid, 0, cs, kek, kek_id, &hdr) != OFS_ENC_OK) return -EIO;
+        if (PINT_enc_header_encode(&hdr, hbuf, sizeof(hbuf), NULL) != OFS_ENC_OK) {
+            PINT_enc_ctx_cleanse(&ctx);
+            return -EIO;
+        }
+        sr = set_xattr(cred, fs, h, OFS_ENC_XATTR_NAME, hbuf);
+        PINT_enc_ctx_cleanse(&ctx);
+        return sr < 0 ? to_errno(sr) : 0;
+    }
+    {
+        unsigned char oid[OFS_ENC_OID_LEN], rnd[8];
+        PINT_enc_ctx ctx;
+        char hbuf[OFS_ENC_HDR_MAX], oldbuf[OFS_ENC_HDR_MAX + 2];
+        char stage_name[80], marker[256], oldd[65], newd[65];
+        uint64_t n, i, disk, stage = 0;
+        unsigned char *ct = NULL;
+        uint32_t uid = 0, gid = 0;
         int ret;
         PVFS_sysresp_create resp;
 
         ret = enc_lock(cred, fs, h);
         if (ret < 0) return ret;
-        ret = enc_recover(cred, fs, h);
+        ret = enc_recover_locked(cred, fs, h);
         if (ret < 0) { enc_unlock(cred, fs, h); return ret; }
-        enc_drop_stage(cred, fs, parent, h);
 
         memset(&ctx, 0, sizeof(ctx));
         PINT_enc_oid_from_handle((uint32_t) fs, h, oid);
         if (PINT_enc_ctx_create(&ctx, oid, len, cs, kek, kek_id, &hdr) != OFS_ENC_OK) {
-            enc_unlock(cred, fs, h);
-            return -EIO;
+            enc_unlock(cred, fs, h); return -EIO;
         }
         disk = PINT_enc_disk_size(len, cs);
-        ct = disk ? malloc((size_t) disk) : NULL;
-        if (disk && !ct) { PINT_enc_ctx_cleanse(&ctx); enc_unlock(cred, fs, h); return -ENOMEM; }
+        if (disk) {
+            ct = malloc((size_t) disk);
+            if (!ct) { PINT_enc_ctx_cleanse(&ctx); enc_unlock(cred, fs, h); return -ENOMEM; }
+        }
         n = PINT_enc_chunk_count(len, cs);
         for (i = 0; i < n; i++) {
             uint32_t pl = PINT_enc_chunk_plain_len(len, cs, i);
@@ -1062,76 +1200,86 @@ static int ofs_rewrite(const void *cred, int32_t fs, uint64_t parent, uint64_t h
                 free(ct); PINT_enc_ctx_cleanse(&ctx); enc_unlock(cred, fs, h); return -EIO;
             }
         }
-        snprintf(stage_name, sizeof(stage_name), ".ofs-enc-stg-%llu", (unsigned long long) h);
+        if (RAND_bytes(rnd, sizeof(rnd)) != 1) {
+            free(ct); PINT_enc_ctx_cleanse(&ctx); enc_unlock(cred, fs, h); return -EIO;
+        }
+        snprintf(stage_name, sizeof(stage_name), ".ofs-enc-stg-%llu-%02x%02x%02x%02x",
+                 (unsigned long long) h, rnd[0], rnd[1], rnd[2], rnd[3]);
+        ofs_cred_ids(cred, &uid, &gid);
+        if (uid == 0 || uid == PVFS_UID_MAX) uid = 1;
+        if (gid == 0 || gid == PVFS_GID_MAX) gid = 1;
         memset(&resp, 0, sizeof(resp));
-        ret = PVFS_sys_create(stage_name, mkref(fs, parent), mkattr(1, 1, 0600),
+        ret = PVFS_sys_create(stage_name, mkref(fs, parent), mkattr(uid, gid, 0600),
                               (const PVFS_credential *) cred, NULL, &resp, NULL, NULL);
         if (ret < 0) {
-            /* Name may already exist from a crashed rewrite. Reuse it. */
-            PVFS_sysresp_lookup lr;
-            memset(&lr, 0, sizeof(lr));
-            ret = PVFS_sys_ref_lookup(fs, stage_name, mkref(fs, parent),
-                                      (const PVFS_credential *) cred, &lr,
-                                      PVFS2_LOOKUP_LINK_NO_FOLLOW, NULL);
-            if (ret < 0) { free(ct); PINT_enc_ctx_cleanse(&ctx); enc_unlock(cred, fs, h); return to_errno(ret); }
-            stage = lr.ref.handle;
-            PVFS_sys_truncate(mkref(fs, stage), 0, (const PVFS_credential *) cred, NULL);
-        } else {
-            stage = resp.ref.handle;
+            free(ct); PINT_enc_ctx_cleanse(&ctx); enc_unlock(cred, fs, h); return to_errno(ret);
         }
+        stage = resp.ref.handle;
         if (disk) {
+            uint64_t done = 0;
             ret = raw_io(cred, fs, stage, 1, 0, ct, disk, &done);
-            free(ct);
-            if (ret < 0 || done != disk) { PINT_enc_ctx_cleanse(&ctx); enc_unlock(cred, fs, h); return ret < 0 ? ret : -EIO; }
-        } else {
-            free(ct);
+            free(ct); ct = NULL;
+            if (ret < 0 || done != disk) {
+                PINT_enc_ctx_cleanse(&ctx);
+                enc_drop_named(cred, fs, parent, stage_name);
+                enc_unlock(cred, fs, h);
+                return ret < 0 ? ret : -EIO;
+            }
         }
         if (PINT_enc_header_encode(&hdr, hbuf, sizeof(hbuf), NULL) != OFS_ENC_OK) {
-            PINT_enc_ctx_cleanse(&ctx); enc_unlock(cred, fs, h); return -EIO;
+            PINT_enc_ctx_cleanse(&ctx); enc_drop_named(cred, fs, parent, stage_name);
+            enc_unlock(cred, fs, h); return -EIO;
         }
-        ret = set_xattr(cred, fs, stage, OFS_ENC_XATTR_NAME, hbuf);
         PINT_enc_ctx_cleanse(&ctx);
+        ret = set_xattr(cred, fs, stage, OFS_ENC_XATTR_NAME, hbuf);
         if (ret < 0) {
-            enc_drop_stage(cred, fs, parent, h);
-            enc_unlock(cred, fs, h);
-            return to_errno(ret);
+            enc_drop_named(cred, fs, parent, stage_name);
+            enc_unlock(cred, fs, h); return to_errno(ret);
         }
         ret = enc_verify_as(cred, fs, stage, h);
         if (ret < 0) {
-            enc_drop_stage(cred, fs, parent, h);
-            enc_unlock(cred, fs, h);
-            return ret;
+            enc_drop_named(cred, fs, parent, stage_name);
+            enc_unlock(cred, fs, h); return ret;
         }
         if (fault_now("after-stage")) {
-            /* Original name, header, and bytes are unchanged. */
-            enc_drop_stage(cred, fs, parent, h);
-            enc_unlock(cred, fs, h);
-            return -EIO;
+            enc_drop_named(cred, fs, parent, stage_name);
+            enc_unlock(cred, fs, h); return -EIO;
         }
-        snprintf(stage_s, sizeof(stage_s), "%llu", (unsigned long long) stage);
-        ret = set_xattr(cred, fs, h, OFS_ENC_STAGE_XATTR, stage_s);
+        if (live_header_text(cred, fs, h, oldbuf, sizeof(oldbuf)) == 1)
+            header_digest(oldbuf, oldd);
+        else
+            header_digest("", oldd);
+        header_digest(hbuf, newd);
+        snprintf(marker, sizeof(marker), "v1 %llu %llu %s %s %s",
+                 (unsigned long long) stage, (unsigned long long) parent, oldd, newd, stage_name);
+        ret = set_xattr(cred, fs, h, OFS_ENC_STAGE_XATTR, marker);
         if (ret < 0) {
-            enc_drop_stage(cred, fs, parent, h);
-            enc_unlock(cred, fs, h);
-            return to_errno(ret);
+            enc_drop_named(cred, fs, parent, stage_name);
+            enc_unlock(cred, fs, h); return to_errno(ret);
         }
         ret = enc_publish(cred, fs, h, stage);
-        if (ret == 0) enc_drop_stage(cred, fs, parent, h);
+        if (ret == 0) enc_drop_named(cred, fs, parent, stage_name);
         enc_unlock(cred, fs, h);
         return ret;
     }
 }
 
 #define DIRTY_SLOTS 64
+#define DIRTY_BUDGET (512ull * 1024ull * 1024ull)
+struct dirty_range { uint64_t off, len; unsigned char *bytes; struct dirty_range *next; };
 struct dirty_file {
     int used;
     int32_t fs;
     uint64_t h;
     unsigned char *plain;
     uint64_t len;
+    char base[65];
+    struct dirty_range *ranges;
     time_t touched;
 };
 static struct dirty_file g_dirty[DIRTY_SLOTS];
+static uint64_t g_dirty_bytes;
+
 static struct dirty_file *dirty_find(int32_t fs, uint64_t h)
 {
     int i;
@@ -1139,6 +1287,18 @@ static struct dirty_file *dirty_find(int32_t fs, uint64_t h)
         if (g_dirty[i].used && g_dirty[i].fs == fs && g_dirty[i].h == h)
             return &g_dirty[i];
     return NULL;
+}
+
+static void dirty_free_ranges(struct dirty_file *d)
+{
+    struct dirty_range *r = d->ranges;
+    while (r) {
+        struct dirty_range *n = r->next;
+        free(r->bytes);
+        free(r);
+        r = n;
+    }
+    d->ranges = NULL;
 }
 
 static int dirty_size(int32_t fs, uint64_t h, uint64_t *out)
@@ -1154,10 +1314,43 @@ static int dirty_size(int32_t fs, uint64_t h, uint64_t *out)
 
 static int dirty_flush_locked(const void *cred, struct dirty_file *d)
 {
-    int ret;
+    char live[OFS_ENC_HDR_MAX + 2], dig[65];
+    int ret, lh;
     if (!d || !d->used) return 0;
+    ret = enc_lock(cred, d->fs, d->h);
+    if (ret < 0) return ret;
+    ret = enc_recover_locked(cred, d->fs, d->h);
+    if (ret < 0) { enc_unlock(cred, d->fs, d->h); return ret; }
+    lh = live_header_text(cred, d->fs, d->h, live, sizeof(live));
+    header_digest(lh == 1 ? live : "", dig);
+    if (d->base[0] && strcmp(dig, d->base) != 0) {
+        unsigned char *fresh = NULL;
+        uint64_t flen = 0;
+        struct dirty_range *r;
+        enc_unlock(cred, d->fs, d->h);
+        ret = load_plain(cred, d->fs, d->h, &fresh, &flen);
+        if (ret < 0) return ret;
+        for (r = d->ranges; r; r = r->next) {
+            if (r->off + r->len > OFS_ENC_MAX_PLAIN) { free(fresh); return -EFBIG; }
+            if (r->off + r->len > flen) {
+                unsigned char *nb = realloc(fresh, (size_t) (r->off + r->len));
+                if (!nb) { free(fresh); return -ENOMEM; }
+                memset(nb + flen, 0, (size_t) (r->off + r->len - flen));
+                fresh = nb;
+                flen = r->off + r->len;
+            }
+            memcpy(fresh + r->off, r->bytes, (size_t) r->len);
+        }
+        free(d->plain);
+        d->plain = fresh;
+        d->len = flen;
+    } else {
+        enc_unlock(cred, d->fs, d->h);
+    }
     ret = ofs_rewrite(cred, d->fs, parent_of(d->h), d->h, d->plain, d->len);
     if (ret == 0) {
+        if (g_dirty_bytes >= d->len) g_dirty_bytes -= d->len;
+        dirty_free_ranges(d);
         free(d->plain);
         memset(d, 0, sizeof(*d));
     }
@@ -1190,11 +1383,26 @@ int ofs_commit(const void *cred, int32_t fs, uint64_t h)
     return ret;
 }
 
+void ofs_drop_dirty(int32_t fs, uint64_t h)
+{
+    struct dirty_file *d;
+    pthread_mutex_lock(&g_dirty_lock);
+    d = dirty_find(fs, h);
+    if (d) {
+        if (g_dirty_bytes >= d->len) g_dirty_bytes -= d->len;
+        dirty_free_ranges(d);
+        free(d->plain);
+        memset(d, 0, sizeof(*d));
+    }
+    pthread_mutex_unlock(&g_dirty_lock);
+}
+
 static int ofs_read_plain(const void *cred, int32_t fs, uint64_t h, uint64_t offset,
                           void *buf, uint64_t len, uint64_t *done)
 {
     PINT_enc_header hdr;
-    int r;
+    char before[OFS_ENC_HDR_MAX + 2], after[OFS_ENC_HDR_MAX + 2];
+    int r, attempt;
     dirty_flush_stale(cred);
     pthread_mutex_lock(&g_dirty_lock);
     {
@@ -1214,80 +1422,99 @@ static int ofs_read_plain(const void *cred, int32_t fs, uint64_t h, uint64_t off
 
     r = enc_recover(cred, fs, h);
     if (r < 0) return r;
-    r = get_header(cred, fs, h, &hdr);
-    if (r < 0) return r;
-    if (r == 0) {
-        PINT_enc_policy pol;
-        int hp = policy_for_handle(cred, fs, 0, h, &pol);
-        if (hp == 1) return -EACCES;
-        return raw_io(cred, fs, h, 0, offset, buf, len, done);
-    }
-    {
-        unsigned char kek[OFS_ENC_KEK_LEN], oid[OFS_ENC_OID_LEN];
-        PINT_enc_ctx ctx;
-        uint64_t first, nchunks, disk_off, disk_len, got = 0, i, copied = 0;
-        unsigned char *ct, *chunk;
-        int ret;
-        if (offset >= hdr.plaintext_size) { *done = 0; return 0; }
-        if (offset + len > hdr.plaintext_size) len = hdr.plaintext_size - offset;
-        if (PINT_enc_range(hdr.plaintext_size, hdr.chunk_size, offset, len,
-                           &first, &nchunks, &disk_off, &disk_len) != OFS_ENC_OK)
-            return -EIO;
-        if (kek_for(hdr.kek_id, kek) != 0) return -EACCES;
-        memset(&ctx, 0, sizeof(ctx));
-        PINT_enc_oid_from_handle((uint32_t) fs, h, oid);
-        if (PINT_enc_ctx_open(&ctx, oid, kek, &hdr) != OFS_ENC_OK) return -EACCES;
-        ct = malloc((size_t) disk_len);
-        chunk = malloc(hdr.chunk_size);
-        if (!ct || !chunk) { free(ct); free(chunk); PINT_enc_ctx_cleanse(&ctx); return -ENOMEM; }
-        ret = raw_io(cred, fs, h, 0, disk_off, ct, disk_len, &got);
-        if (ret < 0 || got != disk_len) {
-            free(ct); free(chunk); PINT_enc_ctx_cleanse(&ctx);
-            return ret < 0 ? ret : -EIO;
+    for (attempt = 0; attempt < 3; attempt++) {
+        int hb = live_header_text(cred, fs, h, before, sizeof(before));
+        int ha;
+        if (hb < 0) return hb;
+        r = get_header(cred, fs, h, &hdr);
+        if (r < 0) return r;
+        if (r == 0) {
+            PINT_enc_policy pol;
+            int hp;
+            if (!parent_of(h)) return -EACCES;
+            hp = policy_for_handle(cred, fs, 0, h, &pol);
+            if (hp < 0) return hp;
+            if (hp == 1) return -EACCES;
+            return raw_io(cred, fs, h, 0, offset, buf, len, done);
         }
-        for (i = 0; i < nchunks; i++) {
-            uint64_t idx = first + i;
-            uint32_t pl = PINT_enc_chunk_plain_len(hdr.plaintext_size, hdr.chunk_size, idx);
-            uint64_t chunk_off = idx * hdr.chunk_size;
-            uint64_t start, end, take;
-            if (PINT_enc_decrypt_chunk(&ctx, idx, ct + i * (hdr.chunk_size + OFS_ENC_TAG_LEN),
-                                       pl + OFS_ENC_TAG_LEN, chunk) != OFS_ENC_OK) {
-                free(ct); free(chunk); PINT_enc_ctx_cleanse(&ctx); return -EIO;
+        {
+            unsigned char kek[OFS_ENC_KEK_LEN], oid[OFS_ENC_OID_LEN];
+            PINT_enc_ctx ctx;
+            uint64_t first, nchunks, disk_off, disk_len, got = 0, i, copied = 0;
+            unsigned char *ct, *chunk;
+            int ret;
+            uint64_t want = len;
+            if (hdr.plaintext_size > OFS_ENC_MAX_PLAIN) return -EFBIG;
+            if (offset >= hdr.plaintext_size) { *done = 0; return 0; }
+            if (offset + want > hdr.plaintext_size) want = hdr.plaintext_size - offset;
+            if (PINT_enc_range(hdr.plaintext_size, hdr.chunk_size, offset, want,
+                               &first, &nchunks, &disk_off, &disk_len) != OFS_ENC_OK)
+                return -EIO;
+            if (kek_for(hdr.kek_id, kek) != 0) return -EACCES;
+            memset(&ctx, 0, sizeof(ctx));
+            PINT_enc_oid_from_handle((uint32_t) fs, h, oid);
+            if (PINT_enc_ctx_open(&ctx, oid, kek, &hdr) != OFS_ENC_OK) return -EACCES;
+            ct = malloc((size_t) disk_len);
+            chunk = malloc(hdr.chunk_size);
+            if (!ct || !chunk) { free(ct); free(chunk); PINT_enc_ctx_cleanse(&ctx); return -ENOMEM; }
+            ret = raw_io(cred, fs, h, 0, disk_off, ct, disk_len, &got);
+            if (ret < 0 || got != disk_len) {
+                free(ct); free(chunk); PINT_enc_ctx_cleanse(&ctx);
+                return ret < 0 ? ret : -EIO;
             }
-            start = offset > chunk_off ? offset - chunk_off : 0;
-            end = (offset + len) < (chunk_off + pl) ? (offset + len - chunk_off) : pl;
-            take = end - start;
-            memcpy((char *) buf + copied, chunk + start, (size_t) take);
-            copied += take;
+            for (i = 0; i < nchunks; i++) {
+                uint64_t idx = first + i;
+                uint32_t pl = PINT_enc_chunk_plain_len(hdr.plaintext_size, hdr.chunk_size, idx);
+                uint64_t chunk_off = idx * hdr.chunk_size;
+                uint64_t start, end, take;
+                if (PINT_enc_decrypt_chunk(&ctx, idx, ct + i * (hdr.chunk_size + OFS_ENC_TAG_LEN),
+                                           pl + OFS_ENC_TAG_LEN, chunk) != OFS_ENC_OK) {
+                    free(ct); free(chunk); PINT_enc_ctx_cleanse(&ctx); return -EIO;
+                }
+                start = offset > chunk_off ? offset - chunk_off : 0;
+                end = (offset + want) < (chunk_off + pl) ? (offset + want - chunk_off) : pl;
+                take = end - start;
+                memcpy((char *) buf + copied, chunk + start, (size_t) take);
+                copied += take;
+            }
+            free(ct); free(chunk); PINT_enc_ctx_cleanse(&ctx);
+            ha = live_header_text(cred, fs, h, after, sizeof(after));
+            if (ha == 1 && hb == 1 && strcmp(before, after) == 0) {
+                *done = copied;
+                return 0;
+            }
         }
-        free(ct);
-        free(chunk);
-        PINT_enc_ctx_cleanse(&ctx);
-        *done = copied;
-        return 0;
     }
+    return -EAGAIN;
 }
 
 static int ofs_write_plain(const void *cred, int32_t fs, uint64_t h, uint64_t offset,
                            const void *buf, uint64_t len, uint64_t *done)
 {
     PINT_enc_header hdr;
+    char live[OFS_ENC_HDR_MAX + 2];
     int has;
-    dirty_flush_stale(cred);
+    int rec = enc_recover(cred, fs, h);
+    if (rec < 0) return rec;
     has = get_header(cred, fs, h, &hdr);
     if (has < 0) return has;
     if (has == 0) {
         PINT_enc_policy pol;
-        int hp = policy_for_handle(cred, fs, 0, h, &pol);
+        int hp;
+        if (!parent_of(h)) return -EACCES;
+        hp = policy_for_handle(cred, fs, 0, h, &pol);
+        if (hp < 0) return hp;
         if (hp == 1) return -EACCES;
-        /* Plaintext objects are written in place. */
         return raw_io(cred, fs, h, 1, offset, (void *) buf, len, done);
     }
+    if (hdr.plaintext_size > OFS_ENC_MAX_PLAIN) return -EFBIG;
+    if (offset + len < offset || offset + len > OFS_ENC_MAX_PLAIN) return -EFBIG;
     {
         unsigned char *plain = NULL;
         uint64_t cur = 0, need;
         int ret, i;
         struct dirty_file *d;
+        struct dirty_range *rg;
         pthread_mutex_lock(&g_dirty_lock);
         d = dirty_find(fs, h);
         if (d) {
@@ -1295,6 +1522,7 @@ static int ofs_write_plain(const void *cred, int32_t fs, uint64_t h, uint64_t of
             cur = d->len;
             d->plain = NULL;
             d->used = 0;
+            if (g_dirty_bytes >= cur) g_dirty_bytes -= cur;
         }
         pthread_mutex_unlock(&g_dirty_lock);
         if (!plain) {
@@ -1302,24 +1530,45 @@ static int ofs_write_plain(const void *cred, int32_t fs, uint64_t h, uint64_t of
             if (ret < 0) return ret;
         }
         need = offset + len;
-        if (need < offset || need > OFS_ENC_MAX_PLAIN) { free(plain); return need > OFS_ENC_MAX_PLAIN ? -EFBIG : -EINVAL; }
         if (need > cur) {
-            unsigned char *nbuf = realloc(plain, (size_t) need);
+            unsigned char *nbuf = realloc(plain ? plain : malloc(1), (size_t) need);
             if (!nbuf) { free(plain); return -ENOMEM; }
             memset(nbuf + cur, 0, (size_t) (need - cur));
             plain = nbuf;
             cur = need;
         }
         memcpy(plain + offset, buf, (size_t) len);
+        rg = calloc(1, sizeof(*rg));
+        if (!rg) { free(plain); return -ENOMEM; }
+        rg->off = offset;
+        rg->len = len;
+        rg->bytes = malloc(len ? (size_t) len : 1);
+        if (!rg->bytes) { free(rg); free(plain); return -ENOMEM; }
+        memcpy(rg->bytes, buf, (size_t) len);
+
         pthread_mutex_lock(&g_dirty_lock);
-        d = NULL;
-        for (i = 0; i < DIRTY_SLOTS; i++) {
-            if (!g_dirty[i].used) { d = &g_dirty[i]; break; }
+        while (g_dirty_bytes + cur > DIRTY_BUDGET) {
+            int flushed = 0;
+            for (i = 0; i < DIRTY_SLOTS; i++) {
+                if (g_dirty[i].used) {
+                    ret = dirty_flush_locked(cred, &g_dirty[i]);
+                    flushed = 1;
+                    if (ret < 0) {
+                        pthread_mutex_unlock(&g_dirty_lock);
+                        free(rg->bytes); free(rg); free(plain);
+                        return ret;
+                    }
+                    break;
+                }
+            }
+            if (!flushed) break;
         }
+        d = NULL;
+        for (i = 0; i < DIRTY_SLOTS; i++) if (!g_dirty[i].used) { d = &g_dirty[i]; break; }
         if (!d) {
             pthread_mutex_unlock(&g_dirty_lock);
             ret = ofs_rewrite(cred, fs, parent_of(h), h, plain, cur);
-            free(plain);
+            free(rg->bytes); free(rg); free(plain);
             if (ret < 0) return ret;
             *done = len;
             return 0;
@@ -1330,6 +1579,13 @@ static int ofs_write_plain(const void *cred, int32_t fs, uint64_t h, uint64_t of
         d->plain = plain;
         d->len = cur;
         d->touched = time(NULL);
+        rg->next = d->ranges;
+        d->ranges = rg;
+        if (live_header_text(cred, fs, h, live, sizeof(live)) == 1)
+            header_digest(live, d->base);
+        else
+            header_digest("", d->base);
+        g_dirty_bytes += cur;
         pthread_mutex_unlock(&g_dirty_lock);
         *done = len;
         return 0;

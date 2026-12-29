@@ -41,6 +41,10 @@ fn main() {
     if no_sec {
         b.define("OFS_FFI_NO_SECURITY", None);
     }
+    println!("cargo:rerun-if-env-changed=OFS_ENC_FAULTS");
+    if env::var("OFS_ENC_FAULTS").map(|v| v == "1").unwrap_or(false) {
+        b.define("OFS_ENC_FAULTS", None);
+    }
     b.compile("ofs_nfs_ffi");
 
     let lib = prefix.join("lib");

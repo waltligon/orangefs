@@ -84,6 +84,13 @@ export PVFS2TAB_FILE OFS_CLIENT_KEY OFS_ISSUER_HOST
 echo "== live mount_nfs, POSIX, and mixed encryption"
 bash "$HERE/macos-live.sh"
 
+echo "== encrypted fault, recovery, and two-bridge checks"
+(
+    cd "$ROOT/macos-client/ofs-mac-nfs"
+    OFS_ENC_FAULTS=1 OFS_PREFIX="$PREFIX" OFS_SRC="$ROOT" cargo build --release --features orangefs
+)
+OFS_MAC_BIN="$ROOT/macos-client/ofs-mac-nfs/target/release/ofs-mac-nfs" bash "$HERE/enc-recovery.sh"
+
 echo "== security modes, signing algorithms, and mixed encryption through mount_nfs"
 export OFS_PREFIX="$PREFIX"
 export OFS_LDAP_PREFIX="$LDAP"

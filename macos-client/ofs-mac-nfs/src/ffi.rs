@@ -63,6 +63,7 @@ extern "C" {
     fn ofs_setattr(cred: *const c_void, fs: i32, h: u64, mask: u32, mode: u32, uid: u32, gid: u32, atime: u64, mtime: u64) -> c_int;
     fn ofs_truncate(cred: *const c_void, fs: i32, h: u64, size: u64) -> c_int;
     fn ofs_commit(cred: *const c_void, fs: i32, h: u64) -> c_int;
+    fn ofs_set_parent(parent: u64);
     fn ofs_symlink(cred: *const c_void, fs: i32, parent: u64, name: *const c_char, target: *const c_char, uid: u32, gid: u32, out: *mut u64) -> c_int;
     fn ofs_readlink(cred: *const c_void, fs: i32, h: u64, buf: *mut c_char, buflen: usize) -> c_int;
     fn ofs_statfs(cred: *const c_void, fs: i32, total: *mut u64, avail: *mut u64) -> c_int;
@@ -186,9 +187,12 @@ pub fn lookup_root(c: &Cred, fs: i32) -> R<u64> {
     Ok(h)
 }
 
-pub fn stat(c: &Cred, fs: i32, h: u64) -> R<OfsStat> {
+pub fn stat(c: &Cred, fs: i32, h: u64, parent: u64) -> R<OfsStat> {
     let mut st = OfsStat::default();
-    chk(with_lib(|| unsafe { ofs_stat(c.p(), fs, h, 1, &mut st) }))?;
+    chk(with_lib(|| unsafe {
+        ofs_set_parent(parent);
+        ofs_stat(c.p(), fs, h, 1, &mut st)
+    }))?;
     Ok(st)
 }
 
@@ -244,12 +248,18 @@ pub fn setattr(c: &Cred, fs: i32, h: u64, mask: u32, mode: u32, uid: u32, gid: u
     chk(with_lib(|| unsafe { ofs_setattr(c.p(), fs, h, mask, mode, uid, gid, atime, mtime) }))
 }
 
-pub fn truncate(c: &Cred, fs: i32, h: u64, size: u64) -> R<()> {
-    chk(with_lib(|| unsafe { ofs_truncate(c.p(), fs, h, size) }))
+pub fn truncate(c: &Cred, fs: i32, h: u64, parent: u64, size: u64) -> R<()> {
+    chk(with_lib(|| unsafe {
+        ofs_set_parent(parent);
+        ofs_truncate(c.p(), fs, h, size)
+    }))
 }
 
-pub fn commit(c: &Cred, fs: i32, h: u64) -> R<()> {
-    chk(with_lib(|| unsafe { ofs_commit(c.p(), fs, h) }))
+pub fn commit(c: &Cred, fs: i32, h: u64, parent: u64) -> R<()> {
+    chk(with_lib(|| unsafe {
+        ofs_set_parent(parent);
+        ofs_commit(c.p(), fs, h)
+    }))
 }
 
 pub fn statfs(c: &Cred, fs: i32) -> R<(u64, u64)> {
@@ -280,9 +290,10 @@ pub fn masks() -> Masks {
 }
 
 /// One chunk of I/O. Returns bytes transferred.
-pub fn io(c: &Cred, fs: i32, h: u64, is_write: bool, offset: u64, buf: &mut [u8]) -> R<u64> {
+pub fn io(c: &Cred, fs: i32, h: u64, parent: u64, is_write: bool, offset: u64, buf: &mut [u8]) -> R<u64> {
     let mut done = 0u64;
     chk(with_lib(|| unsafe {
+        ofs_set_parent(parent);
         ofs_io(c.p(), fs, h, is_write as c_int, offset, buf.as_mut_ptr() as *mut c_void, buf.len() as u64, &mut done)
     }))?;
     Ok(done)

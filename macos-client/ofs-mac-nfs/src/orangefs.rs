@@ -188,7 +188,8 @@ impl OrangeFsBackend {
     async fn stat(&self, h: u64) -> FsResult<ffi::OfsStat> {
         let c = self.creds.get()?;
         let fs = self.fs;
-        self.pool.run(move || ffi::stat(&c, fs, h)).await.map_err(map_err)
+        let parent = self.parent_of(h);
+        self.pool.run(move || ffi::stat(&c, fs, h, parent)).await.map_err(map_err)
     }
 
     async fn lookup_child(&self, dir: u64, name: &str) -> FsResult<(u64, ffi::OfsStat)> {
@@ -205,6 +206,18 @@ impl OrangeFsBackend {
 impl FsBackend for OrangeFsBackend {
     fn describe(&self) -> String {
         format!("orangefs:{} (fs_id {})", self.label, self.fs)
+    }
+
+    fn fs_id(&self) -> i32 {
+        self.fs
+    }
+
+    fn note_parent(&self, obj: ObjId, parent: ObjId) {
+        self.remember(parent, obj);
+    }
+
+    fn parent_of(&self, obj: ObjId) -> ObjId {
+        self.parents.lock().unwrap().get(&obj).copied().unwrap_or(0)
     }
 
     async fn root(&self) -> FsResult<ObjId> {
@@ -245,7 +258,8 @@ impl FsBackend for OrangeFsBackend {
         let fs = self.fs;
         if let Some(size) = set.size {
             let c2 = c.clone();
-            self.pool.run(move || ffi::truncate(&c2, fs, id, size)).await.map_err(map_err)?;
+            let parent = self.parent_of(id);
+            self.pool.run(move || ffi::truncate(&c2, fs, id, parent, size)).await.map_err(map_err)?;
         }
         let m = ffi::masks();
         let mut mask = 0u32;
@@ -292,6 +306,7 @@ impl FsBackend for OrangeFsBackend {
         }
         let c = self.creds.get()?;
         let fs = self.fs;
+        let parent = self.parent_of(id);
         let count = count as usize;
         self.pool
             .run(move || -> FsResult<(Vec<u8>, bool)> {
@@ -299,7 +314,7 @@ impl FsBackend for OrangeFsBackend {
                 let mut got = 0usize;
                 while got < count {
                     let end = (got + CHUNK).min(count);
-                    let n = ffi::io(&c, fs, id, false, offset + got as u64, &mut out[got..end]).map_err(map_err)? as usize;
+                    let n = ffi::io(&c, fs, id, parent, false, offset + got as u64, &mut out[got..end]).map_err(map_err)? as usize;
                     if n == 0 {
                         break;
                     }
@@ -315,6 +330,7 @@ impl FsBackend for OrangeFsBackend {
     async fn write(&self, id: ObjId, offset: u64, data: &[u8]) -> FsResult<Attr> {
         let c = self.creds.get()?;
         let fs = self.fs;
+        let parent = self.parent_of(id);
         let data = data.to_vec();
         self.pool
             .run(move || -> FsResult<()> {
@@ -322,7 +338,7 @@ impl FsBackend for OrangeFsBackend {
                 while done < data.len() {
                     let end = (done + CHUNK).min(data.len());
                     let mut chunk = data[done..end].to_vec();
-                    let n = ffi::io(&c, fs, id, true, offset + done as u64, &mut chunk).map_err(map_err)? as usize;
+                    let n = ffi::io(&c, fs, id, parent, true, offset + done as u64, &mut chunk).map_err(map_err)? as usize;
                     if n == 0 {
                         return Err(FsError::Io);
                     }
@@ -337,7 +353,8 @@ impl FsBackend for OrangeFsBackend {
     async fn commit(&self, id: ObjId) -> FsResult<()> {
         let c = self.creds.get()?;
         let fs = self.fs;
-        self.pool.run(move || ffi::commit(&c, fs, id)).await.map_err(map_err)
+        let parent = self.parent_of(id);
+        self.pool.run(move || ffi::commit(&c, fs, id, parent)).await.map_err(map_err)
     }
 
     async fn create(&self, dir: ObjId, name: &str, set: &SetAttr, exclusive: bool) -> FsResult<(ObjId, Attr)> {
@@ -350,7 +367,8 @@ impl FsBackend for OrangeFsBackend {
                 if set.size == Some(0) {
                     let c = self.creds.get()?;
                     let fs = self.fs;
-                    self.pool.run(move || ffi::truncate(&c, fs, h, 0)).await.map_err(map_err)?;
+                    let parent = self.parent_of(h);
+                    self.pool.run(move || ffi::truncate(&c, fs, h, parent, 0)).await.map_err(map_err)?;
                 }
                 return Ok((h, self.getattr(h).await?));
             }

@@ -252,6 +252,45 @@ impl NFSFileSystem for MultiExport {
         SYNTH_ROOT
     }
 
+    fn id_to_fh(&self, id: fileid3) -> nfs_fh3 {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"OFS1");
+        if id == SYNTH_ROOT {
+            data.extend_from_slice(&u32::MAX.to_le_bytes());
+            data.extend_from_slice(&0i32.to_le_bytes());
+            data.extend_from_slice(&0u64.to_le_bytes());
+            data.extend_from_slice(&0u64.to_le_bytes());
+        } else if let Ok(Some((ex, obj))) = self.resolve(id) {
+            let parent = self.exports[ex].backend.parent_of(obj);
+            data.extend_from_slice(&(ex as u32).to_le_bytes());
+            data.extend_from_slice(&self.exports[ex].backend.fs_id().to_le_bytes());
+            data.extend_from_slice(&obj.to_le_bytes());
+            data.extend_from_slice(&parent.to_le_bytes());
+        }
+        nfs_fh3 { data }
+    }
+
+    fn fh_to_id(&self, fh: &nfs_fh3) -> Result<fileid3, nfsstat3> {
+        if fh.data.len() != 28 || &fh.data[0..4] != b"OFS1" {
+            return Err(nfsstat3::NFS3ERR_BADHANDLE);
+        }
+        let ex = u32::from_le_bytes(fh.data[4..8].try_into().unwrap());
+        let fs = i32::from_le_bytes(fh.data[8..12].try_into().unwrap());
+        let obj = u64::from_le_bytes(fh.data[12..20].try_into().unwrap());
+        let parent = u64::from_le_bytes(fh.data[20..28].try_into().unwrap());
+        if ex == u32::MAX && obj == 0 {
+            return Ok(SYNTH_ROOT);
+        }
+        let ex = ex as usize;
+        if ex >= self.exports.len() || self.exports[ex].backend.fs_id() != fs || obj == 0 {
+            return Err(nfsstat3::NFS3ERR_BADHANDLE);
+        }
+        if parent != 0 {
+            self.exports[ex].backend.note_parent(obj, parent);
+        }
+        Ok(self.nfs_id(ex, obj))
+    }
+
     async fn lookup(&self, dirid: fileid3, filename: &filename3) -> Result<fileid3, nfsstat3> {
         let name = Self::name_str(filename)?;
         match self.resolve(dirid)? {

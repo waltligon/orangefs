@@ -132,6 +132,18 @@ pub trait FsBackend: Send + Sync {
     /// Human-readable description for logs.
     fn describe(&self) -> String;
 
+    /// OrangeFS file-system id, or 0 for a local export.
+    fn fs_id(&self) -> i32 {
+        0
+    }
+
+    /// Record the parent carried by an NFS file handle.
+    fn note_parent(&self, _obj: ObjId, _parent: ObjId) {}
+
+    fn parent_of(&self, _obj: ObjId) -> ObjId {
+        0
+    }
+
     /// Backend id of the root directory.
     async fn root(&self) -> FsResult<ObjId>;
 
