@@ -216,6 +216,9 @@ executable, OpenSSL 3 and VC++ runtime DLLs, writes a sample
     orangefs-client-winfsp-setup.exe
     msiexec /x orangefs-client-winfsp-x64.msi
 
+Uninstalling the setup bundle or the client MSI removes the OrangeFS
+client and leaves the WinFsp runtime installed.
+
 WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos,
 https://github.com/winfsp/winfsp. WinFsp is GPLv3 with a FLOSS exception
 that permits distributing the unmodified WinFsp installer with software

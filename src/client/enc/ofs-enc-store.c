@@ -1740,12 +1740,7 @@ void ofs_enc_store_close(ofs_enc_handle *h)
     {
         file_lock(sf);
         sf->refs--;
-        if (sf->refs <= 0 && sf->dirty && !sf->dead && !sf->conflicted)
-        {
-            /* A failed close flush must not drop the dirty cache. */
-            file_unlock(sf);
-        }
-        else if (sf->refs <= 0)
+        if (sf->refs <= 0)
         {
             detach_shared_locked(sf);
             file_unlock(sf);

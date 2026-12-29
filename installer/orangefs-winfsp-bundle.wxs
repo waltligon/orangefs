@@ -17,6 +17,7 @@
                   SourceFile="$(var.WinFspMsi)"
                   Vital="yes"
                   Compressed="yes"
+                  Permanent="yes"
                   InstallCondition="NOT WINFSPINSTALLED" />
       <MsiPackage Id="OrangeFSClient"
                   SourceFile="$(var.ClientMsi)"
