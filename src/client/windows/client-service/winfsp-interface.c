@@ -138,6 +138,11 @@ static int cred_can_write(const PVFS_sys_attr *attr, PVFS_credential *cred)
 {
     if (cred->userid == 0)
         return 1;
+    /* certificate credentials carry PVFS_UID_MAX until the server maps
+       the certificate; POSIX write checks happen on the server */
+    if (cred->userid == PVFS_UID_MAX ||
+        (cred->certificate.buf != NULL && cred->certificate.buf_size > 0))
+        return 1;
     if (attr->owner == cred->userid)
         return (attr->perms & PVFS_U_WRITE) != 0;
     if (credential_in_group(cred, attr->group))
