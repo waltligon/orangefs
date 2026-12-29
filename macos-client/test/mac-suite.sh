@@ -31,7 +31,26 @@ fi
 # mkdir and umount then wait in U state until that daemon is back.
 for mnt in /tmp/ofs-mac-mnt; do
     if mount | grep -q " on $mnt "; then
-        umount "$mnt" 2>/dev/null || diskutil unmount force "$mnt" 2>/dev/null || true
+        port="$(nfsstat -m | awk -v m="$mnt" '$0 ~ m {getline; getline; getline; if (match($0, /port=[0-9]+/)) print substr($0, RSTART+5, RLENGTH-5)}')"
+        if [ -n "$port" ] && [ -x "$ROOT/macos-client/ofs-mac-nfs/target/release/ofs-mac-nfs" ] && [ -f /tmp/ofs-mac-ci/pvfs2tab ]; then
+            cat > /tmp/ofs-recover.conf <<EOF
+listen = 127.0.0.1:$port
+uid = $(id -u)
+gid = $(id -g)
+client_key = /tmp/ofs-mac-ci/keys/clientkey.pem
+issuer_host = $(hostname)
+io_threads = 1
+[export fs1]
+backend = orangefs
+tabfile = /tmp/ofs-mac-ci/pvfs2tab
+fs = /mnt/orangefs
+EOF
+            DYLD_LIBRARY_PATH="$ROOT/opt-orangefs/lib" "$ROOT/macos-client/ofs-mac-nfs/target/release/ofs-mac-nfs" --config /tmp/ofs-recover.conf >/tmp/ofs-recover.log 2>&1 &
+            recpid=$!
+            sleep 1
+            umount "$mnt" 2>/dev/null || true
+            kill "$recpid" 2>/dev/null || true
+        fi
     fi
 done
 

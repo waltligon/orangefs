@@ -24,7 +24,7 @@ WORKDIR="${TMPDIR:-/tmp}/ofs-mac-live-$$"
 mkdir -p "$WORKDIR"
 # A leftover NFS mount makes mkdir and later commands wait in U state.
 if mount | grep -q " on $MNT "; then
-    umount "$MNT" 2>/dev/null || diskutil unmount force "$MNT" 2>/dev/null || true
+    perl -e 'alarm 5; exec @ARGV' umount "$MNT" 2>/dev/null || true
 fi
 mkdir -p "$MNT"
 CONF="$WORKDIR/mac-nfs.conf"
