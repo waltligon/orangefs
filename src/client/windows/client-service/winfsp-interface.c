@@ -368,16 +368,26 @@ static NTSTATUS context_info(ofs_file_t *f, FSP_FSCTL_FILE_INFO *info)
     PVFS_sysresp_getattr resp;
     int ret;
 
+    if (f->enc.encrypted && f->enc.handle != NULL)
+        f->ref = ofs_enc_live_ref(&f->enc);
     memset(&resp, 0, sizeof(resp));
     ret = PVFS_sys_getattr(f->ref, PVFS_ATTR_SYS_ALL_NOHINT, &f->credential,
                            &resp, NULL);
+    if (ret != 0 && f->enc.encrypted && f->enc.handle != NULL)
+    {
+        /* The published handle may have been replaced.  Reload through the store. */
+        if (f->enc.handle != NULL &&
+            ofs_enc_store_refresh(f->enc.handle, &f->credential) == 0)
+        {
+            f->ref = ofs_enc_live_ref(&f->enc);
+            ret = PVFS_sys_getattr(f->ref, PVFS_ATTR_SYS_ALL_NOHINT,
+                                   &f->credential, &resp, NULL);
+        }
+    }
     if (ret != 0)
         return pvfs_status(ret);
-    if (ofs_enc_live_encrypted(&f->enc))
-    {
-        f->ref = ofs_enc_live_ref(&f->enc);
+    if (f->enc.encrypted)
         resp.attr.size = (PVFS_size) ofs_enc_live_size(&f->enc);
-    }
     attr_to_file_info(f->mount, &resp.attr, f->ref.handle,
                       ofs_fs_basename(f->fs_path), &f->credential, info);
     PVFS_util_release_sys_attr(&resp.attr);
@@ -663,10 +673,10 @@ static NTSTATUS ofs_Overwrite(FSP_FILE_SYSTEM *FileSystem,
     if (f->mount->cfg.read_only)
         return STATUS_MEDIA_WRITE_PROTECTED;
 
-    if (!ofs_enc_live_encrypted(&f->enc) &&
+    if (!f->enc.encrypted &&
         ofs_enc_plaintext_blocked(f->mount->fs_id, f->fs_path, &f->credential))
         return STATUS_ACCESS_DENIED;
-    if (ofs_enc_live_encrypted(&f->enc))
+    if (f->enc.encrypted)
         ret = ofs_enc_truncate(f->mount->fs_id, f->fs_path, &f->ref,
                                &f->credential, &f->enc, 0);
     else
@@ -695,9 +705,8 @@ static VOID ofs_Cleanup(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext,
         if (ret != 0)
             client_debug("winfsp: delete %s failed (%d)\n", f->fs_path, ret);
         ofs_enc_invalidate(f->mount->fs_id, f->fs_path);
-        f->enc.handle = NULL;
     }
-    else if (ofs_enc_live_dirty(&f->enc))
+    else if (f->enc.encrypted && ofs_enc_live_dirty(&f->enc))
     {
         ret = ofs_enc_flush(f->mount->fs_id, f->fs_path, &f->ref,
                             &f->credential, &f->enc);
@@ -707,8 +716,6 @@ static VOID ofs_Cleanup(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext,
                          f->fs_path, ret);
             fprintf(stderr, "winfsp: encrypted flush %s failed (%d)\n",
                     f->fs_path, ret);
-            ofs_enc_invalidate(f->mount->fs_id, f->fs_path);
-            f->enc.handle = NULL;
         }
     }
     /* timestamps are maintained by the OrangeFS servers on write */
@@ -736,7 +743,7 @@ static NTSTATUS ofs_Read(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext,
     if (Length == 0)
         return STATUS_SUCCESS;
 
-    if (ofs_enc_live_encrypted(&f->enc))
+    if (f->enc.encrypted)
     {
         uint32_t got = 0;
         ret = ofs_enc_prefetch(f->ref, &f->credential, &f->enc);
@@ -837,13 +844,13 @@ static NTSTATUS ofs_Write(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext,
 
     if (Length > 0)
     {
-        if (!ofs_enc_live_encrypted(&f->enc) &&
+        if (!f->enc.encrypted &&
             (f->enc.handle ?
              ofs_enc_store_handle_blocked(f->enc.handle, &f->credential) :
              ofs_enc_plaintext_blocked(f->mount->fs_id, f->fs_path,
                                        &f->credential)))
             return STATUS_ACCESS_DENIED;
-        if (ofs_enc_live_encrypted(&f->enc))
+        if (f->enc.encrypted)
         {
             ret = ofs_enc_write(f->mount->fs_id, f->fs_path, f->ref,
                                 &f->credential, &f->enc, Buffer, Offset,
@@ -888,7 +895,7 @@ static NTSTATUS ofs_Flush(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext,
         if (ret != 0)
             return pvfs_status(ret);
     }
-    if (ofs_enc_live_encrypted(&f->enc))
+    if (f->enc.encrypted)
         f->ref = ofs_enc_live_ref(&f->enc);
 
     ret = PVFS_sys_flush(f->ref, &f->credential, NULL);
@@ -974,10 +981,10 @@ static NTSTATUS ofs_SetFileSize(FSP_FILE_SYSTEM *FileSystem,
         }
     }
 
-    if (!ofs_enc_live_encrypted(&f->enc) &&
+    if (!f->enc.encrypted &&
         ofs_enc_plaintext_blocked(f->mount->fs_id, f->fs_path, &f->credential))
         return STATUS_ACCESS_DENIED;
-    if (ofs_enc_live_encrypted(&f->enc))
+    if (f->enc.encrypted)
         ret = ofs_enc_truncate(f->mount->fs_id, f->fs_path, &f->ref,
                                &f->credential, &f->enc, NewSize);
     else
@@ -1055,6 +1062,7 @@ static NTSTATUS ofs_Rename(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext,
             ret = fs_remove_on(m->fs_id, new_path, &f->credential);
             if (ret != 0)
                 return pvfs_status(ret);
+            ofs_enc_invalidate(m->fs_id, new_path);
         }
     }
     else if (ret != -PVFS_ENOENT)

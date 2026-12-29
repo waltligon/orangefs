@@ -88,6 +88,8 @@ int ofs_enc_store_write(ofs_enc_handle *h, PVFS_credential *cred,
 int ofs_enc_store_truncate(ofs_enc_handle *h, PVFS_credential *cred,
                            uint64_t new_size);
 int ofs_enc_store_flush(ofs_enc_handle *h, PVFS_credential *cred);
+/* Reload a clean handle from the current object. */
+int ofs_enc_store_refresh(ofs_enc_handle *h, PVFS_credential *cred);
 
 int ofs_enc_store_set_path(ofs_enc_handle *h, const char *fs_path);
 /* Drop cached state for a path, or for every path under a directory. */

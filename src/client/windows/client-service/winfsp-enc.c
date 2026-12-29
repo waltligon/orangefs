@@ -82,7 +82,9 @@ static void sync_view(struct ofs_enc_file *ef)
 {
     if (ef == NULL || ef->handle == NULL)
         return;
-    ef->encrypted = ofs_enc_store_encrypted(ef->handle);
+    /* Classification is fixed at open.  Later syncs update size only. */
+    if (!ef->encrypted)
+        ef->encrypted = ofs_enc_store_encrypted(ef->handle);
     ef->dirty = ofs_enc_store_dirty(ef->handle);
     ef->plain_size = ofs_enc_store_plain_size(ef->handle);
     strncpy(ef->kek_id, ofs_enc_store_kek_id(ef->handle), sizeof(ef->kek_id) - 1);

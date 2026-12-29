@@ -17,6 +17,12 @@ TEST=/tmp/ofs-enc-store-test.$$
 $CC -std=gnu99 -O2 -Wall -DOFS_ENC_STORE_FAULTS \
   -I"$INST/include" -I"$ROOT/include" -I"$ROOT/src/common/misc" \
   -I"$ROOT/src/common/security" -I"$ROOT/src/client/enc" -I"$ROOT" \
+  -I"$ROOT/src/client/sysint" -I"$ROOT/src/common/gen-locks" \
+  -I"$ROOT/src/common/quicklist" -I"$ROOT/src/common/quickhash" \
+  -I"$ROOT/src/proto" -I"$ROOT/src/common/misc" -I"$ROOT/src/io/trove" \
+  -I"$ROOT/src/io/description" -I"$ROOT/src/io/job" -I"$ROOT/src/io/dev" \
+  -I"$ROOT/src/common/gossip" \
+  -I"$ROOT/src/io/bmi" -I"$ROOT/src/io/flow" -I"$ROOT/src/common/id-generator" \
   "$ROOT/test/security-regress/ofs-enc-store-test.c" \
   "$ROOT/src/client/enc/ofs-enc-store.c" \
   -o "$TEST" -L"$LIBDIR" -lpvfs2 -lcrypto -lpthread

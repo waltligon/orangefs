@@ -25,10 +25,7 @@
 #include "pvfs2-internal.h"
 #include "pint-crypto-enc.h"
 #include "ofs-enc-store.h"
-
-/* Exported by libpvfs2.  Invalidate one name instead of disabling the
-   process-wide name cache. */
-void PINT_ncache_invalidate(const char *entry, const PVFS_object_ref *parent_ref);
+#include "ncache.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -40,8 +37,9 @@ void PINT_ncache_invalidate(const char *entry, const PVFS_object_ref *parent_ref
 #define IO_CHUNK (1024u * 1024u)
 #define HDR_CMP_MAX OFS_ENC_HDR_MAX
 #define LOCK_XATTR "user.ofs.enc.lck"
-#define MAX_RANGES 32
 #define KEK_CACHE_MAX 8
+#define LOCK_OBS_MAX 32
+#define ORPHAN_AGE_SEC 3600
 
 struct dirty_range
 {
@@ -57,21 +55,19 @@ struct shared_file
     PVFS_object_ref ref;
     int encrypted;
     int dirty;
+    int dead;
+    int conflicted;
     int refs;
     int blocked_known;
     int blocked;
+    PVFS_uid owner_uid;
     uint64_t plain_size;
     uint32_t chunk_size;
     char kek_id[OFS_ENC_KEK_ID_MAX + 1];
     char hdr[HDR_CMP_MAX];
     size_t hdr_len;
     unsigned char *cache;
-    unsigned char *base;
     uint64_t cache_cap;
-    uint64_t base_size;
-    struct dirty_range ranges[MAX_RANGES];
-    int nranges;
-    int full_dirty;
     PINT_enc_ctx ctx;
 #ifdef _WIN32
     CRITICAL_SECTION mu;
@@ -83,6 +79,7 @@ struct shared_file
 struct ofs_enc_handle
 {
     struct shared_file *sf;
+    int write_checked;
 };
 
 struct kek_slot
@@ -101,6 +98,16 @@ static struct shared_file *g_files;
 static struct kek_slot g_keks[KEK_CACHE_MAX];
 static unsigned g_lease_ms = OFS_ENC_STORE_LEASE_MS_DEFAULT;
 static int g_inited;
+static unsigned g_publish_count;
+
+struct lock_obs
+{
+    char path[PVFS_PATH_MAX];
+    char raw[256];
+    uint64_t first_ms;
+    int used;
+};
+static struct lock_obs g_obs[LOCK_OBS_MAX];
 
 #ifdef _WIN32
 static INIT_ONCE g_once = INIT_ONCE_STATIC_INIT;
@@ -276,12 +283,6 @@ static void wipe_shared(struct shared_file *sf)
         OPENSSL_cleanse(sf->cache, (size_t) sf->cache_cap);
         free(sf->cache);
         sf->cache = NULL;
-    }
-    if (sf->base)
-    {
-        OPENSSL_cleanse(sf->base, (size_t) (sf->base_size ? sf->base_size : 1));
-        free(sf->base);
-        sf->base = NULL;
     }
     PINT_enc_ctx_cleanse(&sf->ctx);
 }
@@ -766,28 +767,38 @@ static int cred_allows(PVFS_object_ref ref, PVFS_credential *cred, int write)
         PVFS_util_release_sys_attr(&attr);
         return -PVFS_ELOOP;
     }
-    if (cred->userid == 0 || cred->userid == PVFS_UID_MAX)
+    if (cred->userid == 0)
+    {
+        PVFS_util_release_sys_attr(&attr);
+        return 0;
+    }
+    /* A certificate credential is mapped by the server.  The local uid is
+       not the mapped POSIX identity, so the server enforces the check. */
+    if (cred->certificate.buf != NULL && cred->certificate.buf_size > 0)
     {
         PVFS_util_release_sys_attr(&attr);
         return 0;
     }
     bit = write ? 2 : 4;
+    /* POSIX class precedence: owner, else group, else other.  A matching
+       class that lacks the bit is a denial; later classes are not tried. */
     if (attr.owner == cred->userid)
         ret = (attr.perms & (bit << 6)) ? 0 : -PVFS_EACCES;
     else
     {
-        ret = -PVFS_EACCES;
+        int in_group = 0;
         if (cred->group_array)
         {
             for (i = 0; i < (int) cred->num_groups; i++)
             {
-                if (cred->group_array[i] == attr.group &&
-                    (attr.perms & (bit << 3)))
-                    ret = 0;
+                if (cred->group_array[i] == attr.group)
+                    in_group = 1;
             }
         }
-        if (ret != 0 && (attr.perms & bit))
-            ret = 0;
+        if (in_group)
+            ret = (attr.perms & (bit << 3)) ? 0 : -PVFS_EACCES;
+        else
+            ret = (attr.perms & bit) ? 0 : -PVFS_EACCES;
     }
     PVFS_util_release_sys_attr(&attr);
     return ret;
@@ -833,17 +844,155 @@ static int write_lock_record(PVFS_object_ref ref, PVFS_credential *cred,
     return set_xattr(ref, cred, LOCK_XATTR, raw, strlen(raw) + 1);
 }
 
+static int temp_name_for_file(const char *fs_path, const char *tmp)
+{
+    char expect[PVFS_PATH_MAX];
+    size_t n;
+
+    if (tmp == NULL || strchr(tmp, '/') != NULL)
+        return 0;
+    if (!ofs_enc_store_hidden_name(tmp) || strncmp(tmp, ".ofs1t.", 7) != 0)
+        return 0;
+    if (hidden_for(fs_path, "t", "00000000", expect, sizeof(expect)) != 0)
+        return 0;
+    /* Compare the hash prefix, not the nonce. */
+    n = strlen(base_name(expect)) - 8;
+    return strncmp(tmp, base_name(expect), n) == 0;
+}
+
+static struct lock_obs *obs_for(const char *lpath)
+{
+    int i, free_slot = -1;
+
+    for (i = 0; i < LOCK_OBS_MAX; i++)
+    {
+        if (g_obs[i].used && strcmp(g_obs[i].path, lpath) == 0)
+            return &g_obs[i];
+        if (!g_obs[i].used && free_slot < 0)
+            free_slot = i;
+    }
+    if (free_slot < 0)
+        free_slot = 0;
+    memset(&g_obs[free_slot], 0, sizeof(g_obs[free_slot]));
+    strncpy(g_obs[free_slot].path, lpath, sizeof(g_obs[free_slot].path) - 1);
+    g_obs[free_slot].used = 1;
+    return &g_obs[free_slot];
+}
+
+static int lock_mtime_stale(PVFS_fs_id fs_id, const char *lpath,
+                            PVFS_credential *cred)
+{
+    PVFS_object_ref ref;
+    PVFS_sys_attr attr;
+    time_t age;
+
+    if (lookup_path(fs_id, lpath, cred, &ref) != 0)
+        return 0;
+    if (getattr_all(ref, cred, &attr) != 0)
+        return 0;
+    age = time(NULL) - (time_t) attr.mtime;
+    PVFS_util_release_sys_attr(&attr);
+    return age > (time_t) (g_lease_ms / 1000u + 120u);
+}
+
+static void remove_named_orphan(PVFS_fs_id fs_id, const char *fs_path,
+                                const char *lpath, PVFS_credential *cred,
+                                const char *seen_raw)
+{
+    struct lock_view again;
+    char parent[PVFS_PATH_MAX], orphan[PVFS_PATH_MAX];
+    PVFS_object_ref tref, dref;
+
+    if (read_lock(fs_id, lpath, cred, &again) != 0 ||
+        strcmp(again.raw, seen_raw) != 0)
+        return;
+    if (!temp_name_for_file(fs_path, again.tmp))
+        return;
+    if (parent_path(fs_path, parent, sizeof(parent)) != 0)
+        return;
+    if (strcmp(parent, "/") == 0)
+        snprintf(orphan, sizeof(orphan), "/%s", again.tmp);
+    else
+        snprintf(orphan, sizeof(orphan), "%s/%s", parent, again.tmp);
+    if (lookup_path(fs_id, orphan, cred, &tref) != 0)
+        return;
+    if (lookup_path(fs_id, fs_path, cred, &dref) == 0 &&
+        dref.handle == tref.handle)
+        return;
+    /* Re-read immediately before removal so a new owner is left alone. */
+    if (read_lock(fs_id, lpath, cred, &again) != 0 ||
+        strcmp(again.raw, seen_raw) != 0)
+        return;
+    remove_path(fs_id, orphan, cred);
+}
+
+static void sweep_orphans(PVFS_fs_id fs_id, const char *fs_path,
+                          PVFS_credential *cred)
+{
+    char parent[PVFS_PATH_MAX];
+    PVFS_object_ref pref, dref, tref;
+    PVFS_ds_position token = PVFS_READDIR_START;
+    int have_dest;
+
+    g_publish_count++;
+    if ((g_publish_count % 32u) != 1u)
+        return;
+    if (parent_path(fs_path, parent, sizeof(parent)) != 0)
+        return;
+    if (lookup_path(fs_id, parent, cred, &pref) != 0)
+        return;
+    have_dest = lookup_path(fs_id, fs_path, cred, &dref) == 0;
+    for (;;)
+    {
+        PVFS_sysresp_readdir resp;
+        int i, ret;
+
+        memset(&resp, 0, sizeof(resp));
+        ret = PVFS_sys_readdir(pref, token, 64, cred, &resp, NULL);
+        if (ret != 0)
+            return;
+        for (i = 0; i < resp.pvfs_dirent_outcount; i++)
+        {
+            const char *name = resp.dirent_array[i].d_name;
+            char orphan[PVFS_PATH_MAX];
+            PVFS_sys_attr attr;
+
+            if (!temp_name_for_file(fs_path, name))
+                continue;
+            if (strcmp(parent, "/") == 0)
+                snprintf(orphan, sizeof(orphan), "/%s", name);
+            else
+                snprintf(orphan, sizeof(orphan), "%s/%s", parent, name);
+            if (lookup_path(fs_id, orphan, cred, &tref) != 0)
+                continue;
+            if (have_dest && dref.handle == tref.handle)
+                continue;
+            if (getattr_all(tref, cred, &attr) != 0)
+                continue;
+            if (time(NULL) - (time_t) attr.mtime > ORPHAN_AGE_SEC)
+                remove_path(fs_id, orphan, cred);
+            PVFS_util_release_sys_attr(&attr);
+        }
+        token = resp.token;
+        if (resp.pvfs_dirent_outcount > 0)
+            free(resp.dirent_array);
+        if (resp.pvfs_dirent_outcount < 64)
+            break;
+    }
+}
+
 static int take_lock(PVFS_fs_id fs_id, const char *fs_path, PVFS_credential *cred,
                      char *lpath, size_t lpath_len, char *lock_id,
                      PVFS_object_ref *lock_ref)
 {
-    struct lock_view seen, now;
-    uint64_t first = 0;
-    int tries, ret;
+    struct lock_view now;
+    struct lock_obs *obs;
+    int ret;
 
     if (hidden_for(fs_path, "l", NULL, lpath, lpath_len) != 0)
         return -PVFS_EINVAL;
-    for (tries = 0; tries < 400; tries++)
+    obs = obs_for(lpath);
+    for (;;)
     {
         unsigned char rnd[8];
         int i;
@@ -878,59 +1027,34 @@ static int take_lock(PVFS_fs_id fs_id, const char *fs_path, PVFS_credential *cre
         ret = read_lock(fs_id, lpath, cred, &now);
         if (ret != 0)
         {
-            /* Incomplete lock: use server mtime with generous skew. */
-            PVFS_object_ref ref;
-            PVFS_sys_attr attr;
-            if (lookup_path(fs_id, lpath, cred, &ref) == 0 &&
-                getattr_all(ref, cred, &attr) == 0)
-            {
-                time_t age = time(NULL) - (time_t) attr.mtime;
-                PVFS_util_release_sys_attr(&attr);
-                if (age > (time_t) (g_lease_ms / 1000u + 120u))
-                    remove_path(fs_id, lpath, cred);
-            }
+            if (lock_mtime_stale(fs_id, lpath, cred))
+                remove_path(fs_id, lpath, cred);
             g_ops.sleep_ms(g_ops.ctx, 50);
             continue;
         }
-        if (first == 0 || strcmp(seen.raw, now.raw) != 0)
+        if (obs->first_ms == 0 || strcmp(obs->raw, now.raw) != 0)
         {
-            seen = now;
-            first = g_ops.now_ms(g_ops.ctx);
+            strncpy(obs->raw, now.raw, sizeof(obs->raw) - 1);
+            obs->first_ms = g_ops.now_ms(g_ops.ctx);
         }
-        else if (g_ops.now_ms(g_ops.ctx) - first >= g_lease_ms)
+        if (lock_mtime_stale(fs_id, lpath, cred) ||
+            g_ops.now_ms(g_ops.ctx) - obs->first_ms >= g_lease_ms)
         {
             struct lock_view again;
-            /* Break only the record we observed.  A new owner changes it. */
             if (read_lock(fs_id, lpath, cred, &again) == 0 &&
-                strcmp(again.raw, seen.raw) == 0)
+                strcmp(again.raw, obs->raw) == 0)
             {
-                if (again.tmp[0] && strcmp(again.tmp, "-") != 0)
-                {
-                    char parent[PVFS_PATH_MAX], orphan[PVFS_PATH_MAX];
-                    PVFS_object_ref tref, dref;
-                    if (parent_path(fs_path, parent, sizeof(parent)) == 0)
-                    {
-                        if (strcmp(parent, "/") == 0)
-                            snprintf(orphan, sizeof(orphan), "/%s", again.tmp);
-                        else
-                            snprintf(orphan, sizeof(orphan), "%s/%s",
-                                     parent, again.tmp);
-                        if (lookup_path(fs_id, orphan, cred, &tref) == 0)
-                        {
-                            if (lookup_path(fs_id, fs_path, cred, &dref) != 0 ||
-                                dref.handle != tref.handle)
-                                remove_path(fs_id, orphan, cred);
-                        }
-                    }
-                }
-                remove_path(fs_id, lpath, cred);
+                remove_named_orphan(fs_id, fs_path, lpath, cred, obs->raw);
+                if (read_lock(fs_id, lpath, cred, &again) == 0 &&
+                    strcmp(again.raw, obs->raw) == 0)
+                    remove_path(fs_id, lpath, cred);
             }
-            first = 0;
+            obs->first_ms = 0;
+            obs->raw[0] = '\0';
             continue;
         }
         g_ops.sleep_ms(g_ops.ctx, 50);
     }
-    return -PVFS_EAGAIN;
 }
 
 static void drop_lock(PVFS_fs_id fs_id, const char *lpath, PVFS_credential *cred,
@@ -1216,6 +1340,7 @@ static int reload_from_path(struct shared_file *sf, PVFS_credential *cred)
 {
     PVFS_object_ref cur;
     PINT_enc_header hdr;
+    PINT_enc_ctx ctx;
     char hbuf[HDR_CMP_MAX];
     size_t hlen = 0;
     int ret;
@@ -1226,8 +1351,14 @@ static int reload_from_path(struct shared_file *sf, PVFS_credential *cred)
     ret = read_header(cur, cred, hbuf, sizeof(hbuf), &hlen, &hdr);
     if (ret != 0)
         return ret == 1 ? -PVFS_EINVAL : ret;
-    if (sf->encrypted && strcmp(hdr.kek_id, sf->kek_id) != 0)
+    if (sf->encrypted && sf->kek_id[0] && strcmp(hdr.kek_id, sf->kek_id) != 0)
         return -PVFS_EINVAL;
+    memset(&ctx, 0, sizeof(ctx));
+    ret = open_ctx(cur, &hdr, &ctx);
+    if (ret != 0)
+        return ret;
+
+    /* New state is complete.  Only now replace the old state. */
     sf->ref = cur;
     if (sf->cache)
     {
@@ -1236,44 +1367,59 @@ static int reload_from_path(struct shared_file *sf, PVFS_credential *cred)
         sf->cache = NULL;
         sf->cache_cap = 0;
     }
-    return fill_shared(sf, cred);
+    PINT_enc_ctx_cleanse(&sf->ctx);
+    sf->ctx = ctx;
+    sf->encrypted = 1;
+    sf->plain_size = hdr.plaintext_size;
+    sf->chunk_size = hdr.chunk_size;
+    strncpy(sf->kek_id, hdr.kek_id, sizeof(sf->kek_id) - 1);
+    sf->kek_id[sizeof(sf->kek_id) - 1] = '\0';
+    memcpy(sf->hdr, hbuf, hlen);
+    sf->hdr_len = hlen;
+    sf->hdr[hlen] = '\0';
+    return 0;
 }
 
-static void note_range(struct shared_file *sf, uint64_t off, uint64_t len)
+static int cache_grow(struct shared_file *sf, uint64_t new_size)
 {
-    if (sf->full_dirty || len == 0)
-        return;
-    if (sf->nranges >= MAX_RANGES)
-    {
-        sf->full_dirty = 1;
-        return;
-    }
-    sf->ranges[sf->nranges].off = off;
-    sf->ranges[sf->nranges].len = len;
-    sf->nranges++;
-}
+    uint64_t cap = sf->cache_cap ? sf->cache_cap : 1;
+    unsigned char *grown;
 
-static int ranges_conflict(struct shared_file *sf, const unsigned char *fresh,
-                           uint64_t fresh_size)
-{
-    int i;
-
-    if (sf->full_dirty || sf->base == NULL)
-        return 1;
-    for (i = 0; i < sf->nranges; i++)
+    if (new_size <= sf->cache_cap)
+        return 0;
+    while (cap < new_size)
     {
-        uint64_t off = sf->ranges[i].off;
-        uint64_t len = sf->ranges[i].len;
-        uint64_t j;
-        for (j = 0; j < len; j++)
+        if (cap > OFS_ENC_STORE_CACHE_MAX / 2)
         {
-            unsigned char b = (off + j < sf->base_size) ? sf->base[off + j] : 0;
-            unsigned char n = (off + j < fresh_size) ? fresh[off + j] : 0;
-            if (b != n)
-                return 1;
+            cap = new_size;
+            break;
+        }
+        cap *= 2;
+    }
+    grown = (unsigned char *) realloc(sf->cache, (size_t) cap);
+    if (grown == NULL)
+        return -PVFS_ENOMEM;
+    if (cap > sf->cache_cap)
+        memset(grown + sf->cache_cap, 0, (size_t) (cap - sf->cache_cap));
+    sf->cache = grown;
+    sf->cache_cap = cap;
+    return 0;
+}
+
+/* Caller holds the table mutex. */
+static void detach_shared_locked(struct shared_file *sf)
+{
+    struct shared_file **pp;
+
+    for (pp = &g_files; *pp; pp = &(*pp)->next)
+    {
+        if (*pp == sf)
+        {
+            *pp = sf->next;
+            sf->next = NULL;
+            break;
         }
     }
-    return 0;
 }
 
 int ofs_enc_store_stat(PVFS_fs_id fs_id, const char *fs_path,
@@ -1402,12 +1548,6 @@ int ofs_enc_store_open(PVFS_fs_id fs_id, const char *fs_path,
     h = (ofs_enc_handle *) calloc(1, sizeof(*h));
     if (h == NULL)
         return -PVFS_ENOMEM;
-    ret = cred_allows(ref, cred, 0);
-    if (ret != 0 && ret != -PVFS_ELOOP)
-    {
-        free(h);
-        return ret;
-    }
 
     g_ops.mutex_lock(g_ops.ctx);
     sf = find_shared(fs_id, fs_path);
@@ -1438,29 +1578,38 @@ int ofs_enc_store_open(PVFS_fs_id fs_id, const char *fs_path,
             free(h);
             return ret;
         }
+        sf->owner_uid = cred->userid;
         sf->next = g_files;
         g_files = sf;
     }
     else
     {
-        /* Reopening drops a clean cache so a later reader does not keep
-           a previous handle's bytes.  A dirty cache stays shared. */
         file_lock(sf);
-        if (!sf->dirty && sf->cache)
+        /* A second credential joining an encrypted entry is checked.
+           Plaintext and the first open are left to the server. */
+        if (sf->encrypted && cred->userid != sf->owner_uid)
         {
-            OPENSSL_cleanse(sf->cache, (size_t) sf->cache_cap);
-            free(sf->cache);
-            sf->cache = NULL;
-            sf->cache_cap = 0;
+            ret = cred_allows(sf->ref, cred, 0);
+            if (ret != 0)
+            {
+                file_unlock(sf);
+                g_ops.mutex_unlock(g_ops.ctx);
+                free(h);
+                return ret;
+            }
+        }
+        if (!sf->dirty)
+        {
+            ret = reload_from_path(sf, cred);
+            if (ret != 0 && sf->encrypted)
+            {
+                file_unlock(sf);
+                g_ops.mutex_unlock(g_ops.ctx);
+                free(h);
+                return ret;
+            }
         }
         file_unlock(sf);
-        ret = cred_allows(sf->ref, cred, 0);
-        if (ret != 0)
-        {
-            g_ops.mutex_unlock(g_ops.ctx);
-            free(h);
-            return ret;
-        }
     }
     sf->refs++;
     h->sf = sf;
@@ -1471,7 +1620,7 @@ int ofs_enc_store_open(PVFS_fs_id fs_id, const char *fs_path,
 
 void ofs_enc_store_close(ofs_enc_handle *h)
 {
-    struct shared_file *sf, **pp;
+    struct shared_file *sf;
 
     if (h == NULL)
         return;
@@ -1479,20 +1628,17 @@ void ofs_enc_store_close(ofs_enc_handle *h)
     sf = h->sf;
     if (sf)
     {
+        file_lock(sf);
         sf->refs--;
         if (sf->refs <= 0)
         {
-            for (pp = &g_files; *pp; pp = &(*pp)->next)
-            {
-                if (*pp == sf)
-                {
-                    *pp = sf->next;
-                    break;
-                }
-            }
+            detach_shared_locked(sf);
+            file_unlock(sf);
             wipe_shared(sf);
             free(sf);
         }
+        else
+            file_unlock(sf);
     }
     g_ops.mutex_unlock(g_ops.ctx);
     free(h);
@@ -1567,6 +1713,11 @@ int ofs_enc_store_read(ofs_enc_handle *h, PVFS_credential *cred,
     *done = 0;
     sf = h->sf;
     file_lock(sf);
+    if (sf->dead)
+    {
+        file_unlock(sf);
+        return -PVFS_ENOENT;
+    }
     if (!sf->encrypted)
     {
         file_unlock(sf);
@@ -1601,23 +1752,47 @@ int ofs_enc_store_write(ofs_enc_handle *h, PVFS_credential *cred,
 {
     struct shared_file *sf;
     uint64_t new_size;
-    unsigned char *grown;
     int ret;
 
     if (h == NULL || h->sf == NULL)
         return -PVFS_EINVAL;
     sf = h->sf;
     file_lock(sf);
+    if (sf->dead)
+    {
+        file_unlock(sf);
+        return 0;
+    }
+    if (sf->conflicted)
+    {
+        file_unlock(sf);
+        return OFS_ENC_STORE_ECONFLICT;
+    }
     if (!sf->encrypted)
     {
         file_unlock(sf);
         return -PVFS_EINVAL;
     }
-    ret = cred_allows(sf->ref, cred, 1);
-    if (ret != 0)
+    if (len > 0 && off > UINT64_MAX - len)
     {
         file_unlock(sf);
-        return ret;
+        return -PVFS_EINVAL;
+    }
+    if (!h->write_checked)
+    {
+        ret = cred_allows(sf->ref, cred, 1);
+        if (ret != 0)
+        {
+            /* The object may have been replaced.  Reload and check again. */
+            if (reload_from_path(sf, cred) == 0)
+                ret = cred_allows(sf->ref, cred, 1);
+        }
+        if (ret != 0)
+        {
+            file_unlock(sf);
+            return ret;
+        }
+        h->write_checked = 1;
     }
     if (!sf->dirty)
     {
@@ -1637,35 +1812,14 @@ int ofs_enc_store_write(ofs_enc_handle *h, PVFS_credential *cred,
         return -PVFS_ENOMEM;
     }
     ret = cache_load(sf, cred);
-    if (ret == 0 && sf->base == NULL)
-    {
-        sf->base_size = sf->plain_size;
-        sf->base = (unsigned char *) malloc((size_t) (sf->base_size ? sf->base_size : 1));
-        if (sf->base == NULL)
-            ret = -PVFS_ENOMEM;
-        else if (sf->base_size)
-            memcpy(sf->base, sf->cache, (size_t) sf->base_size);
-    }
-    if (ret == 0 && new_size > sf->cache_cap)
-    {
-        grown = (unsigned char *) realloc(sf->cache, (size_t) new_size);
-        if (grown == NULL)
-            ret = -PVFS_ENOMEM;
-        else
-        {
-            if (new_size > sf->cache_cap)
-                memset(grown + sf->cache_cap, 0, (size_t) (new_size - sf->cache_cap));
-            sf->cache = grown;
-            sf->cache_cap = new_size;
-        }
-    }
+    if (ret == 0)
+        ret = cache_grow(sf, new_size ? new_size : 1);
     if (ret == 0 && len)
         memcpy(sf->cache + off, buf, len);
     if (ret == 0)
     {
         sf->plain_size = new_size;
         sf->dirty = 1;
-        note_range(sf, off, len);
     }
     file_unlock(sf);
     return ret;
@@ -1704,13 +1858,17 @@ static int publish_locked(struct shared_file *sf, PVFS_credential *cred,
             lookup_path(sf->fs_id, tmp, cred, &staged) == 0 &&
             cur.handle == staged.handle)
             ret = 0;
+        else if (lookup_path(sf->fs_id, sf->path, cred, &cur) != 0)
+        {
+            /* Destination lookup failed.  Leave the staged object alone. */
+            return ret != 0 ? ret : -PVFS_EIO;
+        }
         else if (lookup_path(sf->fs_id, tmp, cred, &staged) == 0)
             remove_path(sf->fs_id, tmp, cred);
         if (ret != 0)
             return ret;
     }
-    if (lookup_path(sf->fs_id, sf->path, cred, &sf->ref) != 0)
-        return -PVFS_EIO;
+    sf->ref = tmp_ref;
     memcpy(sf->hdr, hbuf, hlen);
     sf->hdr_len = hlen;
     sf->hdr[hlen] = '\0';
@@ -1768,8 +1926,13 @@ static int publish_rewrite(struct shared_file *sf, PVFS_credential *cred)
         remove_path(sf->fs_id, tmp, cred);
         return ret;
     }
-    if (lookup_path(sf->fs_id, sf->path, cred, &cur) == 0)
-        ret = copy_meta(cur, tmp_ref, cred);
+    ret = lookup_path(sf->fs_id, sf->path, cred, &cur);
+    if (ret != 0)
+    {
+        remove_path(sf->fs_id, tmp, cred);
+        return ret;
+    }
+    ret = copy_meta(cur, tmp_ref, cred);
     if (fault_hit("crash-meta"))
         abort();
     if (ret != 0 || fault_hit("meta"))
@@ -1789,92 +1952,14 @@ static int publish_rewrite(struct shared_file *sf, PVFS_credential *cred)
     ret = publish_locked(sf, cred, tmp, tmp_ref, hbuf, hlen, lpath, lock_id);
     if (ret == OFS_ENC_STORE_ECONFLICT)
     {
-        unsigned char *saved = sf->cache;
-        unsigned char *base = sf->base;
-        unsigned char *fresh = NULL;
-        unsigned char *merged = NULL;
-        uint64_t saved_size = sf->plain_size;
-        uint64_t base_size = sf->base_size;
-        struct dirty_range ranges[MAX_RANGES];
-        int nranges = sf->nranges;
-        int full = sf->full_dirty;
-        int r;
-
-        memcpy(ranges, sf->ranges, sizeof(ranges));
-        sf->cache = NULL;
-        sf->base = NULL;
+        /* Keep the caller's cache.  A new open must not join this entry. */
+        sf->conflicted = 1;
         remove_path(sf->fs_id, tmp, cred);
         drop_lock(sf->fs_id, lpath, cred, lock_id);
-        if (full || base == NULL || reload_from_path(sf, cred) != 0 ||
-            sf->plain_size > OFS_ENC_STORE_CACHE_MAX)
-        {
-            free(saved);
-            free(base);
-            return OFS_ENC_STORE_ECONFLICT;
-        }
-        fresh = (unsigned char *) calloc(1, (size_t) (sf->plain_size ? sf->plain_size : 1));
-        if (fresh == NULL)
-        {
-            free(saved);
-            free(base);
-            return -PVFS_ENOMEM;
-        }
-        if (sf->plain_size)
-        {
-            uint32_t got = 0;
-            if (decrypt_range(sf, cred, fresh, 0, (uint32_t) sf->plain_size, &got) != 0)
-            {
-                free(fresh);
-                free(saved);
-                free(base);
-                return OFS_ENC_STORE_ECONFLICT;
-            }
-        }
-        sf->base = base;
-        sf->base_size = base_size;
-        sf->nranges = nranges;
-        memcpy(sf->ranges, ranges, sizeof(ranges));
-        sf->full_dirty = 0;
-        if (ranges_conflict(sf, fresh, sf->plain_size))
-        {
-            free(fresh);
-            free(saved);
-            return OFS_ENC_STORE_ECONFLICT;
-        }
-        {
-            uint64_t nsize = sf->plain_size;
-            for (r = 0; r < nranges; r++)
-            {
-                if (ranges[r].off + ranges[r].len > nsize)
-                    nsize = ranges[r].off + ranges[r].len;
-            }
-            if (saved_size > nsize)
-                nsize = saved_size;
-            merged = (unsigned char *) calloc(1, (size_t) (nsize ? nsize : 1));
-            if (merged == NULL)
-            {
-                free(fresh);
-                free(saved);
-                return -PVFS_ENOMEM;
-            }
-            if (sf->plain_size)
-                memcpy(merged, fresh, (size_t) sf->plain_size);
-            for (r = 0; r < nranges; r++)
-            {
-                if (ranges[r].off + ranges[r].len <= saved_size)
-                    memcpy(merged + ranges[r].off, saved + ranges[r].off,
-                           (size_t) ranges[r].len);
-            }
-            free(sf->cache);
-            sf->cache = merged;
-            sf->cache_cap = nsize ? nsize : 1;
-            sf->plain_size = nsize;
-            sf->dirty = 1;
-        }
-        free(fresh);
-        free(saved);
-        return publish_rewrite(sf, cred);
+        return OFS_ENC_STORE_ECONFLICT;
     }
+    if (ret != 0)
+        remove_path(sf->fs_id, tmp, cred);
     drop_lock(sf->fs_id, lpath, cred, lock_id);
     if (ret != 0)
         log_msg("ofs-enc-store: rewrite publish failed");
@@ -1890,6 +1975,16 @@ int ofs_enc_store_flush(ofs_enc_handle *h, PVFS_credential *cred)
         return -PVFS_EINVAL;
     sf = h->sf;
     file_lock(sf);
+    if (sf->dead)
+    {
+        file_unlock(sf);
+        return 0;
+    }
+    if (sf->conflicted)
+    {
+        file_unlock(sf);
+        return OFS_ENC_STORE_ECONFLICT;
+    }
     if (!sf->dirty)
     {
         file_unlock(sf);
@@ -1900,21 +1995,39 @@ int ofs_enc_store_flush(ofs_enc_handle *h, PVFS_credential *cred)
         file_unlock(sf);
         return -PVFS_EIO;
     }
+    sweep_orphans(sf->fs_id, sf->path, cred);
     ret = publish_rewrite(sf, cred);
     if (ret == 0)
-    {
         sf->dirty = 0;
-        sf->nranges = 0;
-        sf->full_dirty = 0;
-        if (sf->base)
-        {
-            free(sf->base);
-            sf->base = NULL;
-            sf->base_size = 0;
-        }
-    }
     else
         log_msg("ofs-enc-store: flush failed");
+    file_unlock(sf);
+    if (ret == OFS_ENC_STORE_ECONFLICT)
+    {
+        g_ops.mutex_lock(g_ops.ctx);
+        file_lock(sf);
+        detach_shared_locked(sf);
+        file_unlock(sf);
+        g_ops.mutex_unlock(g_ops.ctx);
+    }
+    return ret;
+}
+
+int ofs_enc_store_refresh(ofs_enc_handle *h, PVFS_credential *cred)
+{
+    struct shared_file *sf;
+    int ret;
+
+    if (h == NULL || h->sf == NULL)
+        return -PVFS_EINVAL;
+    sf = h->sf;
+    file_lock(sf);
+    if (sf->dead || sf->dirty)
+    {
+        file_unlock(sf);
+        return sf->dead ? -PVFS_ENOENT : 0;
+    }
+    ret = reload_from_path(sf, cred);
     file_unlock(sf);
     return ret;
 }
@@ -1923,20 +2036,40 @@ int ofs_enc_store_truncate(ofs_enc_handle *h, PVFS_credential *cred,
                            uint64_t new_size)
 {
     struct shared_file *sf;
-    unsigned char *grown;
     int ret;
 
     if (h == NULL || h->sf == NULL)
         return -PVFS_EINVAL;
     sf = h->sf;
     file_lock(sf);
+    if (sf->dead)
+    {
+        file_unlock(sf);
+        return 0;
+    }
+    if (sf->conflicted)
+    {
+        file_unlock(sf);
+        return OFS_ENC_STORE_ECONFLICT;
+    }
     if (!sf->encrypted)
     {
         file_unlock(sf);
         return -PVFS_EINVAL;
     }
-    ret = cred_allows(sf->ref, cred, 1);
-    if (ret == 0 && !sf->dirty)
+    if (!h->write_checked)
+    {
+        ret = cred_allows(sf->ref, cred, 1);
+        if (ret != 0 && reload_from_path(sf, cred) == 0)
+            ret = cred_allows(sf->ref, cred, 1);
+        if (ret != 0)
+        {
+            file_unlock(sf);
+            return ret;
+        }
+        h->write_checked = 1;
+    }
+    if (!sf->dirty)
         ret = reload_from_path(sf, cred);
     if (ret != 0)
     {
@@ -1954,31 +2087,12 @@ int ofs_enc_store_truncate(ofs_enc_handle *h, PVFS_credential *cred,
         return -PVFS_ENOMEM;
     }
     ret = cache_load(sf, cred);
-    if (ret == 0 && sf->base == NULL)
-    {
-        sf->base_size = sf->plain_size;
-        sf->base = (unsigned char *) malloc((size_t) (sf->base_size ? sf->base_size : 1));
-        if (sf->base && sf->base_size)
-            memcpy(sf->base, sf->cache, (size_t) sf->base_size);
-    }
-    if (ret == 0 && new_size > sf->cache_cap)
-    {
-        grown = (unsigned char *) realloc(sf->cache, (size_t) (new_size ? new_size : 1));
-        if (grown == NULL)
-            ret = -PVFS_ENOMEM;
-        else
-        {
-            sf->cache = grown;
-            sf->cache_cap = new_size ? new_size : 1;
-        }
-    }
+    if (ret == 0)
+        ret = cache_grow(sf, new_size ? new_size : 1);
     if (ret == 0 && new_size > sf->plain_size)
         memset(sf->cache + sf->plain_size, 0, (size_t) (new_size - sf->plain_size));
     if (ret == 0)
     {
-        note_range(sf, new_size < sf->plain_size ? new_size : sf->plain_size,
-                   new_size < sf->plain_size ? sf->plain_size - new_size
-                                             : new_size - sf->plain_size);
         sf->plain_size = new_size;
         sf->dirty = 1;
     }
@@ -1992,8 +2106,10 @@ int ofs_enc_store_set_path(ofs_enc_handle *h, const char *fs_path)
     if (h == NULL || h->sf == NULL || fs_path == NULL)
         return -PVFS_EINVAL;
     g_ops.mutex_lock(g_ops.ctx);
+    file_lock(h->sf);
     strncpy(h->sf->path, fs_path, sizeof(h->sf->path) - 1);
     h->sf->path[sizeof(h->sf->path) - 1] = '\0';
+    file_unlock(h->sf);
     g_ops.mutex_unlock(g_ops.ctx);
     return 0;
 }
@@ -2016,8 +2132,25 @@ void ofs_enc_store_invalidate(PVFS_fs_id fs_id, const char *fs_path)
              (strncmp(sf->path, fs_path, n) == 0 && sf->path[n] == '/')))
         {
             *pp = sf->next;
-            wipe_shared(sf);
-            free(sf);
+            sf->next = NULL;
+            file_lock(sf);
+            sf->dead = 1;
+            sf->dirty = 0;
+            if (sf->cache)
+            {
+                OPENSSL_cleanse(sf->cache, (size_t) sf->cache_cap);
+                free(sf->cache);
+                sf->cache = NULL;
+                sf->cache_cap = 0;
+            }
+            if (sf->refs <= 0)
+            {
+                file_unlock(sf);
+                wipe_shared(sf);
+                free(sf);
+            }
+            else
+                file_unlock(sf);
         }
         else
             pp = &sf->next;
@@ -2039,6 +2172,7 @@ void ofs_enc_store_rename_prefix(PVFS_fs_id fs_id, const char *old_path,
     {
         if (sf->fs_id != fs_id)
             continue;
+        file_lock(sf);
         if (strcmp(sf->path, old_path) == 0)
         {
             strncpy(sf->path, new_path, sizeof(sf->path) - 1);
@@ -2051,6 +2185,7 @@ void ofs_enc_store_rename_prefix(PVFS_fs_id fs_id, const char *old_path,
             strncpy(sf->path, next, sizeof(sf->path) - 1);
             sf->path[sizeof(sf->path) - 1] = '\0';
         }
+        file_unlock(sf);
     }
     g_ops.mutex_unlock(g_ops.ctx);
 }

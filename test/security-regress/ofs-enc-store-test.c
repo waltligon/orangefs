@@ -887,7 +887,7 @@ int main(int argc, char **argv)
         create_sealed("/enc-suite/enc/lockprobe", 0644);
         while (*nm) { h ^= (unsigned char)*nm++; h *= 1099511628211ull; }
         snprintf(lpath, sizeof(lpath), "/enc-suite/enc/.ofs1l.%016llx", h);
-        if (create_plain(lpath, 0666, &lref) == 0)
+        if (create_plain(lpath, 0666, &lref) == 0 || lookup_rel(lpath, &lref) == 0)
         {
             PVFS_ds_keyval k, v;
             char key[] = "user.ofs.enc.lck";
@@ -967,10 +967,11 @@ int main(int argc, char **argv)
             ofs_enc_store_open(g_fs, "/enc-suite/enc/rebase", ref, &g_cred, &h);
             ofs_enc_store_read(h, &g_cred, buf, 0, 6, &got);
             ofs_enc_store_close(h);
-            if (got == 6 && memcmp(buf, "CCCCBB", 6) == 0)
-                ok("append rebases onto a non-overlapping rewrite");
+            if (got == 4 && memcmp(buf, "CCCC", 4) == 0 &&
+                WIFEXITED(st) && WEXITSTATUS(st) != 0)
+                ok("conflict keeps the published version and reports conflict");
             else
-                bad("append rebases onto a non-overlapping rewrite", (char *) buf);
+                bad("conflict keeps the published version and reports conflict", "");
         }
     }
 
@@ -1008,6 +1009,187 @@ int main(int argc, char **argv)
         }
         else
             bad("64 MiB rewrite", "malloc");
+    }
+
+    /* 1: invalidate must not free a shared entry an open handle still uses */
+    {
+        PVFS_object_ref ref;
+        ofs_enc_handle *h = NULL;
+        unsigned char buf[4];
+        uint32_t got = 0;
+        create_sealed("/enc-suite/enc/dead", 0644);
+        write_flush("/enc-suite/enc/dead", "dead", 4);
+        lookup_rel("/enc-suite/enc/dead", &ref);
+        ofs_enc_store_open(g_fs, "/enc-suite/enc/dead", ref, &g_cred, &h);
+        ofs_enc_store_invalidate(g_fs, "/enc-suite/enc/dead");
+        if (ofs_enc_store_write(h, &g_cred, "xxxx", 0, 4) == 0 &&
+            ofs_enc_store_flush(h, &g_cred) == 0)
+        {
+            ofs_enc_store_close(h);
+            ok("invalidate leaves an open handle safe to close");
+        }
+        else
+        {
+            ofs_enc_store_close(h);
+            bad("invalidate leaves an open handle safe to close", "");
+        }
+        (void) buf;
+        (void) got;
+    }
+
+    /* 3: a plaintext open is not rejected by the local permission check */
+    {
+        PVFS_object_ref ref;
+        PVFS_credential other = g_cred;
+        ofs_enc_handle *h = NULL;
+        if (create_plain("/enc-suite/plain/noperm", 0000, &ref) != 0)
+            lookup_rel("/enc-suite/plain/noperm", &ref);
+        other.userid = g_cred.userid + 1;
+        if (ofs_enc_store_open(g_fs, "/enc-suite/plain/noperm", ref, &other, &h) == 0)
+        {
+            ofs_enc_store_close(h);
+            ok("plaintext open is left to the server");
+        }
+        else
+            bad("plaintext open is left to the server", "");
+    }
+
+    /* 3: a second credential joining an encrypted entry is checked */
+    {
+        PVFS_object_ref ref;
+        PVFS_credential other = g_cred;
+        ofs_enc_handle *a = NULL, *b = NULL;
+        create_sealed("/enc-suite/enc/join", 0600);
+        lookup_rel("/enc-suite/enc/join", &ref);
+        ofs_enc_store_open(g_fs, "/enc-suite/enc/join", ref, &g_cred, &a);
+        other.userid = g_cred.userid + 1;
+        if (ofs_enc_store_open(g_fs, "/enc-suite/enc/join", ref, &other, &b) != 0)
+            ok("second credential is checked before joining");
+        else
+        {
+            ofs_enc_store_close(b);
+            bad("second credential is checked before joining", "");
+        }
+        ofs_enc_store_close(a);
+    }
+
+    /* 4: a waiter outlasts a lease longer than the old 20 s give-up */
+    {
+        char lpath[256];
+        PVFS_object_ref lref;
+        unsigned long long hsh = 14695981039346656037ull;
+        const char *nm = "longlease";
+        uint64_t t0, t1;
+        create_sealed("/enc-suite/enc/longlease", 0644);
+        while (*nm) { hsh ^= (unsigned char)*nm++; hsh *= 1099511628211ull; }
+        snprintf(lpath, sizeof(lpath), "/enc-suite/enc/.ofs1l.%016llx", hsh);
+        if (create_plain(lpath, 0666, &lref) == 0 || lookup_rel(lpath, &lref) == 0)
+        {
+            PVFS_ds_keyval k, v;
+            char key[] = "user.ofs.enc.lck";
+            char val[] = "OFSLOCK2 id=bbbbbbbbbbbbbbbb seq=1 tmp=-";
+            memset(&k, 0, sizeof(k));
+            memset(&v, 0, sizeof(v));
+            k.buffer = key; k.buffer_sz = (int32_t) sizeof(key);
+            v.buffer = val; v.buffer_sz = (int32_t) sizeof(val);
+            PVFS_sys_seteattr(lref, &g_cred, &k, &v, 0, NULL);
+            ofs_enc_store_set_lease_ms(25000);
+            t0 = now_ms();
+            if (write_flush("/enc-suite/enc/longlease", "after-lease", 11) == 0)
+            {
+                t1 = now_ms();
+                printf("TIME long-lease-wait-ms=%llu\n",
+                       (unsigned long long) (t1 - t0));
+                ok("stale lock is cleared after a lease longer than 20 s");
+            }
+            else
+                bad("stale lock is cleared after a lease longer than 20 s", "");
+            ofs_enc_store_set_lease_ms(2000);
+        }
+        else
+            bad("stale lock is cleared after a lease longer than 20 s", "plant");
+    }
+
+    /* 5: published ref is the staged handle */
+    {
+        PVFS_object_ref before, after, live;
+        ofs_enc_handle *h = NULL;
+        create_sealed("/enc-suite/enc/pubref", 0644);
+        lookup_rel("/enc-suite/enc/pubref", &before);
+        ofs_enc_store_open(g_fs, "/enc-suite/enc/pubref", before, &g_cred, &h);
+        ofs_enc_store_write(h, &g_cred, "pub", 0, 3);
+        ofs_enc_store_flush(h, &g_cred);
+        live = ofs_enc_store_ref(h);
+        lookup_rel("/enc-suite/enc/pubref", &after);
+        if (live.handle == after.handle && live.handle != before.handle)
+            ok("publish stores the staged handle");
+        else
+            bad("publish stores the staged handle", "");
+        ofs_enc_store_close(h);
+    }
+
+    /* 6: reopening a clean entry sees a replacement written by another handle */
+    {
+        PVFS_object_ref ref;
+        ofs_enc_handle *a = NULL, *b = NULL;
+        unsigned char buf[8];
+        uint32_t got = 0;
+        create_sealed("/enc-suite/enc/reopen", 0644);
+        write_flush("/enc-suite/enc/reopen", "one", 3);
+        lookup_rel("/enc-suite/enc/reopen", &ref);
+        ofs_enc_store_open(g_fs, "/enc-suite/enc/reopen", ref, &g_cred, &a);
+        write_flush("/enc-suite/enc/reopen", "two!", 4);
+        lookup_rel("/enc-suite/enc/reopen", &ref);
+        ofs_enc_store_open(g_fs, "/enc-suite/enc/reopen", ref, &g_cred, &b);
+        ofs_enc_store_read(b, &g_cred, buf, 0, 4, &got);
+        if (got == 4 && memcmp(buf, "two!", 4) == 0)
+            ok("reopen refreshes a clean shared entry");
+        else
+            bad("reopen refreshes a clean shared entry", "");
+        ofs_enc_store_close(b);
+        ofs_enc_store_close(a);
+    }
+
+    /* 7: refresh updates the handle after another writer replaces the object */
+    {
+        PVFS_object_ref ref, live;
+        ofs_enc_handle *h = NULL;
+        create_sealed("/enc-suite/enc/refresh", 0644);
+        write_flush("/enc-suite/enc/refresh", "old", 3);
+        lookup_rel("/enc-suite/enc/refresh", &ref);
+        ofs_enc_store_open(g_fs, "/enc-suite/enc/refresh", ref, &g_cred, &h);
+        write_flush("/enc-suite/enc/refresh", "new", 3);
+        if (ofs_enc_store_refresh(h, &g_cred) == 0)
+        {
+            live = ofs_enc_store_ref(h);
+            lookup_rel("/enc-suite/enc/refresh", &ref);
+            if (live.handle == ref.handle)
+                ok("refresh reloads the current object");
+            else
+                bad("refresh reloads the current object", "");
+        }
+        else
+            bad("refresh reloads the current object", "refresh");
+        ofs_enc_store_close(h);
+    }
+
+    /* 9: path update and read use one lock order */
+    {
+        PVFS_object_ref ref;
+        ofs_enc_handle *h = NULL;
+        unsigned char buf[4];
+        uint32_t got = 0;
+        create_sealed("/enc-suite/enc/pathlock", 0644);
+        write_flush("/enc-suite/enc/pathlock", "path", 4);
+        lookup_rel("/enc-suite/enc/pathlock", &ref);
+        ofs_enc_store_open(g_fs, "/enc-suite/enc/pathlock", ref, &g_cred, &h);
+        ofs_enc_store_set_path(h, "/enc-suite/enc/pathlock");
+        ofs_enc_store_read(h, &g_cred, buf, 0, 4, &got);
+        if (got == 4 && memcmp(buf, "path", 4) == 0)
+            ok("path update keeps the handle readable");
+        else
+            bad("path update keeps the handle readable", "");
+        ofs_enc_store_close(h);
     }
 
     printf("RESULT pass=%d fail=%d\n", g_pass, g_fail);
