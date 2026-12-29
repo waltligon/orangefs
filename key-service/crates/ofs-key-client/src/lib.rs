@@ -79,6 +79,7 @@ pub struct Client {
     cache: Mutex<HashMap<CacheKey, CacheEnt>>,
     rt: tokio::runtime::Runtime,
     prefer: Mutex<usize>,
+    chunk_size: u32,
 }
 
 impl Client {
@@ -102,6 +103,7 @@ impl Client {
             cache: Mutex::new(HashMap::new()),
             rt,
             prefer: Mutex::new(0),
+            chunk_size: 65520,
         })
     }
 
@@ -126,9 +128,8 @@ impl Client {
             payload.extend_from_slice(&fs_id.to_le_bytes());
             payload.extend_from_slice(oid);
             put_kek_id(&mut payload, kek_id);
-            payload.extend_from_slice(&0u32.to_le_bytes());
-            payload.extend_from_slice(&0u32.to_le_bytes());
-            payload.extend_from_slice(&0u32.to_le_bytes());
+            payload.extend_from_slice(&self.chunk_size.to_le_bytes());
+            payload.push(1); // alg A256GCM
             let body = self.rpc(Op::CreateDek, &payload)?;
             if body.len() != 4 + 32 + 1 + WRAP_KS_LEN {
                 return Err("short create response".into());
@@ -158,9 +159,8 @@ impl Client {
         payload.extend_from_slice(&version_in.to_le_bytes());
         payload.push(wrapped_in.len() as u8);
         payload.extend_from_slice(wrapped_in);
-        payload.extend_from_slice(&0u32.to_le_bytes());
-        payload.extend_from_slice(&0u32.to_le_bytes());
-        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&self.chunk_size.to_le_bytes());
+        payload.push(1);
         let body = self.rpc(Op::Unwrap, &payload)?;
         if body.len() != 32 {
             return Err("short unwrap response".into());
@@ -172,6 +172,47 @@ impl Client {
             dek,
             version: version_in,
             wrapped: wrapped_in.to_vec(),
+        })
+    }
+
+    /// Send `depth` unwraps on one connection before reading replies.
+    /// Responses are matched by request id.
+    pub fn pipeline_unwrap(
+        &self,
+        fs_id: u32,
+        oid: &[u8; 16],
+        kek_id: &str,
+        wrapped: &[u8],
+        version: u32,
+        depth: usize,
+    ) -> Result<usize, String> {
+        self.rt.block_on(async {
+            let mut conn = self.connect(0).await?;
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&fs_id.to_le_bytes());
+            payload.extend_from_slice(oid);
+            put_kek_id(&mut payload, kek_id);
+            payload.extend_from_slice(&version.to_le_bytes());
+            payload.push(wrapped.len() as u8);
+            payload.extend_from_slice(wrapped);
+            payload.extend_from_slice(&self.chunk_size.to_le_bytes());
+            payload.push(1);
+            for i in 0..depth {
+                let frame = encode_frame(Op::Unwrap, i as u32 + 1, &payload);
+                conn.tls.write_all(&frame).await.map_err(|e| e.to_string())?;
+            }
+            let mut seen = 0usize;
+            for _ in 0..depth {
+                let mut lenb = [0u8; 4];
+                conn.tls.read_exact(&mut lenb).await.map_err(|e| e.to_string())?;
+                let n = u32::from_le_bytes(lenb) as usize;
+                let mut body = vec![0u8; n];
+                conn.tls.read_exact(&mut body).await.map_err(|e| e.to_string())?;
+                if body[1] == Status::Ok as u8 {
+                    seen += 1;
+                }
+            }
+            Ok(seen)
         })
     }
 
@@ -189,9 +230,8 @@ impl Client {
             one.extend_from_slice(&ver.to_le_bytes());
             one.push(wrapped.len() as u8);
             one.extend_from_slice(wrapped);
-            one.extend_from_slice(&0u32.to_le_bytes());
-            one.extend_from_slice(&0u32.to_le_bytes());
-            one.extend_from_slice(&0u32.to_le_bytes());
+            one.extend_from_slice(&self.chunk_size.to_le_bytes());
+            one.push(1);
             payload.extend_from_slice(&(one.len() as u16).to_le_bytes());
             payload.extend_from_slice(&one);
         }

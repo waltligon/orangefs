@@ -164,7 +164,7 @@ pub fn wrap_aad(
     kek_id: &str,
     version: u32,
     chunk_size: u32,
-    plaintext_size: u64,
+    alg: u8,
 ) -> Vec<u8> {
     let mut a = Vec::with_capacity(64 + kek_id.len());
     put_lp(&mut a, WRAP_LABEL);
@@ -173,15 +173,25 @@ pub fn wrap_aad(
     put_lp(&mut a, kek_id.as_bytes());
     a.extend_from_slice(&version.to_le_bytes());
     a.extend_from_slice(&chunk_size.to_le_bytes());
-    a.extend_from_slice(&plaintext_size.to_le_bytes());
+    a.push(alg);
     a
 }
 
+/// AES-based subkey derivation.  Measured faster than HKDF-SHA256 and
+/// XChaCha20-Poly1305 on this class of CPU; see the design doc.
 fn wrap_subkey(kek: &[u8; KEK_LEN], salt: &[u8; WRAP_SALT_LEN]) -> Result<[u8; 32], ProtoError> {
-    let hk = hkdf::Hkdf::<Sha256>::new(Some(salt), kek);
+    use aes::cipher::{BlockEncrypt, KeyInit};
+    let cipher = aes::Aes256::new_from_slice(kek).map_err(|_| ProtoError::Crypto)?;
     let mut out = [0u8; 32];
-    hk.expand(b"OFS-KEY-WRAP-v2", &mut out)
-        .map_err(|_| ProtoError::Crypto)?;
+    let mut b0 = [0u8; 16];
+    let mut b1 = [0u8; 16];
+    b0.copy_from_slice(salt);
+    b1.copy_from_slice(salt);
+    b1[15] ^= 1;
+    cipher.encrypt_block((&mut b0).into());
+    cipher.encrypt_block((&mut b1).into());
+    out[..16].copy_from_slice(&b0);
+    out[16..].copy_from_slice(&b1);
     Ok(out)
 }
 
@@ -195,7 +205,7 @@ pub fn wrap_dek(
     kek_id: &str,
     version: u32,
     chunk_size: u32,
-    plaintext_size: u64,
+    alg: u8,
 ) -> Result<[u8; WRAP_KS_LEN], ProtoError> {
     let mut salt = [0u8; WRAP_SALT_LEN];
     rand::thread_rng().fill_bytes(&mut salt);
@@ -204,7 +214,7 @@ pub fn wrap_dek(
     sub.zeroize();
     let mut nonce = [0u8; NONCE_LEN];
     rand::thread_rng().fill_bytes(&mut nonce);
-    let aad = wrap_aad(fs_id, oid, kek_id, version, chunk_size, plaintext_size);
+    let aad = wrap_aad(fs_id, oid, kek_id, version, chunk_size, alg);
     let ct = cipher
         .encrypt(
             Nonce::from_slice(&nonce),
@@ -232,7 +242,7 @@ pub fn unwrap_dek(
     kek_id: &str,
     version: u32,
     chunk_size: u32,
-    plaintext_size: u64,
+    alg: u8,
 ) -> Result<[u8; DEK_LEN], ProtoError> {
     if wrapped.len() != WRAP_KS_LEN {
         return Err(ProtoError::Crypto);
@@ -242,7 +252,7 @@ pub fn unwrap_dek(
     let mut sub = wrap_subkey(kek, &salt)?;
     let cipher = Aes256Gcm::new_from_slice(&sub).map_err(|_| ProtoError::Crypto)?;
     sub.zeroize();
-    let aad = wrap_aad(fs_id, oid, kek_id, version, chunk_size, plaintext_size);
+    let aad = wrap_aad(fs_id, oid, kek_id, version, chunk_size, alg);
     let nonce_at = WRAP_SALT_LEN;
     let pt = cipher
         .decrypt(
@@ -667,20 +677,20 @@ mod tests {
         let kek = [7u8; 32];
         let dek = [9u8; 32];
         let oid = oid_from_handle(1, 42);
-        let w = wrap_dek(&kek, &dek, 1, &oid, "org/a", 3, 65520, 100).unwrap();
-        let got = unwrap_dek(&kek, &w, 1, &oid, "org/a", 3, 65520, 100).unwrap();
+        let w = wrap_dek(&kek, &dek, 1, &oid, "org/a", 3, 65520, 1).unwrap();
+        let got = unwrap_dek(&kek, &w, 1, &oid, "org/a", 3, 65520, 1).unwrap();
         assert_eq!(got, dek);
-        assert!(unwrap_dek(&kek, &w, 2, &oid, "org/a", 3, 65520, 100).is_err());
+        assert!(unwrap_dek(&kek, &w, 2, &oid, "org/a", 3, 65520, 1).is_err());
         let mut oid2 = oid;
         oid2[0] ^= 1;
-        assert!(unwrap_dek(&kek, &w, 1, &oid2, "org/a", 3, 65520, 100).is_err());
-        assert!(unwrap_dek(&kek, &w, 1, &oid, "org/b", 3, 65520, 100).is_err());
-        assert!(unwrap_dek(&kek, &w, 1, &oid, "org/a", 4, 65520, 100).is_err());
+        assert!(unwrap_dek(&kek, &w, 1, &oid2, "org/a", 3, 65520, 1).is_err());
+        assert!(unwrap_dek(&kek, &w, 1, &oid, "org/b", 3, 65520, 1).is_err());
+        assert!(unwrap_dek(&kek, &w, 1, &oid, "org/a", 4, 65520, 1).is_err());
         assert!(unwrap_dek(&kek, &w, 1, &oid, "org/a", 3, 65521, 100).is_err());
-        assert!(unwrap_dek(&kek, &w, 1, &oid, "org/a", 3, 65520, 101).is_err());
+        assert!(unwrap_dek(&kek, &w, 1, &oid, "org/a", 3, 65520, 2).is_err());
         let mut tampered = w;
         tampered[20] ^= 1;
-        assert!(unwrap_dek(&kek, &tampered, 1, &oid, "org/a", 3, 65520, 100).is_err());
+        assert!(unwrap_dek(&kek, &tampered, 1, &oid, "org/a", 3, 65520, 1).is_err());
     }
 
     #[test]

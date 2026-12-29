@@ -298,10 +298,13 @@ async fn serve_conn(
             .ok_or_else(|| format!("unmapped identity {cn}"))?
     };
 
-    let (mut rd, mut wr) = tokio::io::split(tls);
+    let (mut rd, wr) = tokio::io::split(tls);
+    let wr = std::sync::Arc::new(tokio::sync::Mutex::new(wr));
+    let inflight = std::sync::Arc::new(tokio::sync::Semaphore::new(32));
     let mut buf = Vec::with_capacity(8192);
     let mut tmp = [0u8; 8192];
     let started = std::time::Instant::now();
+    let identity = std::sync::Arc::new(identity);
     loop {
         if started.elapsed() > std::time::Duration::from_secs(3600) {
             return Err("connection lifetime exceeded".into());
@@ -326,17 +329,33 @@ async fn serve_conn(
                     let req_id = frame.req_id;
                     let payload = frame.payload.to_vec();
                     buf.drain(..used);
-                    let reply = if is_replica && op == Op::RaftRpc {
-                        raft_reply(&svc, &payload).await
-                    } else if is_replica {
-                        handler::Reply { status: Status::Denied, payload: vec![] }
-                    } else if op == Op::Rotate {
-                        rotate_reply(&svc, &identity, &payload).await
-                    } else {
-                        handle(&svc, &identity, op, &payload)
-                    };
-                    let out = encode_response(req_id, reply.status, &reply.payload);
-                    wr.write_all(&out).await.map_err(|e| e.to_string())?;
+                    let permit = inflight.clone().acquire_owned().await.map_err(|e| e.to_string())?;
+                    let svc = svc.clone();
+                    let identity = identity.clone();
+                    let wr = wr.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let reply = if is_replica && op == Op::RaftRpc {
+                            raft_reply(&svc, &payload).await
+                        } else if is_replica {
+                            handler::Reply { status: Status::Denied, payload: vec![] }
+                        } else if op == Op::Rotate {
+                            rotate_reply(&svc, &identity, &payload).await
+                        } else {
+                            // Audit waits must not stall the reader.  The writer
+                            // still groups records across connections.
+                            tokio::task::spawn_blocking({
+                                let svc = svc.clone();
+                                let identity = identity.clone();
+                                move || handle(&svc, &identity, op, &payload)
+                            })
+                            .await
+                            .unwrap_or(handler::Reply { status: Status::Unavailable, payload: vec![] })
+                        };
+                        let out = encode_response(req_id, reply.status, &reply.payload);
+                        let mut w = wr.lock().await;
+                        let _ = w.write_all(&out).await;
+                    });
                 }
                 Err(_) => return Err("bad frame".into()),
             }

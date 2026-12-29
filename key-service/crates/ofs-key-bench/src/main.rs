@@ -25,6 +25,8 @@ struct Args {
     mode: String,
     #[arg(long)]
     pin: Option<usize>,
+    #[arg(long, default_value_t = 1)]
+    pipeline: usize,
 }
 
 fn pct(sorted: &[u64], p: f64) -> u64 {
@@ -72,6 +74,7 @@ fn main() {
         let wrapped = wrapped.clone();
         let mode = args.mode.clone();
         let fs = args.fs;
+        let pipe = args.pipeline.max(1);
         handles.push(std::thread::spawn(move || {
             let mut lats = Vec::new();
             let mut n = 0u64;
@@ -103,6 +106,11 @@ fn main() {
                     }
                     client.unwrap_batch(&items).expect("batch unwrap");
                     n += batch as u64;
+                } else if mode == "pipeline" {
+                    let got = client
+                        .pipeline_unwrap(fs, &oid, &kek, &wrapped, ver, pipe)
+                        .expect("pipeline");
+                    n += got as u64;
                 } else {
                     // bypass client DEK cache by using the raw path through
                     // get_dek after purge would hide service latency; use a
