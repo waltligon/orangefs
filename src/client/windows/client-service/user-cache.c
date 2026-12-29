@@ -75,6 +75,16 @@ int add_cache_user(char *user_name,
 
     /* set timeout of cache entry no greater than credential timeout */
     entry->expires = expires;
+    if (entry->expires == NULL && credential->timeout > 0)
+    {
+        entry->expires = ASN1_UTCTIME_new();
+        if (entry->expires == NULL)
+        {
+            client_debug("   add_cache_user: out of memory\n");
+            return -1;
+        }
+        ASN1_UTCTIME_set(entry->expires, credential->timeout);
+    }
     if (entry->expires != NULL && 
         ASN1_UTCTIME_cmp_time_t(entry->expires, credential->timeout) == 1)
     {
@@ -120,6 +130,32 @@ int get_cache_user(char *user_name,
     {
         /* if cache hit -- return credential */
         entry = qhash_entry(link, struct user_entry, hash_link);
+        /* an expired credential must be minted again, not reused */
+        if ((entry->expires != NULL &&
+             ASN1_UTCTIME_cmp_time_t(entry->expires, time(NULL)) == -1) ||
+            (entry->credential.timeout > 0 &&
+             (PVFS_time) time(NULL) >= entry->credential.timeout))
+        {
+            PVFS_credential fresh;
+            PVFS_gid gid = entry->credential.num_groups > 0 ?
+                           entry->credential.group_array[0] : 0;
+            PVFS_uid uid = entry->credential.userid;
+
+            memset(&fresh, 0, sizeof(fresh));
+            if (goptions->user_mode == USER_MODE_LIST &&
+                init_credential(uid, &gid, 1, NULL, NULL, &fresh) == 0)
+            {
+                PINT_cleanup_credential(&entry->credential);
+                entry->credential = fresh;
+                if (entry->expires != NULL)
+                    ASN1_UTCTIME_set(entry->expires, fresh.timeout);
+                PINT_copy_credential(&entry->credential, credential);
+                gen_mutex_unlock(&user_cache_mutex);
+                return 0;
+            }
+            gen_mutex_unlock(&user_cache_mutex);
+            return 1;
+        }
         PINT_copy_credential(&(entry->credential), credential);
         if (goptions->user_mode != USER_MODE_SERVER)
         {

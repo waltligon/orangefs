@@ -377,6 +377,8 @@ static NTSTATUS ofs_GetVolumeInfo(FSP_FILE_SYSTEM *FileSystem,
     memset(&cred, 0, sizeof(cred));
     ret = get_system_credential(&cred);
     if (ret == 0)
+        ret = apply_mount_key(m, &cred);
+    if (ret == 0)
         ret = fs_get_diskfreespace_on(m->fs_id, &cred, &free_bytes,
                                       &total_bytes);
     cleanup_credential(&cred);
@@ -436,6 +438,8 @@ static NTSTATUS ofs_GetSecurityByName(FSP_FILE_SYSTEM *FileSystem,
     memset(&cred, 0, sizeof(cred));
     memset(&attr, 0, sizeof(attr));
     ret = get_system_credential(&cred);
+    if (ret == 0)
+        ret = apply_mount_key(m, &cred);
     if (ret == 0)
         ret = sys_lookup_follow_links(m->fs_id, fs_path, &cred, &resp, &attr);
     if (ret != 0)
@@ -1182,6 +1186,8 @@ static int resolve_mount(orangefs_mount_t *m, char *err, size_t err_len)
     /* the mount root must exist */
     memset(&cred, 0, sizeof(cred));
     ret = get_system_credential(&cred);
+    if (ret == 0)
+        ret = apply_mount_key(m, &cred);
     if (ret == 0)
         ret = fs_lookup_on(fs_id, m->cfg.root, &cred, &root);
     cleanup_credential(&cred);

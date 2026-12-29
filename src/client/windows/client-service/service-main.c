@@ -856,6 +856,23 @@ DWORD WINAPI main_loop(LPVOID poptions)
     }
 
     /* init file systems */
+#ifdef ORANGEFS_WINFSP
+    {
+        int i, uri_only = options->mounts.count > 0;
+        for (i = 0; i < options->mounts.count; i++)
+        {
+            if (options->mounts.mounts[i].fs_kind != OFS_FS_SPEC_URI)
+                uri_only = 0;
+        }
+        /* URI mounts add their file systems themselves; a tabfile is
+           only required for legacy or named file-system mounts */
+        if (uri_only)
+        {
+            ret = 0;
+            goto fs_ready;
+        }
+    }
+#endif
     if (tabfile)
     {
         service_debug("Using tabfile: %s\n", tabfile);
@@ -876,6 +893,9 @@ DWORD WINAPI main_loop(LPVOID poptions)
         report_error("GetModuleFileName failed: ", GetLastError());
     }
 
+#ifdef ORANGEFS_WINFSP
+fs_ready:
+#endif
     /*** main loop - run dokan client ***/
     if (is_running && ret == 0)
     {

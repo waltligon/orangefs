@@ -6,7 +6,7 @@
   WinFsp DLL is missing.
 -->
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
-  <Product Id="*"
+  <Product Id="B7E4C2A1-6D90-4F3B-9C18-2A5E7D4B8F01"
            Name="OrangeFS WinFsp Client"
            Language="1033"
            Version="$(var.ProductVersion)"
