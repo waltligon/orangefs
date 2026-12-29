@@ -33,6 +33,26 @@ $CC -std=gnu99 -O2 -Wall -DOFS_ENC_STORE_FAULTS \
 "$TEST" "$MNT" "$RING"
 rc=$?
 
+# Denied reads and writes must fail promptly, and chmod must renew access.
+PERM=/tmp/io-perm-timing.$$
+$CC -std=gnu99 -O2 -Wall \
+  -I"$INST/include" -I"$ROOT/include" -I"$ROOT/src/common/misc" -I"$ROOT" \
+  "$ROOT/test/security-regress/io-perm-timing.c" \
+  -o "$PERM" -L"$LIBDIR" -lpvfs2 -lpthread
+if ! "$PERM" "$MNT"; then
+  rc=1
+fi
+# PKI admin may be root.  Time the denial as the mapped docker user.
+if [ -n "${PVFS2CERT_FILE:-}" ] && [ -f "$(dirname "$PVFS2CERT_FILE")/docker.pem" ]; then
+  "$BINDIR/pvfs2-chmod" 0600 "$MNT/enc-suite/io-perm-timing.bin" 2>/dev/null || true
+  if ! PVFS2CERT_FILE="$(dirname "$PVFS2CERT_FILE")/docker.pem" \
+       PVFS2KEY_FILE="$(dirname "$PVFS2CERT_FILE")/docker.key" \
+       "$PERM" "$MNT/enc-suite/io-perm-timing.bin" deny-only; then
+    rc=1
+  fi
+fi
+rm -f "$PERM"
+
 # Independent verification of one rewritten object.
 OBJ=$MNT/enc-suite/enc/a
 HDR=$("$BINDIR/pvfs2-xattr" -t -k user.ofs.enc.hdr "$OBJ" 2>/dev/null || true)

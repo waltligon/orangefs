@@ -398,6 +398,7 @@ PVFS_error PVFS_isys_io(PVFS_object_ref ref,
     sm_p->u.io.encoding = cur_fs->encoding;
     sm_p->u.io.stored_error_code = 0;
     sm_p->u.io.retry_count = 0;
+    sm_p->u.io.perm_renewed = 0;
     sm_p->msgarray_op.msgarray = NULL;
     sm_p->msgarray_op.count = 0;
     sm_p->u.io.datafile_index_array = NULL;
@@ -1564,9 +1565,15 @@ static PINT_sm_action io_datafile_complete_operations(struct PINT_smcb *smcb,
                          __func__, buf, sm_p->u.io.msgpair_completion_count);
 
             js_p->error_code = ret;
-            /* if recv failed, probably have to do the send again too */
-            cur_ctx->msg_send_has_been_posted = 0;
-            cur_ctx->msg_recv_has_been_posted = 0;
+            /* A permission denial is not transient.  Leave the msgpair
+               completed so the error is returned instead of retried.
+               Capability renewal, if needed, happens once in cleanup. */
+            if (ret != -PVFS_EACCES && ret != -PVFS_EPERM)
+            {
+                /* if recv failed, probably have to do the send again too */
+                cur_ctx->msg_send_has_been_posted = 0;
+                cur_ctx->msg_recv_has_been_posted = 0;
+            }
             goto check_next_step;
         }
 
@@ -1726,8 +1733,12 @@ static PINT_sm_action io_datafile_complete_operations(struct PINT_smcb *smcb,
             gossip_debug(GOSSIP_IO_DEBUG,
                          "%s: write-ack failed, retrying from msgpair\n",
                          __func__);
-            cur_ctx->msg_send_has_been_posted = 0;
-            cur_ctx->msg_recv_has_been_posted = 0;
+            if (js_p->error_code != -PVFS_EACCES &&
+                js_p->error_code != -PVFS_EPERM)
+            {
+                cur_ctx->msg_send_has_been_posted = 0;
+                cur_ctx->msg_recv_has_been_posted = 0;
+            }
         }
         else
         {
@@ -2258,6 +2269,23 @@ static PINT_sm_action io_cleanup(
         }
         PINT_client_capcache_invalidate(sm_p->object_ref,local_uid);
 
+        js_p->error_code = IO_RENEW_CAPABILITY;
+        return SM_ACTION_COMPLETE;
+    }
+
+    /* A cached capability can deny access after chmod granted it.
+       Renew once, then return the denial if the new capability still fails. */
+    if ((js_p->error_code == -PVFS_EACCES || js_p->error_code == -PVFS_EPERM) &&
+        !sm_p->u.io.perm_renewed)
+    {
+        sm_p->u.io.perm_renewed = 1;
+        local_uid = PINT_HINT_GET_LOCAL_UID(sm_p->hints);
+        if (local_uid == -1)
+        {
+           local_uid = PINT_util_getuid();
+           PVFS_hint_add(&sm_p->hints,PVFS_HINT_LOCAL_UID_NAME,sizeof(PVFS_uid),&local_uid);
+        }
+        PINT_client_capcache_invalidate(sm_p->object_ref, local_uid);
         js_p->error_code = IO_RENEW_CAPABILITY;
         return SM_ACTION_COMPLETE;
     }
