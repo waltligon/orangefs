@@ -264,8 +264,8 @@ PY
     ( printf 'B' >> "$MNT/mix/enc-a/secret.txt" ) &
     race_b=$!
     wait "$race_a" "$race_b"
-    if "$ENC" get --kek-ring "$WORKDIR/kek.ring" "$FS/mix/enc-a/secret.txt" - >/dev/null \
-        && [ "$(wc -c < "$MNT/mix/enc-a/secret.txt" | tr -d ' ')" -ge 22 ]; then
+    raced="$(PVFS2TAB_FILE="$TAB" PVFS2KEY_FILE="$KEY" "$ENC" get --kek-ring "$WORKDIR/kek.ring" "$FS/mix/enc-a/secret.txt" -)"
+    if printf '%s' "$raced" | grep -q A && printf '%s' "$raced" | grep -q B; then
         pass "racing appends leave a decryptable OFSENC1 object"
     else
         fail "racing encrypted appends"
