@@ -1289,6 +1289,15 @@ static int dbpf_keyval_write_list_op_svc(struct dbpf_op *op_p)
 
         ret = dbpf_db_get(op_p->coll_p->keyval_db, &key, &data);
 
+        /* XATTR_CREATE (no overwrite): an existing key is an error. The
+         * single-key path enforces this with putonce; the list path used by
+         * seteattr must too, or "create only" xattrs are not exclusive. */
+        if (ret == 0 && (op_p->flags & TROVE_NOOVERWRITE))
+        {
+            ret = -TROVE_EEXIST;
+            goto return_error;
+        }
+
         /* Do not worry about the case where the key is there but the data
          * is simply too big for the temporary data buffer used
          */
