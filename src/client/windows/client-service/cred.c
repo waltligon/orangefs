@@ -279,8 +279,10 @@ int init_credential(PVFS_uid uid,
     memcpy(cred->group_array, group_array, sizeof(PVFS_gid) * num_groups);
     cred->userid = uid;
 
-    /* TODO: revise caching (use server timeout setting) */
-    cred->timeout = time(NULL) + PVFS2_SECURITY_TIMEOUT_MAX;
+    /* use the configured credential lifetime when set */
+    cred->timeout = time(NULL) +
+        (goptions->security_timeout > 0 ? goptions->security_timeout
+                                        : PVFS2_SECURITY_TIMEOUT_MAX);
 
     /* append certificate if necessary */
     if (cert != NULL)
@@ -296,8 +298,9 @@ int init_credential(PVFS_uid uid,
         cred->certificate.buf_size = cert->buf_size;
     }
   
-    /* sign credential depending on mode */
-    if (goptions->security_mode == SECURITY_MODE_KEY)
+    /* sign credential depending on mode; a per-mount key-file also signs */
+    if (goptions->security_mode == SECURITY_MODE_KEY ||
+        (key_file != NULL && goptions->security_mode != SECURITY_MODE_CERT))
     {
         if ((ret = sign_credential((key_file != NULL) ? 
                                     key_file : 

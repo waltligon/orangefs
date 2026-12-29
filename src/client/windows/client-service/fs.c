@@ -12,6 +12,7 @@
 
 #include <stdlib.h>
 #include <stdio.h>
+#include <string.h>
 #include <time.h>
 
 #include "pvfs2.h"
@@ -923,6 +924,65 @@ fs_io2_exit:
     PVFS_Request_free(&mem_req);
 
     return ret;
+}
+
+int fs_geteattr_on(PVFS_fs_id fs_id, char *fs_path,
+                   PVFS_credential *credential, const char *name,
+                   char *val, size_t val_len, size_t *read_len)
+{
+    PVFS_sysresp_lookup resp;
+    PVFS_ds_keyval k, v;
+    char key[128];
+    int ret;
+
+    if (fs_path == NULL || credential == NULL || name == NULL ||
+        val == NULL || read_len == NULL)
+        return -PVFS_EINVAL;
+
+    ret = sys_lookup_follow_links(fs_id, fs_path, credential, &resp, NULL);
+    if (ret != 0)
+        return ret;
+
+    memset(&k, 0, sizeof(k));
+    memset(&v, 0, sizeof(v));
+    strncpy(key, name, sizeof(key) - 1);
+    k.buffer = key;
+    k.buffer_sz = (int32_t) strlen(key) + 1;
+    v.buffer = val;
+    v.buffer_sz = (int32_t) val_len;
+    ret = PVFS_sys_geteattr(resp.ref, credential, &k, &v, NULL);
+    if (ret == -PVFS_ENOENT || ret == -PVFS_ENODATA)
+        return 1;
+    if (ret != 0)
+        return ret;
+    *read_len = (size_t) v.read_sz;
+    return 0;
+}
+
+int fs_seteattr_on(PVFS_fs_id fs_id, char *fs_path,
+                   PVFS_credential *credential, const char *name,
+                   const char *val)
+{
+    PVFS_sysresp_lookup resp;
+    PVFS_ds_keyval k, v;
+    char key[128];
+    int ret;
+
+    if (fs_path == NULL || credential == NULL || name == NULL || val == NULL)
+        return -PVFS_EINVAL;
+
+    ret = sys_lookup_follow_links(fs_id, fs_path, credential, &resp, NULL);
+    if (ret != 0)
+        return ret;
+
+    memset(&k, 0, sizeof(k));
+    memset(&v, 0, sizeof(v));
+    strncpy(key, name, sizeof(key) - 1);
+    k.buffer = key;
+    k.buffer_sz = (int32_t) strlen(key) + 1;
+    v.buffer = (void *) val;
+    v.buffer_sz = (int32_t) strlen(val) + 1;
+    return PVFS_sys_seteattr(resp.ref, credential, &k, &v, 0, NULL);
 }
 
 int fs_flush_on(PVFS_fs_id fs_id,

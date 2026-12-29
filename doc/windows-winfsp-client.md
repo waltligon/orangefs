@@ -102,6 +102,20 @@ Repeat `mount` to add more mounts, up to 16:
 | `signing-alg=<alg>` | Per-mount signature algorithm (`auto`, `ed25519`, ...) |
 | `read-only=yes\|no` | Mount the volume read-only |
 
+Global security keywords (same meaning as the Linux client):
+
+| Keyword | Meaning |
+|---|---|
+| `security-mode none\|default\|key\|certificate\|cert\|pki` | `none`/`default` leave credentials unsigned. `key` signs every credential in-process with `key-file`. `certificate`/`cert`/`pki` attach the user certificate and sign with that user's key |
+| `key-file <path>` | PEM private key used in key mode (Ed25519, ECDSA P-256/P-384, or RSA-PSS) |
+| `signing-alg <alg>` | `auto`, `ed25519`, `ecdsa-p256-sha256`, `ecdsa-p384-sha384`, `rsa-pss-sha256`, `rsa-pss-sha384`, or `legacy-rsa-sha1` |
+| `security-timeout <seconds>` | Credential lifetime. Defaults to the protocol maximum |
+| `user-mode list\|certificate\|server` | How a Windows user is mapped. Certificate security uses `server` unless `certificate` is set |
+| `cert-file` / `cert-dir-prefix <path>` | User certificate path; `%u` is replaced with the Windows user name |
+| `ca-file` / `ca-path <path>` | CA certificate used to validate user certificates |
+| `kek-file <path>` | 32-byte or 64-hex KEK for OFSENC1 objects |
+| `kek-ring <path>` | KEK ring (`<kek_id> <64 hex>` lines) used with directory encryption policies |
+
 Example:
 
     mount O:
@@ -122,6 +136,16 @@ The configuration is rejected if:
 
 A `-mount` argument on the command line replaces the configured mounts
 with that single mount.
+
+## Installer
+
+The GitHub Actions `windows-msvc` job builds `orangefs-client-winfsp-x64.msi`.
+The package installs the client, OpenSSL 3 and VC++ runtime DLLs, writes a
+sample `orangefs.cfg`, registers the `OrangeFS Client` service, and installs
+the WinFsp runtime MSI when WinFsp is not already present.
+
+    msiexec /i orangefs-client-winfsp-x64.msi
+    msiexec /x orangefs-client-winfsp-x64.msi
 
 ## Prerequisites
 

@@ -68,6 +68,8 @@ typedef struct
     char signing_alg[32];
     char cert_dir_prefix[MAX_PATH];
     char ca_file[MAX_PATH];
+    char kek_file[MAX_PATH];
+    char kek_ring[MAX_PATH];
     /* multi-filesystem mounts from repeated "mount" lines; when empty
        the single legacy mount_point is used */
     ofs_mount_list_t mounts;

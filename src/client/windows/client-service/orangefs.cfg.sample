@@ -25,5 +25,20 @@ mount C:\OrangeFS\project-a tcp://ofs-server.example.org:3334/orangefs root=/pro
 user-mode list
 user Administrator 1000:1000
 
+# Security: none (default), key, or certificate/pki.
+# security-mode key
+# key-file C:\OrangeFS\client-key.pem
+# signing-alg auto
+# security-timeout 3600
+#
+# security-mode pki
+# user-mode server
+# ca-file C:\OrangeFS\ca.pem
+# cert-dir-prefix C:\OrangeFS\certs\%u
+#
+# Optional client-side object encryption (OFSENC1), same format as pvfs2-enc
+# kek-file C:\OrangeFS\kek.bin
+# kek-ring C:\OrangeFS\kek.ring
+
 # Debug output (with -debug): to stderr instead of orangefs.log
 # debug-stderr

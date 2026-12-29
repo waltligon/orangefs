@@ -43,6 +43,7 @@
 #include "winfsp-util.h"
 #include "winfsp-fileinfo.h"
 #include "winfsp-interface.h"
+#include "winfsp-enc.h"
 
 extern PORANGEFS_OPTIONS goptions;
 
@@ -99,6 +100,7 @@ typedef struct {
     PVFS_credential credential;
     int is_dir;
     PVOID dir_buffer;
+    struct ofs_enc_file enc;
 } ofs_file_t;
 
 static ofs_mount_table_t g_mounts;    /* process-wide table of mounts */
@@ -281,6 +283,7 @@ static void free_file_context(ofs_file_t *f)
     if (f == NULL)
         return;
     FspFileSystemDeleteDirectoryBuffer(&f->dir_buffer);
+    ofs_enc_close(&f->enc);
     cleanup_credential(&f->credential);
     free(f);
 }
@@ -301,6 +304,18 @@ static NTSTATUS refresh_context(ofs_file_t *f, FSP_FSCTL_FILE_INFO *info)
 
     f->ref = resp.ref;
     f->is_dir = (attr.objtype & PVFS_TYPE_DIRECTORY) != 0;
+    if (!f->is_dir)
+    {
+        int eret = ofs_enc_detect(f->mount->fs_id, f->fs_path, &f->credential,
+                                  f->ref, &f->enc);
+        if (eret != 0)
+        {
+            PVFS_util_release_sys_attr(&attr);
+            return pvfs_status(eret);
+        }
+        if (f->enc.encrypted)
+            attr.size = (PVFS_size) f->enc.plain_size;
+    }
     if (info != NULL)
         attr_to_file_info(f->mount, &attr, resp.ref.handle,
                           ofs_fs_basename(f->fs_path), &f->credential, info);
@@ -318,6 +333,8 @@ static NTSTATUS context_info(ofs_file_t *f, FSP_FSCTL_FILE_INFO *info)
                            &resp, NULL);
     if (ret != 0)
         return pvfs_status(ret);
+    if (f->enc.encrypted)
+        resp.attr.size = (PVFS_size) f->enc.plain_size;
     attr_to_file_info(f->mount, &resp.attr, f->ref.handle,
                       ofs_fs_basename(f->fs_path), &f->credential, info);
     PVFS_util_release_sys_attr(&resp.attr);
@@ -488,6 +505,17 @@ static NTSTATUS ofs_Create(FSP_FILE_SYSTEM *FileSystem,
         return status;
     }
 
+    if (!(CreateOptions & FILE_DIRECTORY_FILE))
+    {
+        int eret = ofs_enc_prepare_create(m->fs_id, fs_path, &f->credential,
+                                          &f->enc);
+        if (eret != 0)
+        {
+            free_file_context(f);
+            return pvfs_status(eret);
+        }
+    }
+
     *PFileContext = f;
     return STATUS_SUCCESS;
 }
@@ -596,6 +624,19 @@ static NTSTATUS ofs_Read(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext,
     if (Length == 0)
         return STATUS_SUCCESS;
 
+    if (f->enc.encrypted)
+    {
+        uint32_t got = 0;
+        ret = ofs_enc_read(f->ref, &f->credential, &f->enc, Buffer, Offset,
+                           Length, &got);
+        if (ret != 0)
+            return pvfs_status(ret);
+        if (got == 0)
+            return STATUS_END_OF_FILE;
+        *PBytesTransferred = got;
+        return STATUS_SUCCESS;
+    }
+
     ret = fs_io2(PVFS_IO_READ, f->ref, Buffer, Length, Offset, &done,
                  &f->credential);
     if (ret != 0)
@@ -646,13 +687,24 @@ static NTSTATUS ofs_Write(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext,
 
     if (Length > 0)
     {
-        ret = fs_io2(PVFS_IO_WRITE, f->ref, Buffer, Length, Offset, &done,
-                     &f->credential);
-        if (ret != 0)
-            return pvfs_status(ret);
-        /* a short write is an error: never report partial success */
-        if (done != (PVFS_size) Length)
-            return STATUS_DATA_ERROR;
+        if (f->enc.encrypted)
+        {
+            ret = ofs_enc_write(f->mount->fs_id, f->fs_path, f->ref,
+                                &f->credential, &f->enc, Buffer, Offset,
+                                Length);
+            if (ret != 0)
+                return pvfs_status(ret);
+        }
+        else
+        {
+            ret = fs_io2(PVFS_IO_WRITE, f->ref, Buffer, Length, Offset, &done,
+                         &f->credential);
+            if (ret != 0)
+                return pvfs_status(ret);
+            /* a short write is an error: never report partial success */
+            if (done != (PVFS_size) Length)
+                return STATUS_DATA_ERROR;
+        }
     }
 
     *PBytesTransferred = Length;

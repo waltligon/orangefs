@@ -187,6 +187,15 @@ int fs_flush_on(PVFS_fs_id fs_id,
     char *fs_path,
              PVFS_credential *credential);
 
+/* read an xattr; 0 found, 1 absent, negative PVFS error otherwise */
+int fs_geteattr_on(PVFS_fs_id fs_id, char *fs_path,
+                   PVFS_credential *credential, const char *name,
+                   char *val, size_t val_len, size_t *read_len);
+
+int fs_seteattr_on(PVFS_fs_id fs_id, char *fs_path,
+                   PVFS_credential *credential, const char *name,
+                   const char *val);
+
 int fs_find_files_on(PVFS_fs_id fs_id,
     char *fs_path, 
                   PVFS_credential *credential,              

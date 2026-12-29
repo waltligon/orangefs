@@ -22,12 +22,15 @@ on:
       - "include/**"
       - "test/security-regress/crypto-enc-test.c"
       - "doc/windows-winfsp-client.md"
+      - "installer/**"
       - ".github/workflows/windows-msvc.yml"
   pull_request:
     paths:
       - "src/**"
       - "include/**"
       - "test/security-regress/crypto-enc-test.c"
+      - "doc/windows-winfsp-client.md"
+      - "installer/**"
       - ".github/workflows/windows-msvc.yml"
   workflow_dispatch:
 
@@ -270,6 +273,35 @@ jobs:
         with:
           name: orangefs-client-winfsp-x64
           path: dist/orangefs-client-winfsp-x64
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Build OrangeFS WinFsp MSI
+        shell: pwsh
+        run: |
+          $wix = "${env:ProgramFiles(x86)}\WiX Toolset v3.14\bin"
+          if (-not (Test-Path "$wix\candle.exe")) {
+            choco install wixtoolset --version 3.14.1 -y --no-progress
+          }
+          $env:PATH = "$wix;$env:PATH"
+          $url = "https://github.com/winfsp/winfsp/releases/download/v2.0/winfsp-2.0.23075.msi"
+          Invoke-WebRequest -Uri $url -OutFile "$env:GITHUB_WORKSPACE\dist\winfsp.msi"
+          & "$env:GITHUB_WORKSPACE\installer\build-msi.ps1" `
+            -StageDir "$env:GITHUB_WORKSPACE\dist\orangefs-client-winfsp-x64" `
+            -OutDir "$env:GITHUB_WORKSPACE\dist" `
+            -WinFspMsi "$env:GITHUB_WORKSPACE\dist\winfsp.msi"
+          if ($LASTEXITCODE -ne 0) { throw "MSI build failed" }
+          if (-not (Test-Path "$env:GITHUB_WORKSPACE\dist\orangefs-client-winfsp-x64.msi")) {
+            throw "MSI was not produced"
+          }
+
+      - name: Upload orangefs-client-winfsp-x64.msi
+        uses: actions/upload-artifact@v4
+        with:
+          name: orangefs-client-winfsp-x64-msi
+          path: |
+            dist/orangefs-client-winfsp-x64.msi
+            dist/winfsp.msi
           if-no-files-found: error
           retention-days: 30
 

@@ -328,16 +328,17 @@ static int parse_option(ofs_mount_config_t *m, const char *arg,
     }
     else if (ci_equal(key, "security-mode"))
     {
-        if (ci_equal(val, "default"))
+        if (ci_equal(val, "default") || ci_equal(val, "none"))
             m->security_mode = OFS_MOUNT_SECURITY_DEFAULT;
         else if (ci_equal(val, "key"))
             m->security_mode = OFS_MOUNT_SECURITY_KEY;
-        else if (ci_equal(val, "certificate"))
+        else if (ci_equal(val, "certificate") || ci_equal(val, "cert") ||
+                 ci_equal(val, "pki"))
             m->security_mode = OFS_MOUNT_SECURITY_CERT;
         else
         {
-            set_err(err, err_len, "mount %s: security-mode must be default, "
-                    "key or certificate", m->mount_point);
+            set_err(err, err_len, "mount %s: security-mode must be none, "
+                    "default, key, certificate, cert or pki", m->mount_point);
             return -1;
         }
     }

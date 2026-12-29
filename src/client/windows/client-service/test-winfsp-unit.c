@@ -119,7 +119,9 @@ static void test_config_multi(void)
                   "signing-alg=ed25519", err) == 0);
     CHECK(add(&l, "mount \"C:/mnt/ofs org b\" fs=scratch root=/org-b "
                   "read-only=yes", err) == 0);
-    CHECK(l.count == 4);
+    CHECK(add(&l, "mount N: security-mode=none", err) == 0);
+    CHECK(add(&l, "mount Q: security-mode=pki", err) == 0);
+    CHECK(l.count == 6);
     CHECK(ofs_mount_list_validate(&l, err, sizeof(err)) == 0);
 
     m = &l.mounts[1];

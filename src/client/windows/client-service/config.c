@@ -59,13 +59,12 @@ static KEYWORD_CB(user);
 static KEYWORD_CB(perms);
 static KEYWORD_CB(write_time);
 static KEYWORD_CB(debug);
-/*
 static KEYWORD_CB(security_mode);
 static KEYWORD_CB(key_file);
 static KEYWORD_CB(signing_alg);
 static KEYWORD_CB(security_timeout);
 static KEYWORD_CB(cert_security);
- static KEYWORD_CB(ldap); */
+static KEYWORD_CB(enc_key);
 
 /* keyword processing callback definitions */
 CONFIG_KEYWORD_DEF config_keyword_defs[] = 
@@ -80,7 +79,6 @@ CONFIG_KEYWORD_DEF config_keyword_defs[] =
     { "debug", 0, 1, keyword_cb_debug },
     { "debug-stderr", 0, 0, keyword_cb_debug },
     { "debug-file", 1, 1, keyword_cb_debug },
-/*
     { "security-mode", 1, 1, keyword_cb_security_mode },
     { "signing-alg", 1, 1, keyword_cb_signing_alg },
     { "key-file", 1, 1, keyword_cb_key_file },
@@ -90,15 +88,8 @@ CONFIG_KEYWORD_DEF config_keyword_defs[] =
     { "ca-path", 1, 1, keyword_cb_cert_security },
     { "cert-dir-prefix", 1, 1, keyword_cb_cert_security },
     { "cert-file", 1, 1, keyword_cb_cert_security },
-    { "ldap-host", 1, 1, keyword_cb_ldap},
-    { "ldap-bind-dn", 1, 1, keyword_cb_ldap },
-    { "ldap-bind-password", 1, 1, keyword_cb_ldap },
-    { "ldap-search-root", 1, 1, keyword_cb_ldap },
-    { "ldap-search-scope", 1, 1, keyword_cb_ldap },
-    { "ldap-search-class", 1, 1, keyword_cb_ldap },
-    { "ldap-naming-attr", 1, 1, keyword_cb_ldap },
-    { "ldap-uid-attr", 1, 1, keyword_cb_ldap },
-    { "ldap-gid-attr", 1, 1, keyword_cb_ldap }, */
+    { "kek-file", 1, 1, keyword_cb_enc_key },
+    { "kek-ring", 1, 1, keyword_cb_enc_key },
     { NULL, 0, 0, NULL }
 };
 
@@ -312,27 +303,18 @@ static KEYWORD_CB(user_mode)
     {
         options->user_mode = USER_MODE_LIST;
     }
-    /* else if (!stricmp(args[0], "certificate"))
+    else if (!stricmp(args[0], "certificate"))
     {
         options->user_mode = USER_MODE_CERT;
-    }
-    else if (!stricmp(args[0], "ldap"))
-    {
-        options->user_mode = USER_MODE_LDAP;
-        _snprintf(error_msg, ERROR_MSG_LEN, "Fatal: configuration file - 'ldap'"
-            " user mode is not implemented in this version");
-        return KEYWORD_ERR_INVALID_ARGS;
     }
     else if (!stricmp(args[0], "server"))
     {
         options->user_mode = USER_MODE_SERVER;
-    } */
+    }
     else
     {
-        /* _snprintf(error_msg, ERROR_MSG_LEN, "Fatal: configuration file - '%s' option"
-            " must be \"list\", \"certificate\", \"ldap\" or \"server\"", keyword); */
-        _snprintf(error_msg, ERROR_MSG_LEN, "Fatal: configuration file - only 'list'"
-            " user mode is supported in this version");
+        _snprintf(error_msg, ERROR_MSG_LEN, "Fatal: configuration file - '%s' option"
+            " must be \"list\", \"certificate\" or \"server\"", keyword);
         return KEYWORD_ERR_INVALID_ARGS;
     }
 
@@ -508,11 +490,9 @@ static KEYWORD_CB(debug)
     return 0;
 }
 
-/* security modes not supported this version */
-#if 0
 static KEYWORD_CB(security_mode)
 {
-    if (!stricmp(args[0], "default"))
+    if (!stricmp(args[0], "default") || !stricmp(args[0], "none"))
     {
         options->security_mode = SECURITY_MODE_DEFAULT;
     }
@@ -520,14 +500,16 @@ static KEYWORD_CB(security_mode)
     {
         options->security_mode = SECURITY_MODE_KEY;
     }
-    else if (!stricmp(args[0], "certificate"))
+    else if (!stricmp(args[0], "certificate") || !stricmp(args[0], "cert") ||
+             !stricmp(args[0], "pki"))
     {
         options->security_mode = SECURITY_MODE_CERT;
     }
     else
     {
         _snprintf(error_msg, ERROR_MSG_LEN, "Fatal: configuration file - '%s' option"
-            " must be \"default\", \"key\" or \"certificate\"", keyword);
+            " must be \"none\", \"default\", \"key\", \"certificate\", \"cert\" or \"pki\"",
+            keyword);
 
         return KEYWORD_ERR_INVALID_ARGS;
     }
@@ -624,6 +606,23 @@ static KEYWORD_CB(cert_security)
     return 0;
 }
 
+static KEYWORD_CB(enc_key)
+{
+    if (!stricmp(keyword, "kek-file"))
+    {
+        strncpy(options->kek_file, args[0], MAX_PATH - 2);
+        options->kek_file[MAX_PATH-2] = '\0';
+    }
+    else if (!stricmp(keyword, "kek-ring"))
+    {
+        strncpy(options->kek_ring, args[0], MAX_PATH - 2);
+        options->kek_ring[MAX_PATH-2] = '\0';
+    }
+
+    return 0;
+}
+
+#if 0
 static KEYWORD_CB(ldap)
 {
     char temp[STR_BUF_LEN], *token;
@@ -824,8 +823,11 @@ void set_defaults(PORANGEFS_OPTIONS options)
     /* default mount point */
     strcpy(options->mount_point, get_default_mount_point(mount_point));
 
-    /* only user mode is list */
+    /* default: unsigned credentials, list mapping */
     options->user_mode = USER_MODE_LIST;
+    options->security_mode = SECURITY_MODE_DEFAULT;
+    options->security_timeout = 0;
+    strcpy(options->signing_alg, "auto");
 }
 
 int get_config(PORANGEFS_OPTIONS options,
@@ -948,27 +950,55 @@ int get_config(PORANGEFS_OPTIONS options,
 
     if (options->user_mode == USER_MODE_NONE)
     {
-        /* _snprintf(error_msg, error_msg_len,
-            "Fatal: configuration file - "
-            "must specify user-mode (list, certificate, ldap or server)"); */
         _snprintf(error_msg, error_msg_len,
             "Fatal: configuration file - "
-            "must specify user-mode (list)");
+            "must specify user-mode (list, certificate or server)");
         ret = -1;
         goto get_config_exit;
     }
 
-    /* Not needed
-    if (options->security_mode == SECURITY_MODE_CERT &&
-        options->user_mode != USER_MODE_SERVER)
+    if (options->security_mode == SECURITY_MODE_KEY &&
+        options->key_file[0] == '\0')
     {
         _snprintf(error_msg, error_msg_len,
             "Fatal: configuration file - "
-            "user-mode must be server if security-mode is certificate");
+            "security-mode key requires key-file");
         ret = -1;
         goto get_config_exit;
     }
-    */
+
+    /* key-file may appear before security-mode; load it now if needed */
+    if (options->security_mode == SECURITY_MODE_KEY &&
+        options->private_key == NULL)
+    {
+        options->private_key = load_private_key(options->key_file);
+        if (options->private_key == NULL)
+        {
+            _snprintf(error_msg, error_msg_len,
+                "Fatal: configuration file - could not load private key %s",
+                options->key_file);
+            ret = -1;
+            goto get_config_exit;
+        }
+        if (PINT_sig_alg_for_key((EVP_PKEY *) options->private_key, 0) <= 0 &&
+            _stricmp(options->signing_alg, "legacy-rsa-sha1") != 0)
+        {
+            _snprintf(error_msg, error_msg_len,
+                "Fatal: configuration file - key %s is not Ed25519, "
+                "ECDSA P-256/P-384 or RSA >= 2048 bits",
+                options->key_file);
+            ret = -1;
+            goto get_config_exit;
+        }
+    }
+
+    if (options->security_mode == SECURITY_MODE_CERT &&
+        options->user_mode != USER_MODE_SERVER &&
+        options->user_mode != USER_MODE_CERT)
+    {
+        /* certificate security needs a per-user certificate and key */
+        options->user_mode = USER_MODE_SERVER;
+    }
 
     /* 
     if (options->user_mode == USER_MODE_LDAP &&
