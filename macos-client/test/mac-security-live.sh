@@ -178,7 +178,12 @@ probe_mount() {
     local marker="sec-$label-$$"
     if ! start_daemon "$conf" "$log" "$bin"; then
         if [ "$expect" = "deny" ]; then
-            pass "$label (daemon refused credentials)"
+            if grep -Eiq 'permission|credential|certificate|signature|expired|revok|untrusted|denied|not permitted|auth' "$log" 2>/dev/null; then
+                pass "$label (daemon refused credentials)"
+            else
+                fail "$label (daemon exited without an authentication error)"
+                cat "$log" || true
+            fi
         else
             fail "$label (daemon did not listen)"
         fi

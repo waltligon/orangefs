@@ -312,6 +312,24 @@ PY
     else
         fail "boundary move"
     fi
+    # Control: Finder move within one directory on this NFS volume.
+    printf 'control\n' > "$MNT/mix/plain/finder-control.txt"
+    if perl -e 'alarm 20; exec @ARGV' osascript - "$MNT/mix/plain/finder-control.txt" "$MNT/mix/plain/finder-control-moved.txt" <<'OSA'
+on run argv
+    set src to POSIX file (item 1 of argv)
+    set dst to POSIX file (item 2 of argv)
+    tell application "Finder" to move src to dst
+end run
+OSA
+    then
+        if [ -f "$MNT/mix/plain/finder-control-moved.txt" ]; then
+            pass "Finder control move on one NFS volume"
+        else
+            fail "Finder control move did not create the destination"
+        fi
+    else
+        echo "NOTE Finder control move failed on this VM"
+    fi
     printf 'PLAINTEXT-MARKER-mac\n' > "$MNT/mix/plain/finder-note.txt"
     if perl -e 'alarm 20; exec @ARGV' osascript - "$MNT/mix/plain/finder-note.txt" "$MNT/mix/enc-a" <<'OSA'
 on run argv

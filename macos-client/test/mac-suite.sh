@@ -94,6 +94,7 @@ echo "pkg: $PKG"
 echo "dmg: $DMG"
 
 echo "== install, mount, uninstall"
+unset DYLD_LIBRARY_PATH
 bash "$HERE/installer-test.sh" "$PKG"
 
 echo "MAC SUITE DONE"
