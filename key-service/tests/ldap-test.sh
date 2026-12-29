@@ -10,12 +10,14 @@ pass=0; fail=0
 ok(){ echo "PASS $1"; pass=$((pass+1)); }
 bad(){ echo "FAIL $1"; fail=$((fail+1)); }
 
+PATH="$PATH:/usr/sbin:/sbin"
 if ! command -v slapd >/dev/null || ! command -v slapadd >/dev/null; then
   echo "SKIP ldap: slapd is not installed"
   exit 0
 fi
 
-# Minimal slapd config
+# Minimal slapd config.  The directory admin password is generated per run.
+LDAP_PW="$(openssl rand -hex 16)"
 mkdir -p ldap/db
 cat > ldap/slapd.conf << EOF
 include /etc/ldap/schema/core.schema
@@ -30,7 +32,7 @@ database mdb
 maxsize 10485760
 suffix "dc=example,dc=org"
 rootdn "cn=admin,dc=example,dc=org"
-rootpw secret
+rootpw $LDAP_PW
 directory $OUT/ldap/db
 EOF
 cat > ldap/data.ldif << EOF
@@ -139,15 +141,26 @@ else
   ok "ldap filter injection rejected"
 fi
 
-# deprovision: delete the LDAP entry, wait past refresh, writer must fail closed
-ldapdelete -x -H ldap://127.0.0.1:1389 -D "cn=admin,dc=example,dc=org" -w secret "cn=writer-a,dc=example,dc=org"
+# deprovision: delete the LDAP entry while the writer holds an open
+# connection; that connection must be cut off, and new connections fail closed
+"$BIN/ofs-key-bench" --config writer.toml --fs 7 --kek org/data --objects 20 --seconds 10 --mode unwrap --concurrency 2 > depro.out 2>&1 &
+BP=$!
+sleep 2
+ldapdelete -x -H ldap://127.0.0.1:1389 -D "cn=admin,dc=example,dc=org" -w "$LDAP_PW" "cn=writer-a,dc=example,dc=org"
 sleep 3
 if $CLI --config writer.toml create --fs 7 --kek org/data --handle 6 >/dev/null 2>&1; then
   bad "deprovisioned ldap user denied"
 else
   ok "deprovisioned ldap user denied"
 fi
+wait $BP && brc=0 || brc=$?
+if [ "$brc" != 0 ] && ! grep -q "mode=unwrap" depro.out; then
+  ok "deprovisioned ldap user cut off on an already open connection"
+else
+  bad "deprovisioned ldap user kept unwrapping on an open connection"
+fi
 
-kill "$(cat keyd.pid)" "$(cat ldap/slapd.pid)" 2>/dev/null || true
+kill "$(cat keyd.pid)" 2>/dev/null || true
+pkill -f "slapd -f $OUT/ldap/slapd.conf" 2>/dev/null || true
 echo "RESULT pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]

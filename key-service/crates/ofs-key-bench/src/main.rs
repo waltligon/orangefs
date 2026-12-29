@@ -39,6 +39,12 @@ struct Args {
     keys: u32,
     #[arg(long)]
     configs: Option<String>,
+    /// purge-check: wait for this file before the post-revocation reads.
+    #[arg(long)]
+    wait_file: Option<PathBuf>,
+    /// open-loop: requests allowed in flight before new ones count as overload.
+    #[arg(long, default_value_t = 4096)]
+    max_inflight: usize,
 }
 
 fn pct(sorted: &[u64], p: f64) -> u64 {
@@ -81,6 +87,18 @@ fn main() {
     }
     if args.mode == "open-loop" {
         open_loop(&args);
+        return;
+    }
+    if args.mode == "purge-check" {
+        purge_check(&args);
+        return;
+    }
+    if args.mode == "rate-check" {
+        rate_check(&args);
+        return;
+    }
+    if args.mode == "rotate-scale" {
+        rotate_scale(&args);
         return;
     }
     if args.mode == "many-identities" {
@@ -139,8 +157,8 @@ fn main() {
                     let _ = client.get_dek(fs, oid, &kek, wrapped, *ver).expect("unwrap");
                     n += 1;
                 } else {
-                    // Op::Unwrap, not a one-item batch.
-                    let _ = client.get_dek(fs, oid, &kek, wrapped, *ver).expect("unwrap");
+                    // Op::Unwrap itself: no coalescing, no cache, not a one-item batch.
+                    let _ = client.unwrap_direct(fs, oid, &kek, wrapped, *ver).expect("unwrap");
                     n += 1;
                 }
                 lats.push(t0.elapsed().as_nanos() as u64);
@@ -218,6 +236,10 @@ fn idle(args: &Args) {
 }
 
 fn open_loop(args: &Args) {
+    // Async open-loop generator.  A pacing thread issues request i at
+    // start + i/rate whether or not earlier requests finished, and latency is
+    // measured from that scheduled time, so client queueing counts against
+    // the result.  Requests run on a multi-thread runtime with many in flight.
     let client = Arc::new(Client::open(&args.config).expect("client"));
     let nobj = args.objects.max(1);
     let mut objs = Vec::new();
@@ -226,50 +248,204 @@ fn open_loop(args: &Args) {
         let created = client.get_dek(args.fs, &oid, &args.kek, &[], 0).expect("create");
         objs.push((oid, created.version, created.wrapped.clone()));
     }
-    let rate = args.rate.max(1);
-    let conc = args.concurrency.max(1);
-    let per = (rate / conc as u64).max(1);
-    let interval = Duration::from_secs_f64(1.0 / per as f64);
-    let dur = Duration::from_secs(args.seconds.max(1));
-    let start = Instant::now();
     let objs = Arc::new(objs);
-    let mut hs = Vec::new();
-    for t in 0..conc {
-        let client = client.clone();
+    let batch = args.batch.max(1);
+    let rate = args.rate.max(1);
+    let secs = args.seconds.max(1);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(args.concurrency.max(1))
+        .enable_all()
+        .build()
+        .expect("runtime");
+    // Warm the connection pool on this runtime.
+    rt.block_on(async {
+        for i in 0..16usize {
+            let (oid, ver, w) = &objs[i % objs.len()];
+            let _ = client.unwrap_async(args.fs, oid, &args.kek, w, *ver).await;
+        }
+    });
+    let total = rate * secs;
+    let lats = Arc::new(std::sync::Mutex::new(Vec::<u64>::with_capacity(total as usize)));
+    let errs = Arc::new(AtomicU64::new(0));
+    let inflight = Arc::new(AtomicU64::new(0));
+    let overload = Arc::new(AtomicU64::new(0));
+    let per_sec: Arc<Vec<AtomicU64>> = Arc::new((0..secs + 30).map(|_| AtomicU64::new(0)).collect());
+    let max_inflight = args.max_inflight as u64;
+    let start = Instant::now() + Duration::from_millis(50);
+    let period = 1e9 / rate as f64;
+    let handle = rt.handle().clone();
+    let mut late_max = Duration::ZERO;
+    for i in 0..total {
+        let sched = start + Duration::from_nanos((i as f64 * period) as u64);
+        loop {
+            let now = Instant::now();
+            if now >= sched {
+                late_max = late_max.max(now - sched);
+                break;
+            }
+            let left = sched - now;
+            if left > Duration::from_micros(300) {
+                std::thread::sleep(left - Duration::from_micros(200));
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+        if inflight.load(Ordering::Relaxed) >= max_inflight {
+            overload.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        inflight.fetch_add(1, Ordering::Relaxed);
+        let c = client.clone();
         let objs = objs.clone();
         let kek = args.kek.clone();
         let fs = args.fs;
-        hs.push(std::thread::spawn(move || {
-            let mut next = Instant::now();
-            let mut lats = Vec::new();
-            let mut n = 0u64;
-            while start.elapsed() < dur {
-                let now = Instant::now();
-                if now < next {
-                    std::thread::sleep(next - now);
+        let lats = lats.clone();
+        let errs = errs.clone();
+        let inflight = inflight.clone();
+        let per_sec = per_sec.clone();
+        handle.spawn(async move {
+            let idx = (i as usize * 7919) % objs.len();
+            let r = if batch == 1 {
+                let (oid, ver, w) = &objs[idx];
+                c.unwrap_async(fs, oid, &kek, w, *ver).await.map(|_| ())
+            } else {
+                let items: Vec<_> = (0..batch)
+                    .map(|b| {
+                        let (o, v, w) = &objs[(idx + b) % objs.len()];
+                        (fs, *o, kek.clone(), *v, w.clone())
+                    })
+                    .collect();
+                c.unwrap_batch_pub(&items).await.map(|_| ())
+            };
+            let lat = sched.elapsed();
+            match r {
+                Ok(()) => {
+                    lats.lock().unwrap().push(lat.as_nanos() as u64);
+                    let s = Instant::now().saturating_duration_since(start).as_secs() as usize;
+                    if s < per_sec.len() {
+                        per_sec[s].fetch_add(batch as u64, Ordering::Relaxed);
+                    }
                 }
-                next += interval;
-                let (oid, ver, wrapped) = objs[(t + n as usize) % objs.len()].clone();
-                let sched = next - interval;
-                let t0 = Instant::now();
-                let items = vec![(fs, oid, kek.clone(), ver, wrapped)];
-                let _ = client.unwrap_batch(&items);
-                // Latency from the scheduled issue time, the open-loop measure.
-                let lat = t0.elapsed().as_nanos() as u64 + now.saturating_duration_since(sched).as_nanos() as u64;
-                lats.push(lat);
-                n += 1;
+                Err(_) => {
+                    errs.fetch_add(1, Ordering::Relaxed);
+                }
             }
-            (n, lats)
-        }));
+            inflight.fetch_sub(1, Ordering::Relaxed);
+        });
     }
-    let mut total = 0u64;
-    let mut lats = Vec::new();
-    for h in hs {
-        let (n, mut l) = h.join().unwrap();
-        total += n;
-        lats.append(&mut l);
+    let drain = Instant::now();
+    while inflight.load(Ordering::Relaxed) > 0 && drain.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(5));
     }
-    report("open-loop", conc, 1, start.elapsed().as_secs_f64(), total, &mut lats);
+    let elapsed = Instant::now().saturating_duration_since(start).as_secs_f64();
+    let mut l = lats.lock().unwrap().clone();
+    l.sort_unstable();
+    let done = l.len() as u64;
+    let secs_full: Vec<u64> = per_sec.iter().take(secs as usize).map(|a| a.load(Ordering::Relaxed)).collect();
+    let (mn, mx) = secs_full.iter().skip(1).fold((u64::MAX, 0u64), |(a, b), &x| (a.min(x), b.max(x)));
+    println!(
+        "mode=open-loop batch={} offered={}/s offered_keys={}/s achieved_keys={:.1}/s per_sec_keys_min={} per_sec_keys_max={} ok={} errors={} overload={} pacing_late_max_us={} p50_us={:.1} p99_us={:.1} p999_us={:.1} max_us={:.1}",
+        batch,
+        rate,
+        rate * batch as u64,
+        done as f64 * batch as f64 / elapsed,
+        if mn == u64::MAX { 0 } else { mn },
+        mx,
+        done,
+        errs.load(Ordering::Relaxed),
+        overload.load(Ordering::Relaxed),
+        late_max.as_micros(),
+        pct(&l, 0.50) as f64 / 1000.0,
+        pct(&l, 0.99) as f64 / 1000.0,
+        pct(&l, 0.999) as f64 / 1000.0,
+        l.last().copied().unwrap_or(0) as f64 / 1000.0,
+    );
+    drop(rt);
+}
+
+/// In-process DEK cache purge.  client1 caches object A.  Object B is
+/// created by a second client, so client1 must ask the service for it.
+/// After the caller is revoked (the script does that while this waits),
+/// the denial on B must purge client1's cache, and A must then be denied
+/// too instead of being served from the cache.
+fn purge_check(args: &Args) {
+    let c1 = Client::open(&args.config).expect("client");
+    let c2 = Client::open(&args.config).expect("client");
+    let a = c1.get_dek(args.fs, &oid_from_handle(args.fs, 9_001), &args.kek, &[], 0).expect("create a");
+    let b = c2.get_dek(args.fs, &oid_from_handle(args.fs, 9_002), &args.kek, &[], 0).expect("create b");
+    let before = c1.get_dek(args.fs, &oid_from_handle(args.fs, 9_001), &args.kek, &a.wrapped, a.version).is_ok();
+    println!("purge-check ready cached_before={}", if before { "ok" } else { "err" });
+    let wait = args.wait_file.clone().expect("--wait-file");
+    let t0 = Instant::now();
+    while !wait.exists() && t0.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Revocation is replicated; give it a moment to apply.
+    std::thread::sleep(Duration::from_millis(500));
+    let rb = c1.get_dek(args.fs, &oid_from_handle(args.fs, 9_002), &args.kek, &b.wrapped, b.version);
+    let ra = c1.get_dek(args.fs, &oid_from_handle(args.fs, 9_001), &args.kek, &a.wrapped, a.version);
+    println!(
+        "purge-check new_object={} cached_after={}",
+        match &rb { Ok(_) => "ok".to_string(), Err(e) => e.clone() },
+        match &ra { Ok(_) => "ok".to_string(), Err(e) => e.clone() },
+    );
+}
+
+/// Per-item rate charging.  Expects the server at rate_per_sec=50,
+/// rate_burst=100.  Prints the status of each step.
+fn rate_check(args: &Args) {
+    let c = Client::open(&args.config).expect("client");
+    let oid = oid_from_handle(args.fs, 9_100);
+    let d = c.get_dek(args.fs, &oid, &args.kek, &[], 0).expect("create");
+    let item = (args.fs, oid, args.kek.clone(), d.version, d.wrapped.clone());
+    let st = |r: Result<Vec<[u8; 32]>, String>| match r {
+        Ok(v) => format!("ok{}", v.len()),
+        Err(e) => e.replace("service status ", "status"),
+    };
+    std::thread::sleep(Duration::from_millis(2500));
+    let s1 = st(c.unwrap_batch(&vec![item.clone(); 64]));
+    let s2 = st(c.unwrap_batch(&vec![item.clone(); 64]));
+    std::thread::sleep(Duration::from_millis(2500));
+    let s3 = st(c.unwrap_batch(&vec![item.clone(); 200]));
+    let s4 = st(c.unwrap_batch(&vec![item.clone(); 1]));
+    std::thread::sleep(Duration::from_millis(4500));
+    let s5 = st(c.unwrap_batch(&vec![item.clone(); 1]));
+    std::thread::sleep(Duration::from_millis(2500));
+    let s6 = st(c.unwrap_batch(&vec![item.clone(); 300]));
+    println!("rate-check batch64={s1} batch64_again={s2} batch200_full_bucket={s3} single_after={s4} single_after_refill={s5} batch300_over_limit={s6}");
+}
+
+/// Rotate latency at scale: issue --keys rotates on one KEK over one
+/// connection and report latency percentiles.
+fn rotate_scale(args: &Args) {
+    let c = Client::open(&args.config).expect("client");
+    let mut p = Vec::new();
+    p.extend_from_slice(&args.fs.to_le_bytes());
+    put_kek_id(&mut p, &args.kek);
+    let n = args.keys.max(1) as usize;
+    let mut lats = Vec::with_capacity(n);
+    let mut last = 0u32;
+    let start = Instant::now();
+    for _ in 0..n {
+        let t0 = Instant::now();
+        let b = c.admin_rpc(Op::Rotate, &p).expect("rotate");
+        lats.push(t0.elapsed().as_nanos() as u64);
+        last = u32::from_le_bytes(b[0..4].try_into().unwrap());
+    }
+    let el = start.elapsed().as_secs_f64();
+    let tail: Vec<u64> = lats[lats.len().saturating_sub(200)..].to_vec();
+    let mut all = lats.clone();
+    all.sort_unstable();
+    let mut t = tail.clone();
+    t.sort_unstable();
+    println!(
+        "mode=rotate-scale n={n} last_version={last} rate={:.1}/s p50_us={:.1} p99_us={:.1} last200_p50_us={:.1} last200_p99_us={:.1}",
+        n as f64 / el,
+        pct(&all, 0.5) as f64 / 1000.0,
+        pct(&all, 0.99) as f64 / 1000.0,
+        pct(&t, 0.5) as f64 / 1000.0,
+        pct(&t, 0.99) as f64 / 1000.0,
+    );
 }
 
 fn many_identities(args: &Args) {

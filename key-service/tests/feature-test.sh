@@ -183,10 +183,10 @@ if grep -q "op=create" audit0.log && grep -q "req=" audit0.log && grep -q "fp=" 
 else
   bad "audit records oid req and fingerprint"
 fi
-if grep -q "op=rotate" audit0.log audit1.log audit2.log; then
-  ok "rotate is audited"
+if grep -Eq "op=rotate fs=7 kek=org/[a-z]+ ver=[0-9]+ oid=- result=ok req=[0-9]+ fp=[0-9a-f]{64}" audit0.log audit1.log audit2.log; then
+  ok "rotate is audited with fs, KEK, committed version, request id and fingerprint"
 else
-  bad "rotate is audited"
+  bad "rotate is audited with fs, KEK, committed version, request id and fingerprint"
 fi
 
 # per-item rate limit: restart node 0 alone is not a quorum. Use a one-node cluster.
@@ -262,9 +262,9 @@ echo reader-a >> revoked.txt
 $CLI --config admin.A.toml set-revoked --ids reader-a >/dev/null || true
 sleep 0.3
 if $CLI --config reader.A.toml unwrap --fs 7 --kek org/data --handle 1 --version 1 --wrapped-hex "$WRAP" >/dev/null 2>&1; then
-  bad "revoked reader denied after cache fill"
+  bad "revoked reader denied on a new process (in-process cache purge is fault-test G3)"
 else
-  ok "revoked reader denied after cache fill"
+  ok "revoked reader denied on a new process (in-process cache purge is fault-test G3)"
 fi
 : > revoked.txt
 kill "$(cat pidA)" 2>/dev/null || true
@@ -324,7 +324,7 @@ for t in 1 2 3 4 5 6 7 8 9 10 11 12; do
     sc=1; break
   fi
 done
-[ "$sc" = 1 ] && ok "snapshot catch-up unwraps" || bad "snapshot catch-up unwraps"
+[ "$sc" = 1 ] && ok "catch-up after 80 missed rotates unwraps (a forced snapshot install is asserted in fault-test D)" || bad "catch-up after 80 missed rotates unwraps"
 
 # client failover
 W=$($CLI --config writer.19600.toml create --fs 7 --kek org/data --handle 5)
@@ -343,9 +343,7 @@ for i in $(seq 1 20); do
 done
 [ "$okc" -eq 20 ] && ok "client failover 20/20" || bad "client failover $okc/20"
 
-# lagging node plus leader crash: kill current leader after a lag
-# node 0 already dead. Kill node 2 again, rotate, restart 2, kill remaining leader.
-# Simpler: with 1 and 2 up, rotate must succeed.
+# rotate with node 0 dead.  A laggard plus leader crash is fault-test D.
 rok=0
 for i in $(seq 1 20); do
   if $CLI --config admin.all.toml rotate --fs 7 --kek org/data | grep -q version; then rok=1; break; fi
@@ -353,12 +351,13 @@ for i in $(seq 1 20); do
 done
 [ "$rok" = 1 ] && ok "rotate after leader loss" || bad "rotate after leader loss"
 
-# restore through raft: export, wipe node stores is hard with quorum. Export and restore on surviving leader.
+# Idempotent restore of the cluster's own export.  Restore into a fresh
+# cluster and a conflicting restore are fault-test E, D2 and G2.
 $CLI --config admin.all.toml export --out export.bin
 if $CLI --config admin.all.toml restore --input export.bin; then
-  ok "restore through raft accepted"
+  ok "idempotent restore of the cluster's own export accepted"
 else
-  bad "restore through raft accepted"
+  bad "idempotent restore of the cluster's own export accepted"
 fi
 
 # cluster-id mismatch
