@@ -685,11 +685,12 @@ service_main_exit:
         report_startup_error(error_msg, GetLastError());
     }
 
+    /* The cache thread still walks these tables, so stop it first. */
+    cache_thread_stop();
+
     qhash_destroy_and_finalize(user_cache, struct user_entry, hash_link, free);
 
     qhash_destroy_and_finalize(io_cache, struct io_cache_entry, hash_link, free);
-
-    cache_thread_stop();
 
     /* PVFS_ldap_cleanup(); */
 
