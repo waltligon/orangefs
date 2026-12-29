@@ -72,7 +72,7 @@ OFS_PREFIX="$PREFIX" OFS_SRC="$ROOT" cargo test --release --features orangefs --
 if [ "${OFS_MAC_SKIP_SERVER:-}" != 1 ]; then
     echo "== start OrangeFS server"
     export OFS_PREFIX="$PREFIX"
-    eval "$("$HERE/setup-orangefs.sh" | sed -n 's/^\(PVFS2TAB_FILE\|OFS_CLIENT_KEY\|OFS_ISSUER_HOST\)=/export \1=/p')"
+    eval "$("$HERE/setup-orangefs.sh" | awk -F= '/^(PVFS2TAB_FILE|OFS_CLIENT_KEY|OFS_ISSUER_HOST)=/ { print "export " $0 }')"
 fi
 
 export OFS_MAC_BIN="$ROOT/macos-client/ofs-mac-nfs/target/release/ofs-mac-nfs"
