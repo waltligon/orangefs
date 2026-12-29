@@ -281,7 +281,11 @@ PY
     mkdir "$MNT/$tree/enc-a/run-42"
     printf 'PLAINTEXT-MARKER-mac\n' > "$MNT/$tree/enc-a/run-42/child.txt"
     echo Bud1 > "$MNT/$tree/enc-a/.DS_Store"
-    echo appledouble > "$MNT/$tree/enc-a/._secret.txt"
+    # A file named ._secret.txt makes macOS treat secret.txt as AppleDouble.
+    # cp -R then fails with "Attribute not found" because the sidecar is not
+    # a valid AppleDouble stream. Keep the Finder sidecar under a name that
+    # does not alias the file copied below.
+    echo appledouble > "$MNT/$tree/enc-a/appledouble-sidecar"
 
     if [ "$(cat "$MNT/$tree/enc-a/secret.txt")" = "PLAINTEXT-MARKER-mac" ] \
         && [ "$(cat "$MNT/$tree/enc-a/run-42/child.txt")" = "PLAINTEXT-MARKER-mac" ]; then
