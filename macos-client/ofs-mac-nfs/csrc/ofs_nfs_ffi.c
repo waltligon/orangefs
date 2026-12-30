@@ -38,6 +38,7 @@
 #include "pint-crypto-agile.h"
 #endif
 #include "pint-crypto-enc.h"
+#include "pint-enc-boundary.h"
 
 #define OFS_NAME_MAX 256
 
@@ -102,6 +103,8 @@ typedef struct ofs_dirent {
 static int to_errno(int ret)
 {
     if (ret >= 0) return ret;
+    /* A server encryption-boundary refusal is a cross-device error. */
+    if (PVFS_enc_boundary_to_errno(ret) == EXDEV) return -EXDEV;
     int e = PVFS_get_errno_mapping(-ret);
     if (e <= 0 || e > 4095) e = EIO;
     return -e;
@@ -136,6 +139,9 @@ int ofs_init(int32_t *fs_id_out)
 {
     int ret = PVFS_util_init_defaults();
     if (ret < 0) return to_errno(ret);
+    /* This bridge implements OFSENC1, so declare encryption awareness.
+     * With enforcement off the server ignores the declaration. */
+    PVFS_sys_enc_set_aware(1);
     ret = PVFS_util_get_default_fsid(fs_id_out);
     return to_errno(ret);
 }
@@ -760,6 +766,13 @@ static int get_policy(const void *cred, int32_t fs, uint64_t dir, PINT_enc_polic
     ret = get_xattr(cred, fs, dir, OFS_ENC_POLICY_XATTR, val, sizeof(val), &n);
     if (ret == -PVFS_ENOENT || ret == -PVFS_ENODATA) return 0;
     if (ret < 0) return to_errno(ret);
+    /* An explicit opt-out (alg=NONE) is plaintext, not a malformed policy. */
+    {
+        size_t l = n;
+        while (l > 0 && val[l - 1] == '\0') l--;
+        if (l == strlen(OFS_ENC_POLICY_NONE) && memcmp(val, OFS_ENC_POLICY_NONE, l) == 0)
+            return 0;
+    }
     if (PINT_enc_policy_decode(val, n, pol) != OFS_ENC_OK) return -EIO;
     return 1;
 }

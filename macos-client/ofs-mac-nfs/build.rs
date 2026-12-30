@@ -32,6 +32,7 @@ fn main() {
     b.file("csrc/ofs_nfs_ffi.c")
         .include(prefix.join("include"))
         .include(src.join("src/common/security"))
+        .include(src.join("src/common/misc"))
         .include(&src)
         .flag_if_supported("-Wno-unused-parameter")
         .warnings(true);
