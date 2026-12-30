@@ -1289,6 +1289,22 @@ static int dbpf_keyval_write_list_op_svc(struct dbpf_op *op_p)
 
         ret = dbpf_db_get(op_p->coll_p->keyval_db, &key, &data);
 
+        /* XATTR_CREATE (no overwrite): an existing key is an error. The
+         * single-key path enforces this with putonce; the list path used by
+         * seteattr must too, or "create only" xattrs are not exclusive.
+         * Only plain attribute writes get this check. Distributed directory
+         * splits and the precreate pool also pass TROVE_NOOVERWRITE to the
+         * list write, but they have always replaced an existing key, so
+         * leave those alone. */
+        if (ret == 0 && (op_p->flags & TROVE_NOOVERWRITE) &&
+            !(op_p->flags & (TROVE_KEYVAL_DIRECTORY_ENTRY |
+                             TROVE_BINARY_KEY |
+                             TROVE_KEYVAL_HANDLE_COUNT)))
+        {
+            ret = -TROVE_EEXIST;
+            goto return_error;
+        }
+
         /* Do not worry about the case where the key is there but the data
          * is simply too big for the temporary data buffer used
          */
@@ -1341,7 +1357,21 @@ static int dbpf_keyval_write_list_op_svc(struct dbpf_op *op_p)
                          key.len);
         }
 
-        ret = dbpf_db_put(op_p->coll_p->keyval_db, &key, &data);
+        /* A create-only plain attribute write uses putonce, so the
+         * existence check and the insert are one database operation.
+         * With ImmediateCompletion=yes the check above and this put can
+         * otherwise run on different threads and both succeed. */
+        if ((op_p->flags & TROVE_NOOVERWRITE) &&
+            !(op_p->flags & (TROVE_KEYVAL_DIRECTORY_ENTRY |
+                             TROVE_BINARY_KEY |
+                             TROVE_KEYVAL_HANDLE_COUNT)))
+        {
+            ret = dbpf_db_putonce(op_p->coll_p->keyval_db, &key, &data);
+        }
+        else
+        {
+            ret = dbpf_db_put(op_p->coll_p->keyval_db, &key, &data);
+        }
         if (ret != 0)
         {
             gossip_err("TROVE:DBPF: dbpf_db_put keyval write list (ret %d)\n",

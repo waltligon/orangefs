@@ -40,7 +40,9 @@
 #endif
 #define _FORTIFY_SOURCE 0
 
+#if defined(__linux__)
 #include <features.h>
+#endif
 
 #ifdef __USE_FORTIFY_LEVEL
 #undef __USE_FORTIFY_LEVEL
@@ -56,7 +58,11 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/time.h>
+#if defined(__APPLE__)
+#include <sys/mount.h>
+#else
 #include <sys/vfs.h>
+#endif
 #include <sys/uio.h>
 
 /* define open flags unique to PVFS here */
@@ -89,12 +95,15 @@
 
 
 /* Set of valid atomic operations to be performed by a call to atomic_eattr */
+#ifndef PVFS_ATOMIC_EATTR_OPS_DEFINED
+#define PVFS_ATOMIC_EATTR_OPS_DEFINED
 enum
 {
     PVFS_TEST_AND_SET = 0x1,
     PVFS_SWAP = 0x2,
     PVFS_FETCH_AND_ADD = 0xADD
 };
+#endif
 
 /* functions to check fd or path validity */
 extern int pvfs_valid_path(const char *path);

@@ -29,6 +29,12 @@
  *	@(#)fts.h	8.3 (Berkeley) 8/14/94
  */
 
+/* The usrint directory is on the global include path.  Darwin's fts
+ * lives in the SDK; use that whenever this copy is pulled in on Apple. */
+#if defined(__APPLE__)
+#include_next <fts.h>
+#else
+
 #ifndef	_FTS_H
 #define	_FTS_H 1
 
@@ -144,3 +150,5 @@ int	 fts_set (FTS *, FTSENT *, int) __THROW;
 __END_DECLS
 
 #endif /* fts.h */
+
+#endif /* !__APPLE__ */

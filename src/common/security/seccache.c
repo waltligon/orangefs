@@ -11,7 +11,10 @@
 
 #include "pvfs2-config.h"
 #include <string.h>
+#include <stdlib.h>
+#ifdef HAVE_MALLOC_H
 #include <malloc.h>
+#endif
 #include <time.h>
 
 #include "pvfs2-types.h"

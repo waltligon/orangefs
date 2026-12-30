@@ -1,0 +1,36 @@
+[package]
+name = "ofs-mac-nfs"
+version = "0.1.0"
+edition = "2021"
+description = "Loopback NFSv3 server exposing OrangeFS file systems to the built-in macOS NFS client (no KEXT, no macFUSE, no root)"
+license = "LGPL-2.1-or-later"
+publish = false
+
+[dependencies]
+# Vendored nfsserve 0.11.0 (BSD-3-Clause) with small fixes: COMMIT support,
+# READDIR cookie pagination, RMDIR/REMOVE distinction, loopback-only peers.
+nfsserve = { path = "vendor/nfsserve" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "io-util"] }
+async-trait = "0.1"
+libc = "0.2"
+# File handle MAC (HMAC-SHA256 truncated to 128 bits).
+hmac = "0.12"
+sha2 = "0.10"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[features]
+# Build the OrangeFS (libpvfs2) backend. Needs OFS_PREFIX (default
+# /opt/orangefs) with include/ and lib/ from an OrangeFS install.
+orangefs = []
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+nfs3_client = { version = "0.10", features = ["tokio"] }
+sha2 = "0.10"
+libc = "0.2"
+
+[profile.release]
+debug = 1

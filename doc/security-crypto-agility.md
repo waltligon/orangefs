@@ -483,6 +483,13 @@ Format:
   DEK; in-place partial updates are not supported in v1.  Because the
   ciphertext is bound to the object id, a plain byte copy of an encrypted
   file to a new object is unreadable; copies must decrypt and re-encrypt.
+  The macOS loopback bridge follows the same rewrite rule for write,
+  append and truncate.
+* The macOS bridge renames an object only when the source and destination
+  directories have the same effective policy (both none, or the same KEK
+  id).  Any other move, including a move between different KEK ids and a
+  move of a whole directory, fails with `EXDEV` so clients can copy and
+  then delete.  The copy is written under the destination policy.
 
 Usage:
 

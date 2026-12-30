@@ -10,7 +10,9 @@
 #include <stdlib.h>
 #ifndef WIN32
 #include <unistd.h>
+#ifdef __linux__
 #include <sys/sysmacros.h>
+#endif
 #endif
 #include <sys/stat.h>
 #include <fcntl.h>

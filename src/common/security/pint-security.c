@@ -14,6 +14,10 @@
 #include <grp.h>
 #include <regex.h>
 #include <errno.h>
+#include <limits.h>
+#ifndef HOST_NAME_MAX
+#define HOST_NAME_MAX 255
+#endif
 
 #include <openssl/conf.h>
 #include <openssl/crypto.h>

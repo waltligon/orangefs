@@ -18,6 +18,7 @@
 #include "trove.h"
 #include "trove-internal.h"
 #include "dbpf.h"
+#include "dbpf-aio-status.h"
 #include "quicklist.h"
 #include "pthread.h"
 #include "dbpf.h"
@@ -90,6 +91,8 @@ int null_lio_listio(int mode, struct aiocb * const list[],
         /* setup state */
 #ifdef HAVE_AIOCB_ERROR_CODE
         tmp_item->cb_p->__error_code = EINPROGRESS;
+#else
+        dbpf_aiocb_status_set(tmp_item->cb_p, EINPROGRESS, 0);
 #endif
 
         /* set detached state */
@@ -165,7 +168,7 @@ static int null_aio_error(const struct aiocb *aiocbp)
 #ifdef HAVE_AIOCB_ERROR_CODE
     return aiocbp->__error_code;
 #else
-    return 0;
+    return dbpf_aiocb_status_error(aiocbp);
 #endif
 }
 
@@ -174,7 +177,7 @@ static ssize_t null_aio_return(struct aiocb *aiocbp)
 #ifdef HAVE_AIOCB_RETURN_VALUE
     return aiocbp->__return_value;
 #else
-    return 0;
+    return dbpf_aiocb_status_return(aiocbp);
 #endif
 }
 
@@ -264,6 +267,8 @@ static void* null_lio_thread(void* foo)
     {
 #ifdef HAVE_AIOCB_ERROR_CODE
         tmp_item->cb_p->__error_code = errno;
+#else
+        dbpf_aiocb_status_set(tmp_item->cb_p, errno, -1);
 #endif
     }
     else
@@ -274,6 +279,8 @@ static void* null_lio_thread(void* foo)
 
 #ifdef HAVE_AIOCB_RETURN_VALUE
         tmp_item->cb_p->__return_value = ret;
+#else
+        dbpf_aiocb_status_set(tmp_item->cb_p, 0, ret);
 #endif
     }
 

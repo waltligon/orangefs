@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  OrangeFS macOS client: per-user launchd agent.
+  Starts ofs-mac-nfs at login as the logged-in user (no root, no sudo,
+  no kernel extension, no macFUSE). The daemon binds only to 127.0.0.1.
+  Installed to ~/Library/LaunchAgents/com.omnibond.orangefs-agent.plist.
+  __HOME__ is replaced with the user's home directory by the installer.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.omnibond.orangefs-agent</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/orangefs/bin/ofs-mac-nfs</string>
+        <string>--config</string>
+        <string>__HOME__/Library/Application Support/OrangeFS/mac-nfs.conf</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>StandardOutPath</key>
+    <string>__HOME__/Library/Logs/OrangeFS/ofs-mac-nfs.log</string>
+    <key>StandardErrorPath</key>
+    <string>__HOME__/Library/Logs/OrangeFS/ofs-mac-nfs.log</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>RUST_LOG</key>
+        <string>info</string>
+    </dict>
+</dict>
+</plist>
