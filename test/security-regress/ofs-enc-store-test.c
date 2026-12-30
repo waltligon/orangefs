@@ -1229,6 +1229,164 @@ int main(int argc, char **argv)
         ofs_enc_store_close(h);
     }
 
+    /* Encryption-boundary checks.  OFS_ENC_BOUNDARY=on when the server
+       runs with EncBoundaryEnforce yes, off otherwise. */
+    {
+        int enforce = getenv("OFS_ENC_BOUNDARY") &&
+                      strcmp(getenv("OFS_ENC_BOUNDARY"), "on") == 0;
+        PVFS_object_ref ref, pa, pb;
+        char kek[OFS_ENC_KEK_ID_MAX + 1];
+        int enc = 0, ret;
+        uint32_t cs = 0;
+        PVFS_sysresp_lookup lk;
+        char d[PVFS_PATH_MAX];
+
+        mkdir_p("/enc-suite/enc/bsub");
+        ret = ofs_enc_store_inherit_dir(g_fs, "/enc-suite/enc/bsub", &g_cred);
+        kek[0] = '\0';
+        ofs_enc_store_dir_policy(g_fs, "/enc-suite/enc/bsub", &g_cred, kek, sizeof(kek), NULL);
+        if (ret == 0 && strcmp(kek, kek_id) == 0)
+            ok("boundary: mkdir under encrypted dir inherits its policy");
+        else
+            bad("boundary: mkdir under encrypted dir inherits its policy", kek);
+
+        /* explicit opt-out nested under the encrypted directory */
+        mkdir_p("/enc-suite/enc/bopen");
+        {
+            PVFS_ds_keyval k, v;
+            char key[] = "user.ofs.enc.policy";
+            char val[] = "OFSENCPOL1;v=1;alg=NONE";
+            strcpy(d, "/enc-suite/enc/bopen");
+            memset(&lk, 0, sizeof(lk));
+            PVFS_sys_lookup(g_fs, d, &g_cred, &lk, PVFS2_LOOKUP_LINK_FOLLOW, NULL);
+            memset(&k, 0, sizeof(k));
+            memset(&v, 0, sizeof(v));
+            k.buffer = key;
+            k.buffer_sz = (int32_t) strlen(key) + 1;
+            v.buffer = val;
+            v.buffer_sz = (int32_t) strlen(val) + 1;
+            ret = PVFS_sys_seteattr(lk.ref, &g_cred, &k, &v, 0, NULL);
+        }
+        mkdir_p("/enc-suite/enc/bopen/child");
+        ret = ofs_enc_store_inherit_dir(g_fs, "/enc-suite/enc/bopen/child", &g_cred);
+        kek[0] = '\0';
+        if (ret == 0 &&
+            ofs_enc_store_dir_policy(g_fs, "/enc-suite/enc/bopen", &g_cred, kek, sizeof(kek), NULL) == 0 &&
+            kek[0] == '\0' &&
+            ofs_enc_store_dir_policy(g_fs, "/enc-suite/enc/bopen/child", &g_cred, kek, sizeof(kek), NULL) == 0 &&
+            kek[0] == '\0')
+            ok("boundary: opt-out directory and its child are plaintext");
+        else
+            bad("boundary: opt-out directory and its child are plaintext", kek);
+        enc = -1;
+        ret = ofs_enc_store_prepare_create(g_fs, "/enc-suite/enc/bopen/child/f", &g_cred,
+                                           &enc, &cs, kek, sizeof(kek));
+        if (ret == 0 && enc == 0)
+            ok("boundary: create in nested opt-out directory is plaintext");
+        else
+            bad("boundary: create in nested opt-out directory is plaintext", "");
+        rm_rel("/enc-suite/enc/bopen/child/f");
+        if (create_plain("/enc-suite/enc/bopen/child/f", 0644, &ref) == 0)
+            ok("boundary: plaintext file can be created in opt-out directory");
+        else
+            bad("boundary: plaintext file can be created in opt-out directory", "");
+
+        /* create, lock-file style create, rewrite and recovery siblings */
+        if (create_sealed("/enc-suite/enc/bsub/f", 0644) == 0 &&
+            write_flush("/enc-suite/enc/bsub/f", "boundary-one", 12) == 0 &&
+            write_flush("/enc-suite/enc/bsub/f", "boundary-two-longer", 19) == 0)
+            ok("boundary: sealed create and staged rewrites in encrypted subdir");
+        else
+            bad("boundary: sealed create and staged rewrites in encrypted subdir", "");
+        {
+            PVFS_object_ref pref;
+            PVFS_ds_position token = PVFS_READDIR_START;
+            int hidden = 0;
+            strcpy(d, "/enc-suite/enc/bsub");
+            memset(&lk, 0, sizeof(lk));
+            PVFS_sys_lookup(g_fs, d, &g_cred, &lk, PVFS2_LOOKUP_LINK_FOLLOW, NULL);
+            pref = lk.ref;
+            for (;;)
+            {
+                PVFS_sysresp_readdir resp;
+                int i;
+                memset(&resp, 0, sizeof(resp));
+                if (PVFS_sys_readdir(pref, token, 64, &g_cred, &resp, NULL) != 0)
+                    break;
+                for (i = 0; i < resp.pvfs_dirent_outcount; i++)
+                    if (ofs_enc_store_hidden_name(resp.dirent_array[i].d_name))
+                        hidden++;
+                token = resp.token;
+                if (resp.pvfs_dirent_outcount < 64)
+                    break;
+            }
+            if (hidden == 0)
+                ok("boundary: rewrite leaves no lock or staging files");
+            else
+                bad("boundary: rewrite leaves no lock or staging files", "");
+        }
+
+        /* moves across the boundary */
+        create_sealed("/enc-suite/enc/bmove", 0644);
+        write_flush("/enc-suite/enc/bmove", "move-me", 7);
+        rm_rel("/enc-suite/plain/bmove");
+        strcpy(d, "/enc-suite/enc");
+        memset(&lk, 0, sizeof(lk));
+        PVFS_sys_lookup(g_fs, d, &g_cred, &lk, PVFS2_LOOKUP_LINK_FOLLOW, NULL);
+        pa = lk.ref;
+        strcpy(d, "/enc-suite/plain");
+        memset(&lk, 0, sizeof(lk));
+        PVFS_sys_lookup(g_fs, d, &g_cred, &lk, PVFS2_LOOKUP_LINK_FOLLOW, NULL);
+        pb = lk.ref;
+        ret = PVFS_sys_rename("bmove", pa, "bmove", pb, &g_cred, NULL);
+        if (enforce)
+        {
+            if (ret == -PVFS_EENCBOUND && lookup_rel("/enc-suite/enc/bmove", &ref) == 0 &&
+                lookup_rel("/enc-suite/plain/bmove", &ref) != 0)
+                ok("boundary: encrypted file cannot move to plaintext dir (PVFS_EENCBOUND)");
+            else
+                bad("boundary: encrypted file cannot move to plaintext dir (PVFS_EENCBOUND)", "");
+        }
+        else if (ret == 0)
+            ok("boundary off: encrypted file moves to plaintext dir as before");
+        else
+            bad("boundary off: encrypted file moves to plaintext dir as before", "");
+
+        rm_rel("/enc-suite/plain/bplain");
+        create_plain("/enc-suite/plain/bplain", 0644, &ref);
+        rm_rel("/enc-suite/enc/bplain");
+        ret = PVFS_sys_rename("bplain", pb, "bplain", pa, &g_cred, NULL);
+        if (enforce)
+        {
+            if (ret == -PVFS_EENCBOUND && lookup_rel("/enc-suite/plain/bplain", &ref) == 0)
+                ok("boundary: plaintext file cannot move into encrypted dir (PVFS_EENCBOUND)");
+            else
+                bad("boundary: plaintext file cannot move into encrypted dir (PVFS_EENCBOUND)", "");
+        }
+        else if (ret == 0)
+            ok("boundary off: plaintext file moves into encrypted dir as before");
+        else
+            bad("boundary off: plaintext file moves into encrypted dir as before", "");
+
+        /* same-directory rename stays allowed */
+        create_sealed("/enc-suite/enc/bsame", 0644);
+        rm_rel("/enc-suite/enc/bsame2");
+        ret = PVFS_sys_rename("bsame", pa, "bsame2", pa, &g_cred, NULL);
+        if (ret == 0)
+            ok("boundary: same-directory rename of encrypted file allowed");
+        else
+            bad("boundary: same-directory rename of encrypted file allowed", "");
+
+        /* directory moves */
+        mkdir_p("/enc-suite/plain/bdir");
+        ret = PVFS_sys_rename("bdir", pb, "bdir", pa, &g_cred, NULL);
+        if (enforce ? (ret == -PVFS_EENCBOUND) : (ret == 0))
+            ok(enforce ? "boundary: plaintext dir cannot move into encrypted dir" :
+                         "boundary off: plaintext dir moves into encrypted dir as before");
+        else
+            bad("boundary: plaintext directory move into encrypted dir", "");
+    }
+
     printf("RESULT pass=%d fail=%d\n", g_pass, g_fail);
     ofs_enc_store_fini();
     PVFS_sys_finalize();

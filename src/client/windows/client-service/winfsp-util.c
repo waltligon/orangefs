@@ -104,6 +104,11 @@ ofs_ntstatus_t ofs_pvfs_error_to_ntstatus(int pvfs_ret)
         return OFS_STATUS_CANCELLED;
     case PVFS_EIO:
         return OFS_STATUS_DATA_ERROR;
+    case PVFS_EENCBOUND:
+        /* Server refused an operation across an encryption boundary.
+           Same status the client returns for its own cross-policy
+           rename refusal (the Windows form of EXDEV). */
+        return OFS_STATUS_NOT_SAME_DEVICE;
     default:
         return OFS_STATUS_UNSUCCESSFUL;
     }
