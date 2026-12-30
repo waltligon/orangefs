@@ -550,7 +550,8 @@ int fs_create_on(PVFS_fs_id fs_id,
     entry_name = (char *) malloc(len);
     if (base_dir == NULL || entry_name == NULL)
     {
-        return -PVFS_ENOMEM;
+        ret = -PVFS_ENOMEM;
+        goto fs_create_exit;
     }
     ret = split_path(fs_path, base_dir, len, entry_name, len);
     if (ret != 0)
@@ -608,7 +609,8 @@ int fs_remove_on(PVFS_fs_id fs_id,
     entry_name = (char *) malloc(len);
     if (base_dir == NULL || entry_name == NULL)
     {
-        return -PVFS_ENOMEM;
+        ret = -PVFS_ENOMEM;
+        goto fs_remove_exit;
     }
     ret = split_path(fs_path, base_dir, len, entry_name, len);
     if (ret != 0)
@@ -637,8 +639,8 @@ int fs_rename_on(PVFS_fs_id fs_id,
               char *new_path,
               PVFS_credential *credential)
 {
-    char *old_base_dir, *old_entry_name,
-         *new_base_dir, *new_entry_name;
+    char *old_base_dir = NULL, *old_entry_name = NULL,
+         *new_base_dir = NULL, *new_entry_name = NULL;
     size_t len;
     int ret;
     PVFS_sysresp_lookup old_resp_lookup, new_resp_lookup;
@@ -655,7 +657,8 @@ int fs_rename_on(PVFS_fs_id fs_id,
     old_entry_name = (char *) malloc(len);
     if (old_base_dir == NULL || old_entry_name == NULL)
     {
-        return -PVFS_ENOMEM;
+        ret = -PVFS_ENOMEM;
+        goto fs_rename_exit;
     }
     ret = split_path(old_path, old_base_dir, len, old_entry_name, len);
     if (ret != 0)
@@ -675,7 +678,8 @@ int fs_rename_on(PVFS_fs_id fs_id,
     new_entry_name = (char *) malloc(len);
     if (new_base_dir == NULL || new_entry_name == NULL)
     {
-        return -PVFS_ENOMEM;
+        ret = -PVFS_ENOMEM;
+        goto fs_rename_exit;
     }
     ret = split_path(new_path, new_base_dir, len, new_entry_name, len);
     if (ret != 0)
@@ -806,7 +810,8 @@ int fs_mkdir_on(PVFS_fs_id fs_id,
     entry_name = (char *) malloc(len);
     if (base_dir == NULL || entry_name == NULL)
     {
-        return -PVFS_ENOMEM;
+        ret = -PVFS_ENOMEM;
+        goto fs_mkdir_exit;
     }
     ret = split_path(fs_path, base_dir, len, entry_name, len);
     if (ret != 0)
