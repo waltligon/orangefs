@@ -221,10 +221,26 @@ static PINT_sm_action listattr_interpret_getattrs(struct PINT_smcb *smcb,
         gossip_debug(GOSSIP_SERVER_DEBUG, "getattr_op is %s.\n",(getattr_op ? "okay" : "NULL"));
         gossip_debug(GOSSIP_SERVER_DEBUG, "listattr: nested sm returned error code: %d\n", tmp_err);
         gossip_debug(GOSSIP_SERVER_DEBUG, "s_op is %p \t getattr_op is %p\n",s_op,getattr_op );
-        /* match it up with the correct array entry */
+        /* match it up with the correct array entry.
+         *
+         * getattr_op->u.getattr.handle is only recorded after the nested
+         * getattr's prelude succeeds.  When the prelude fails (for example
+         * the datafile was removed by a concurrent delete between readdir
+         * and this size fetch), it is still PVFS_HANDLE_NULL, the result
+         * matched no entry, and the error was lost: the entry kept its
+         * zeroed attributes with error 0, and the client's readdirplus
+         * aborted on the assertion that a datafile has type DATAFILE.
+         * The nested request always carries the handle that was asked for.
+         */
+        PVFS_handle nested_handle = getattr_op->u.getattr.handle;
+        if (nested_handle == PVFS_HANDLE_NULL && getattr_op->req != NULL &&
+            getattr_op->req->op == PVFS_SERV_GETATTR)
+        {
+            nested_handle = getattr_op->req->u.getattr.handle;
+        }
         for(j=0; j<s_op->req->u.listattr.nhandles; j++)
         {
-            if(s_op->req->u.listattr.handles[j] == getattr_op->u.getattr.handle)
+            if(s_op->req->u.listattr.handles[j] == nested_handle)
             {
                 PINT_copy_object_attr(&s_op->u.listattr.attr_a[j],
                                     &getattr_op->resp.u.getattr.attr);

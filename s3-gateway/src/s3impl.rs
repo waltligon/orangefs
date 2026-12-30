@@ -426,6 +426,148 @@ impl S3 for Gateway {
         }))
     }
 
+    /// CopyObject: reads the source object's plaintext (decrypting it when it
+    /// is encrypted) and writes it as a new object at the destination, which
+    /// is encrypted or left plaintext according to the destination's own
+    /// directory policy, bucket setting or request header, exactly like a
+    /// PUT.  Nothing is renamed across directories, so a copy between
+    /// different encryption boundaries stores the destination's policy.
+    async fn copy_object(&self, req: S3Request<CopyObjectInput>) -> S3Result<S3Response<CopyObjectOutput>> {
+        let id = self.identity(&req)?;
+        let headers = req.headers.clone();
+        let input = req.input;
+        let (src_bucket, src_key) = match &input.copy_source {
+            CopySource::Bucket { bucket, key, .. } => (bucket.to_string(), key.to_string()),
+            _ => return Err(s3_error!(InvalidArgument, "unsupported copy source")),
+        };
+        if src_key.is_empty() {
+            return Err(s3_error!(InvalidArgument, "copy source key is empty"));
+        }
+        if input.key.ends_with('/') {
+            return Err(s3_error!(InvalidArgument, "cannot copy onto a directory marker"));
+        }
+        let src = self.backend.stat_object(&id, &src_bucket, &src_key).await.map_err(berr)?;
+        let opened = self.open_object(&src)?;
+        let plain_size = opened.as_ref().map(|o| o.0).unwrap_or(src.size);
+
+        let replace = input
+            .metadata_directive
+            .as_ref()
+            .map(|d| d.as_str() == MetadataDirective::REPLACE)
+            .unwrap_or(false);
+        let meta = if replace {
+            Self::meta_from(input.content_type.clone().map(|c| c.to_string()), input.metadata.clone())
+        } else {
+            src.meta.clone()
+        };
+
+        let encrypt = self
+            .want_encryption(&id, &input.bucket, &input.key, input.server_side_encryption.as_ref())
+            .await?;
+        let wh = self.backend.begin_write(&id, &input.bucket, &input.key).await.map_err(berr)?;
+        let mut sealer = encrypt
+            .as_ref()
+            .map(|c| Sealer::new(enc::ObjectKey::generate(enc::oid(self.backend.fs_id(), wh.handle()), plain_size, c.cs)));
+        let mut md5 = Md5::new();
+        let r: S3Result<()> = async {
+            let mut out: Vec<u8> = Vec::new();
+            let mut woff = 0u64;
+            let mut plain_done = 0u64;
+            match &opened {
+                Some((psize, key)) => {
+                    let ctc = key.ct_chunk() as u64;
+                    let ct_total = enc::ct_range(0, *psize, *psize, key.cs).1;
+                    let step = (self.chunk as u64 / ctc).max(1) * ctc;
+                    let mut pos = 0u64;
+                    let mut idx = 0u64;
+                    while pos < ct_total {
+                        let n = step.min(ct_total - pos) as usize;
+                        let b = self.backend.read(&id, &src, pos, n).await.map_err(berr)?;
+                        if b.len() != n {
+                            return Err(s3_error!(InternalError, "copy source shrank while reading"));
+                        }
+                        let mut plain = Vec::with_capacity(n);
+                        for ct in b.chunks(ctc as usize) {
+                            plain.extend(
+                                key.open_chunk(idx, ct)
+                                    .map_err(|e| s3_error!(AccessDenied, "copy source cannot be decrypted: {}", e.0))?,
+                            );
+                            idx += 1;
+                        }
+                        md5.update(&plain);
+                        plain_done += plain.len() as u64;
+                        match sealer.as_mut() {
+                            Some(sl) => sl.push(&plain, &mut out).map_err(|e| s3_error!(InternalError, "{}", e.0))?,
+                            None => out.extend_from_slice(&plain),
+                        }
+                        if out.len() >= self.chunk {
+                            woff += out.len() as u64;
+                            out = self.backend.write(&id, &wh, woff - out.len() as u64, out).await.map_err(berr)?;
+                            out.clear();
+                        }
+                        pos += n as u64;
+                    }
+                }
+                None => {
+                    let mut pos = 0u64;
+                    while pos < src.size {
+                        let n = (self.chunk as u64).min(src.size - pos) as usize;
+                        let b = self.backend.read(&id, &src, pos, n).await.map_err(berr)?;
+                        if b.is_empty() {
+                            return Err(s3_error!(InternalError, "copy source shrank while reading"));
+                        }
+                        md5.update(&b);
+                        plain_done += b.len() as u64;
+                        match sealer.as_mut() {
+                            Some(s) => s.push(&b, &mut out).map_err(|e| s3_error!(InternalError, "{}", e.0))?,
+                            None => out.extend_from_slice(&b),
+                        }
+                        if out.len() >= self.chunk {
+                            let start = woff;
+                            woff += out.len() as u64;
+                            out = self.backend.write(&id, &wh, start, out).await.map_err(berr)?;
+                            out.clear();
+                        }
+                        pos += b.len() as u64;
+                    }
+                }
+            }
+            if plain_done != plain_size {
+                return Err(s3_error!(InternalError, "copy source size changed while reading"));
+            }
+            if let Some(s) = sealer.as_ref() {
+                s.finish().map_err(|e| s3_error!(InternalError, "{}", e.0))?;
+            }
+            if !out.is_empty() {
+                self.backend.write(&id, &wh, woff, out).await.map_err(berr)?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(e) = r {
+            self.backend.abort_write(&id, wh).await;
+            return Err(e);
+        }
+        let etag = hex::encode(md5.finalize());
+        let enc_hdr = match (&sealer, &self.enc, &encrypt) {
+            (Some(s), Some(p), Some(c)) => Some(p.ring.wrap_with(&c.kek, &s.key).map_err(|e| s3_error!(InternalError, "{}", e))?),
+            _ => None,
+        };
+        self.backend
+            .commit_object(&id, wh, &input.bucket, &input.key, &etag, &meta, enc_hdr)
+            .await
+            .map_err(berr)?;
+        let _ = headers;
+        Ok(S3Response::new(CopyObjectOutput {
+            copy_object_result: Some(CopyObjectResult {
+                e_tag: Some(ETag::Strong(etag)),
+                ..Default::default()
+            }),
+            server_side_encryption: encrypt.is_some().then(sse_aes256),
+            ..Default::default()
+        }))
+    }
+
     async fn get_object(&self, req: S3Request<GetObjectInput>) -> S3Result<S3Response<GetObjectOutput>> {
         let id = self.identity(&req)?;
         let input = req.input;

@@ -116,15 +116,58 @@ def main():
     t.check("B9 no staged object left behind in destination staging directories",
             staged_files == [], str(staged_files))
 
-    # CopyObject, if the gateway implements it, must not cross the boundary
-    # by renaming a plaintext object into the encrypted prefix.
-    try:
-        h.copy_object(Bucket=B, Key="secure/copied.bin", CopySource=f"{B}/root.bin")
-        copied = h.get_object(Bucket=B, Key="secure/copied.bin")["Body"].read()
-        t.check("B10 CopyObject into the encrypted prefix returns the source plaintext", copied == root)
-    except Exception as e:
-        code = getattr(e, "response", {}).get("Error", {}).get("Code", type(e).__name__)
-        t.check("B10 CopyObject into the encrypted prefix is unsupported or succeeds", code in ("NotImplemented", "InvalidRequest"), str(code))
+    # CopyObject must be supported, and the copy must be stored under the
+    # destination directory's policy, never with the source's encoding.
+    def copy_code(dst, src):
+        try:
+            h.copy_object(Bucket=B, Key=dst, CopySource=f"{B}/{src}")
+            return None
+        except Exception as e:  # noqa: BLE001
+            return getattr(e, "response", {}).get("Error", {}).get("Code", type(e).__name__)
+
+    def get(key):
+        try:
+            return h.get_object(Bucket=B, Key=key)["Body"].read()
+        except Exception:  # noqa: BLE001
+            return None
+
+    def is_cipher(path, plain):
+        try:
+            b = raw(path)
+        except Exception:  # noqa: BLE001
+            return False
+        return b != plain and plain[:64] not in b
+
+    def is_plain(path, plain):
+        try:
+            return raw(path) == plain
+        except Exception:  # noqa: BLE001
+            return False
+
+    code = copy_code("secure/copied.bin", "root.bin")
+    stored_hdr = xget("user.ofs.enc.hdr", f"/s3/{B}/secure/copied.bin")
+    t.check("B10 CopyObject of a plaintext object into the encrypted prefix is supported",
+            code is None, str(code))
+    t.check("B11 that copy is stored encrypted under the destination KEK and reads back as the source",
+            code is None and is_cipher(f"/s3/{B}/secure/copied.bin", root) and "kek=kek-a" in stored_hdr
+            and get("secure/copied.bin") == root, stored_hdr[:160])
+
+    code = copy_code("copied-out.bin", "secure/a.bin")
+    t.check("B12 CopyObject of an encrypted object into the plaintext root is stored as plaintext and reads back",
+            code is None and is_plain(f"/s3/{B}/copied-out.bin", data2) and get("copied-out.bin") == data2, str(code))
+
+    code = copy_code("secure/deep/copied.bin", "secure/a.bin")
+    t.check("B13 CopyObject between encrypted prefixes is re-encrypted for the destination and reads back",
+            code is None and is_cipher(f"/s3/{B}/secure/deep/copied.bin", data2) and get("secure/deep/copied.bin") == data2,
+            str(code))
+
+    code = copy_code("secure/open/copied.bin", "secure/a.bin")
+    t.check("B14 CopyObject of an encrypted object into the opt-out directory is stored as plaintext and reads back",
+            code is None and is_plain(f"/s3/{B}/secure/open/copied.bin", data2) and get("secure/open/copied.bin") == data2,
+            str(code))
+
+    code = copy_code("secure/missing-copy.bin", "does-not-exist.bin")
+    t.check("B15 CopyObject of a missing source fails with NoSuchKey", code in ("NoSuchKey", "404"), str(code))
 
     npass = sum(1 for _, ok in t.results if ok)
     print(f"RESULT {npass}/{len(t.results)} passed (boundary {os.environ.get('BOUNDARY', 'on')})")

@@ -818,7 +818,15 @@ static int readdirplus_fetch_sizes_comp_fn(void *v_p,
             if (resp_p->u.listattr.error[i] == 0)
             {
                 /* if no errors, stash the object sizes */
-                assert(resp_p->u.listattr.attr[i].objtype == PVFS_TYPE_DATAFILE);
+                /* A response that is not a datafile carries no size (for
+                 * example a zeroed entry).  Report that entry as failed
+                 * instead of aborting the whole client process. */
+                if (resp_p->u.listattr.attr[i].objtype != PVFS_TYPE_DATAFILE)
+                {
+                    sm_p->u.readdirplus.readdirplus_resp->stat_err_array[handle_index] =
+                        -PVFS_ENOENT;
+                    continue;
+                }
                 sm_p->u.readdirplus.size_array[handle_index][aux_index] = 
                         resp_p->u.listattr.attr[i].u.data.size;
             }
