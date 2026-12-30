@@ -255,6 +255,28 @@ jobs:
           Pop-Location
           exit 0
 
+      - name: Build ofs-agent and ofs-panel (Rust, MSVC) into the bundle
+        shell: pwsh
+        run: |
+          cd client-autoconfig
+          cargo build --release --locked -p ofs-agent -p ofs-panel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $out = "$env:GITHUB_WORKSPACE\dist\orangefs-client-winfsp-x64"
+          Copy-Item target\release\ofs-agent.exe, target\release\orangefs-client.exe, target\release\ofs-panel.exe $out
+          Get-ChildItem $out -Filter '*.exe' | Select-Object Name, Length | Format-Table -AutoSize
+
+      # The runner is elevated, so the tests run with administrator
+      # expectations (ACL owner, wrapped device key, admin-only pipe methods).
+      - name: Agent Windows tests (pipe, files, managed config)
+        shell: pwsh
+        continue-on-error: true
+        env:
+          OFS_EXPECT_ADMIN: "1"
+        run: |
+          cd client-autoconfig
+          cargo test --release --locked -p ofs-agent --test windows_pipe --test windows_files --test managed_config -- --test-threads=1 --nocapture
+          exit $LASTEXITCODE
+
       - name: Upload orangefs-client-winfsp-x64
         uses: actions/upload-artifact@v4
         with:
