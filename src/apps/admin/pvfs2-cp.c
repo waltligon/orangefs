@@ -80,7 +80,7 @@ static void print_timings( double time, int64_t total);
 static int resolve_filename(file_object *obj, char *filename);
 static int generic_open(file_object *obj, PVFS_credential *credentials,
         int nr_datafiles, PVFS_size strip_size, char *srcname, int open_type);
-static size_t generic_read(file_object *src, char *buffer,
+static ssize_t generic_read(file_object *src, char *buffer,
         int64_t offset, size_t count, PVFS_credential *credentials);
 static size_t generic_write(file_object *dest, char *buffer,
         int64_t offset, size_t count, PVFS_credential *credentials);
@@ -199,6 +199,11 @@ int main (int argc, char ** argv)
             goto main_out;
         }
         total_written += current_size;
+    }
+    if (current_size < 0)
+    {
+        ret = -1;
+        goto main_out;
     }
 
     time2 = Wtime();
@@ -325,7 +330,7 @@ static void print_timings( double time, int64_t total)
 
 /* read 'count' bytes from a (unix or pvfs2) file 'src', placing the result in
  * 'buffer' */
-static size_t generic_read(file_object *src, char *buffer,
+static ssize_t generic_read(file_object *src, char *buffer,
         int64_t offset, size_t count, PVFS_credential *credentials)
 {
     PVFS_Request mem_req, file_req;
@@ -341,7 +346,7 @@ static size_t generic_read(file_object *src, char *buffer,
         if (ret < 0)
         {
             fprintf(stderr, "Error: PVFS_Request_contiguous failure\n");
-            return (ret);
+            return (-1);
         }
         PVFS_util_refresh_credential(credentials);
         ret = PVFS_sys_read(src->u.pvfs2.ref, file_req, offset,
@@ -351,10 +356,11 @@ static size_t generic_read(file_object *src, char *buffer,
             PVFS_Request_free(&mem_req);
             return (resp_io.total_completed);
         }
-        else
-            PVFS_perror("PVFS_sys_read", ret);
+        PVFS_perror("PVFS_sys_read", ret);
+        PVFS_Request_free(&mem_req);
+        return (-1);
     }
-    return (ret);
+    return (-1);
 }
 
 /* write 'count' bytes from 'buffer' into (unix or pvfs2) file 'dest' */

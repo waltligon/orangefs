@@ -818,6 +818,7 @@ PVFS_error PVFS_errno_to_error(int err);
 #define PVFS_ETRYAGAIN  (7|(PVFS_NON_ERRNO_ERROR_BIT|PVFS_ERROR_BIT))
 #define PVFS_ENOTPVFS   (8|(PVFS_NON_ERRNO_ERROR_BIT|PVFS_ERROR_BIT))
 #define PVFS_ESECURITY  (9|(PVFS_NON_ERRNO_ERROR_BIT|PVFS_ERROR_BIT))
+#define PVFS_EENCBOUND  (10|(PVFS_NON_ERRNO_ERROR_BIT|PVFS_ERROR_BIT))
 
 /* NOTE: PLEASE DO NOT ARBITRARILY ADD NEW ERRNO ERROR CODES!
  *
@@ -941,6 +942,7 @@ const char *PINT_non_errno_strerror_mapping[] = {     \
     "Host name lookup failure",                       \
     "Path contains non-PVFS elements",                \
     "Security error",                                 \
+    "Encryption policy boundary",                     \
 };                                                    \
 PVFS_error PINT_non_errno_mapping[] = {               \
     0,     /* leave this one empty */                 \
@@ -953,6 +955,7 @@ PVFS_error PINT_non_errno_mapping[] = {               \
     PVFS_ETRYAGAIN, /* 7 */                           \
     PVFS_ENOTPVFS,  /* 8 */                           \
     PVFS_ESECURITY, /* 9 */                           \
+    PVFS_EENCBOUND, /* 10 */                          \
 }
 
 /*

@@ -197,8 +197,10 @@ int PINT_enc_header_decode(const char *buf, size_t len,
  * use that chunk size.
  *
  * A directory carrying a policy asks policy-aware clients to encrypt every
- * file written into it with the named KEK, and new subdirectories created
- * by those clients inherit the policy (as striping hints are inherited).
+ * file written into it with the named KEK.  When EncBoundaryEnforce is on,
+ * the server copies the parent policy onto every new directory.  The
+ * opt-out marker OFSENCPOL1;v=1;alg=NONE nests a plaintext directory
+ * inside an encrypted one.
  * The policy names a key; it never holds one.  A client that finds a
  * policy but does not hold the named KEK must fail closed (write nothing)
  * rather than fall back to plaintext.
