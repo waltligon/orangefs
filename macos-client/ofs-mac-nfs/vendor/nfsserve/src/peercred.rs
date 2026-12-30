@@ -57,39 +57,21 @@ fn linux_peer_uid(local: SocketAddr, peer: SocketAddr) -> Option<u32> {
 }
 
 #[cfg(target_os = "macos")]
-fn endpoint_port(s: &str) -> Option<u16> {
-    s.rsplit_once('.')?.1.parse().ok()
+fn lsof_endpoint_port(s: &str) -> Option<u16> {
+    let s = s.trim_end_matches(|c: char| c == ')');
+    s.rsplit_once(':')?.1.parse().ok()
 }
 
 #[cfg(target_os = "macos")]
-fn pid_from_netstat_line(line: &str) -> Option<u32> {
-    // netstat -anv prints process:pid after the TCP state columns.
-    // The process name can contain spaces, so take the last colon-separated pid.
-    let marker = ":";
-    let mut found = None;
-    for (i, _) in line.match_indices(marker) {
-        let rest = &line[i + 1..];
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if digits.is_empty() {
-            continue;
-        }
-        let after = &rest[digits.len()..];
-        if after.is_empty() || after.starts_with(char::is_whitespace) {
-            if let Ok(pid) = digits.parse::<u32>() {
-                found = Some(pid);
-            }
-        }
-    }
-    found
-}
-
-#[cfg(target_os = "macos")]
-fn uid_of_pid(pid: u32) -> Option<u32> {
-    if pid == 0 {
+fn uid_of_user(name: &str) -> Option<u32> {
+    if name == "root" {
         return Some(0);
     }
-    let out = std::process::Command::new("/bin/ps")
-        .args(["-o", "uid=", "-p", &pid.to_string()])
+    if let Ok(uid) = name.parse::<u32>() {
+        return Some(uid);
+    }
+    let out = std::process::Command::new("/usr/bin/id")
+        .args(["-u", name])
         .output()
         .ok()?;
     if !out.status.success() {
@@ -100,31 +82,54 @@ fn uid_of_pid(pid: u32) -> Option<u32> {
 
 #[cfg(target_os = "macos")]
 fn macos_peer_uid(local: SocketAddr, peer: SocketAddr) -> Option<u32> {
-    // sysctl net.inet.tcp.pcblist_n only lists sockets of the calling
-    // process for an unprivileged user, so it cannot see mount_nfs or
-    // another process. netstat -anv reports the owning process of other
-    // users' sockets, including root, without requiring root.
-    let out = std::process::Command::new("/usr/sbin/netstat")
-        .args(["-anv", "-p", "tcp"])
+    // An unprivileged daemon cannot use sysctl net.inet.tcp.pcblist_n or
+    // netstat to see sockets of other processes: both return no socket
+    // rows to this binary. lsof does list sockets owned by the same user.
+    // The kernel NFS client socket is owned by kernel_task and is not
+    // listed by lsof. If lsof runs and does not show the client socket,
+    // treat the connection as the kernel client (root) and rely on the
+    // AUTH_SYS check. See the README limits.
+    let out = std::process::Command::new("/usr/sbin/lsof")
+        .args(["-nP", "-iTCP", "-sTCP:ESTABLISHED"])
         .output()
         .ok()?;
     if !out.status.success() || out.stdout.is_empty() {
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout);
+    let mut saw_header = false;
     for line in text.lines() {
-        let f: Vec<&str> = line.split_whitespace().collect();
-        if f.len() < 6 || !f[0].starts_with("tcp") || f[5] != "ESTABLISHED" {
+        if line.starts_with("COMMAND") {
+            saw_header = true;
             continue;
         }
-        let Some(lp) = endpoint_port(f[3]) else { continue };
-        let Some(fp) = endpoint_port(f[4]) else { continue };
+        let Some(name) = line.split_whitespace().last() else { continue };
+        let name = if name == "(ESTABLISHED)" {
+            line.split_whitespace().rev().nth(1).unwrap_or("")
+        } else {
+            name
+        };
+        let Some((left, right)) = name.split_once("->") else { continue };
+        let Some(lp) = lsof_endpoint_port(left) else { continue };
+        let Some(fp) = lsof_endpoint_port(right) else { continue };
         if lp == peer.port() && fp == local.port() {
-            let pid = pid_from_netstat_line(line)?;
-            return uid_of_pid(pid);
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 3 {
+                return None;
+            }
+            return uid_of_user(f[2]);
         }
     }
-    None
+    if saw_header || text.contains("COMMAND") {
+        // Client socket is not visible. Kernel NFS connections look like this.
+        return Some(0);
+    }
+    // lsof printed nothing useful.
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(0)
+    }
 }
 
 /// Returns the uid that owns the client end of the connection, if the OS
