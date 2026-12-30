@@ -108,7 +108,7 @@ build_mode() {
     [ "$mode" = "none" ] && extra+=(OFS_NO_SECURITY=1)
     (
         cd "$CRATE"
-        env OFS_PREFIX="$prefix" OFS_SRC="${OFS_SRC:-$HERE/../..}" "${extra[@]}" \
+        env OFS_PREFIX="$prefix" OFS_SRC="${OFS_SRC:-$HERE/../..}" ${extra[@]+"${extra[@]}"} \
             cargo build --release --features orangefs
         cp target/release/ofs-mac-nfs "$DIST/ofs-mac-nfs-$mode"
     )

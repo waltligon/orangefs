@@ -1149,7 +1149,43 @@ static int enc_verify_as(const void *cred, int32_t fs, uint64_t data_h, uint64_t
     return 0;
 }
 
-static int enc_publish(const void *cred, int32_t fs, uint64_t h, uint64_t stage)
+
+/* The bridge writes ciphertext into the live object itself. POSIX mode
+ * bits apply to that write even for the owner, so a file created or left
+ * with no owner-write bit (macOS creates AppleDouble sidecars with mode
+ * 000 while it fills them in) made the publish fail and left the stage
+ * marker behind; recovery then failed the same way and every getattr
+ * returned EACCES. Grant the owner read and write for the duration of
+ * the internal copy, then put the original mode back. */
+static int enc_grant_owner_rw(const void *cred, int32_t fs, uint64_t h, uint32_t *saved)
+{
+    PVFS_sysresp_getattr resp;
+    PVFS_sys_attr a;
+    int ret;
+    *saved = 0xffffffffu;
+    memset(&resp, 0, sizeof(resp));
+    ret = PVFS_sys_getattr(mkref(fs, h), PVFS_ATTR_SYS_PERM, (const PVFS_credential *) cred, &resp, NULL);
+    if (ret < 0) return to_errno(ret);
+    *saved = resp.attr.perms & 07777;
+    if ((*saved & 0600) == 0600) return 0;
+    memset(&a, 0, sizeof(a));
+    a.mask = PVFS_ATTR_SYS_PERM;
+    a.perms = *saved | 0600;
+    ret = PVFS_sys_setattr(mkref(fs, h), a, (const PVFS_credential *) cred, NULL);
+    return ret < 0 ? to_errno(ret) : 0;
+}
+
+static void enc_restore_mode(const void *cred, int32_t fs, uint64_t h, uint32_t saved)
+{
+    PVFS_sys_attr a;
+    if (saved == 0xffffffffu || (saved & 0600) == 0600) return;
+    memset(&a, 0, sizeof(a));
+    a.mask = PVFS_ATTR_SYS_PERM;
+    a.perms = saved;
+    PVFS_sys_setattr(mkref(fs, h), a, (const PVFS_credential *) cred, NULL);
+}
+
+static int enc_publish_rw(const void *cred, int32_t fs, uint64_t h, uint64_t stage)
 {
     PINT_enc_header hdr;
     char hbuf[OFS_ENC_HDR_MAX];
@@ -1175,6 +1211,16 @@ static int enc_publish(const void *cred, int32_t fs, uint64_t h, uint64_t stage)
     return 0;
 }
 
+static int enc_publish(const void *cred, int32_t fs, uint64_t h, uint64_t stage)
+{
+    uint32_t saved;
+    int ret = enc_grant_owner_rw(cred, fs, h, &saved);
+    if (ret < 0) return ret;
+    ret = enc_publish_rw(cred, fs, h, stage);
+    enc_restore_mode(cred, fs, h, saved);
+    return ret;
+}
+
 /* Removes a stage object named by a marker. The marker can be written by
  * anyone who can set xattrs on h, so only a ".ofs-enc-stg-<h>-xxxxxxxx"
  * name that resolves to the recorded stage handle in that directory is
@@ -1198,7 +1244,7 @@ static void enc_drop_stage(const void *cred, int32_t fs, uint64_t parent, const 
     PVFS_sys_remove((char *) name, mkref(fs, parent), (const PVFS_credential *) cred, NULL);
 }
 
-static int enc_recover_locked(const void *cred, int32_t fs, uint64_t h)
+static int enc_recover_locked_rw(const void *cred, int32_t fs, uint64_t h)
 {
     char marker[256], live[OFS_ENC_HDR_MAX + 2], dig[65];
     unsigned long long stage = 0, parent = 0;
@@ -1240,6 +1286,16 @@ static int enc_recover_locked(const void *cred, int32_t fs, uint64_t h)
     }
     ret = enc_publish(cred, fs, h, (uint64_t) stage);
     if (ret == 0) enc_drop_stage(cred, fs, parent, sname, stage, h);
+    return ret;
+}
+
+static int enc_recover_locked(const void *cred, int32_t fs, uint64_t h)
+{
+    uint32_t saved;
+    int ret = enc_grant_owner_rw(cred, fs, h, &saved);
+    if (ret < 0) return ret;
+    ret = enc_recover_locked_rw(cred, fs, h);
+    enc_restore_mode(cred, fs, h, saved);
     return ret;
 }
 
