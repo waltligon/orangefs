@@ -78,6 +78,10 @@ extern "C" {
 #define OFS_ENC_OID_LEN         16u
 #define OFS_ENC_KEK_ID_MAX      64u
 #define OFS_ENC_WRAPPED_LEN     (OFS_ENC_DEK_LEN + OFS_ENC_TAG_LEN)
+/* KS1 service wrap: 12-byte nonce || 32-byte ciphertext || 16-byte tag */
+#define OFS_ENC_KS_WRAPPED_LEN  (16u + OFS_ENC_NONCE_LEN + OFS_ENC_DEK_LEN + OFS_ENC_TAG_LEN)
+#define OFS_ENC_WRAP_LOCAL      0
+#define OFS_ENC_WRAP_KS1        1
 /* largest encoded header (well under the 8192-byte xattr limit) */
 #define OFS_ENC_HDR_MAX         512u
 
@@ -101,6 +105,11 @@ typedef struct PINT_enc_header_s
     char kek_id[OFS_ENC_KEK_ID_MAX + 1];
     unsigned char wrap_nonce[OFS_ENC_NONCE_LEN];
     unsigned char wrapped_dek[OFS_ENC_WRAPPED_LEN];
+    /* 0 = local KEK (wrap=A256GCM); 1 = key-service wrap (wrap=KS1).
+       Existing local-KEK headers decode with wrap_kind 0. */
+    int wrap_kind;
+    uint32_t kek_version;
+    unsigned char ks_wrapped[OFS_ENC_KS_WRAPPED_LEN];
 } PINT_enc_header;
 
 /* per-object key state; wipe with PINT_enc_ctx_cleanse */
@@ -170,6 +179,12 @@ int PINT_enc_ctx_open(PINT_enc_ctx *ctx,
                       const unsigned char kek[OFS_ENC_KEK_LEN],
                       const PINT_enc_header *hdr);
 void PINT_enc_ctx_cleanse(PINT_enc_ctx *ctx);
+/* Install a DEK obtained from the key service (or any external unwrap).
+   The DEK is copied; the caller should cleanse its own buffer. */
+int PINT_enc_ctx_install_dek(PINT_enc_ctx *ctx,
+                             const unsigned char oid[OFS_ENC_OID_LEN],
+                             uint64_t plaintext_size, uint32_t cs,
+                             const unsigned char dek[OFS_ENC_DEK_LEN]);
 
 /* out must hold chunk plain length + OFS_ENC_TAG_LEN bytes */
 int PINT_enc_encrypt_chunk(const PINT_enc_ctx *ctx, uint64_t idx,
