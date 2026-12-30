@@ -57,7 +57,30 @@ Rotate latency, startup time and memory against the number of KEK versions:
 | 10,000 | 396 per s | 1.83 / 9.2 ms | 52.4k per s | 0.22 s | 27 MB |
 | 30,000 | 305 per s | 2.38 / 11.9 ms | 48.3k per s | 1.75 s | 39 MB |
 
-Rotate cost still grows with the total version count (p50 for the last 200 rotates: 1.78, 2.07 and 2.92 ms), even though apply no longer re-serializes the state machine. The remaining growth is in the store and snapshot path and has not been profiled. Unwrap throughput does not depend on the version count.
+That table is from the first run of the day. Rotate cost then grew with the total version count, and startup unsealed every record twice, serially.
+
+### Rotate and startup after the flat-cost change
+
+Rotate used to scan every version name of the state machine to find the current version, and to copy the whole version list of the KEK to publish one new version. It now keeps a per-KEK highest-version index, and the key table is sharded, with each KEK's versions held in shared 256-entry chunks. Publishing a version copies one shard map and one chunk. Startup reads store records on up to 8 threads and unseals each record once, in parallel.
+
+Same box, same harness and pinning, previous commit (9465b421a) and this one alternated: previous, current, current, previous. Load average was 2.8-4.4. Each run creates versions sequentially through the CLI client, so the times include a TLS round trip and an fsync'd store write.
+
+| KEK versions | Previous: rotate p50 over the last 200 | Current: rotate p50 over the last 200 | Previous: startup | Current: startup (key load) |
+| --- | --- | --- | --- | --- |
+| 1,000 | 1.35 / 1.19 ms | 1.44 / 1.47 ms | 0.028-0.030 s | 0.029-0.030 s (3-5 ms) |
+| 10,000 | 1.89 / 1.77 ms | 1.35 / 1.15 ms | 0.120-0.166 s | 0.052-0.077 s (33-38 ms) |
+| 30,000 | 2.61 / 2.32 ms | 1.50 / 1.14 ms | 0.351-0.402 s | 0.142-0.170 s (102-127 ms) |
+
+Rotate latency is now flat in the version count: the median stays at 1.1-1.5 ms from 1,000 to 30,000 versions, and is set by the fsync and the round trip. Before the change it rose to 2.3-2.6 ms at 30,000. Startup at 30,000 versions is 2.4 times faster. The earlier 1.75 s figure was measured with a cold page cache on a busier box; with a warm cache the previous code took 0.35-0.40 s. Memory is unchanged: 22 MB at 1,000 versions, 28 MB at 10,000 and 39-40 MB at 30,000.
+
+The hot path did not change measurably (3 rounds each, alternated, load 3.3-7.7):
+
+| Workload | Previous (r1/r2/r3) | Current (r1/r2/r3) |
+| --- | --- | --- |
+| Op::Unwrap closed loop, 16 in flight | 67.7k / 82.9k / 78.2k per s | 69.6k / 90.6k / 82.1k per s |
+| Batch unwrap ×64, 8 in flight | 1.13M / 1.13M / 1.23M keys per s | 1.11M / 1.18M / 1.03M keys per s |
+
+The open-loop tail at 20k/s was compared over 6 more alternating rounds. Current: p99 0.56, 2.12, 1.63, 3.28, 0.27 and 0.30 ms. Previous: 2.59, 6.47, 1.95, 0.27, 0.27 and 0.38 ms. The median was 167-194 µs for both. The spread follows host load, as described above, not the build.
 
 3-node leader kill (kill -9 of the current leader, then retry a rotate every 20 ms): the first committed rotate came 1.20, 1.42 and 1.44 s after the kill in three runs, one run per node.
 
@@ -78,6 +101,11 @@ Rotate cost still grows with the total version count (p50 for the last 200 rotat
 - Rate limits charge one token per batch item. A request is admitted when the bucket holds `min(n, burst)` tokens and is then charged all `n`. A batch larger than the burst therefore passes from a full bucket, and the debt is repaid before the caller is admitted again (fault test G4).
 - The client classifies errors by their typed status. Denied and Revoked purge the DEK cache and are not retried on another server (fault test G3 checks the purge inside one process).
 - Coalescing no longer waits for a timer tick.
+- Rotate cost is flat in the number of versions, and startup unseals each record once, in parallel (see "Rotate and startup after the flat-cost change").
+- Retire crypto-shreds old KEK versions through Raft, with audit (fault test R1).
+- State-machine metadata is sealed under the root key and carries a replicated epoch. A rollback anchor refuses a node whose store is older than its anchor (fault test R3).
+- Forwarded control requests reuse pooled connections to the leader (fault test R2).
+- A fresh node seeds its policy right after it wins the election, instead of after an exponential backoff.
 
 ## 1. Goals
 
@@ -102,7 +130,8 @@ Today the OFSENC1 key-encryption key is copied by hand into a local key-ring fil
 | Slow client on the private store socket | `pvfs2-keydb` is a separate process with a per-connection thread and a 5 s poll timeout. It cannot stall `pvfs2-server`. |
 | Slow or idle client on the service port | The TLS handshake times out (5 s default). Accepted sockets are capped (4096 default) separately from Raft sockets. A started frame must complete within 5 s. |
 | Full compromise of a metadata host | The service is meant to run beside the metadata servers. A full compromise of that host exposes the root key file, the in-memory KEKs and the sealed store on that host. The prototype does not claim otherwise. An HSM or TPM unseal backend is planned, not built. |
-| Rollback of a disk | A quorum rollback can resurrect state. That remains open (section 7). |
+| Rollback of a disk | State-machine metadata is sealed under the root key and carries a replicated epoch. Each node keeps a sealed rollback anchor outside its store and refuses to start on an older copy (section 7). An anchor on the same disk image as the store does not help; it must be on different media. |
+| Edited metadata on disk | Refused at start: the metadata no longer unseals. |
 
 The file unseal backend is **DEV-ONLY**. It refuses a root-key file that is group- or world-readable.
 
@@ -154,6 +183,7 @@ Client frames are capped at 64 KiB and Raft frames at 1 MiB.
 | BatchCreate / BatchUnwrap | same | up to 256 items, charged per item |
 | Rewrap | writer | new version and wrap; the DEK is not returned |
 | Rotate / SetPolicy / SetRevoked / Restore | admin pin | committed through Raft; a follower forwards to the leader |
+| Retire (op 33): fs, KEK id, `upto` | admin pin | crypto-shreds versions 1..=upto of one KEK through Raft; the current version is refused |
 | Export | admin pin | root-sealed backup of the replicated KEK records |
 | Health | any mapped identity | liveness |
 | RaftRpc | replica pin, Raft port only | append, vote, snapshot, forward |
@@ -197,7 +227,10 @@ The feature is off unless an operator starts `pvfs2-keydb` (or configures the st
 2. Rotate (on the leader) seals a KEK for `current+1` and proposes it with `expected_current`. On a conflict the proposer retries up to 8 times.
 3. Apply assigns the version only if the expectation still holds and the version is absent. It writes the sealed record with write-if-absent, then the state-machine metadata, then publishes the new version to the in-memory table.
 4. Unwrap uses the in-memory table. Replicas learn new versions from the log, or from a snapshot (`snapshot_logs`, 5000 default). Installing a snapshot writes every KEK record it contains and logs the install.
-5. At startup the key set is rebuilt from the store records, and every record must unseal.
+5. At startup the key set is rebuilt from the store records, read on up to 8 threads, and every record must unseal. Each record is unsealed once, in parallel, and the result is published directly.
+6. Retire proposes `(fs, kek, upto)`. Apply refuses `upto >= current`, records the new retired floor and bumps the epoch in the metadata first, then deletes the sealed records for the retired versions and drops them from the in-memory table. A crash part way is finished at the next load. Restore refuses a record at or below the floor, so an older export cannot bring a retired version back. After the entry commits, the leader triggers a snapshot so the Raft log entries that still carry the sealed versions are purged.
+7. Rollback protection. The metadata (`raft/smmeta2`) is sealed under the root key. Every applied policy, revocation and retire entry increments a replicated epoch. When the epoch moves, the node advances a sealed anchor file (`rollback_anchor`, default `<store path>.anchor`). At start, a node whose stored epoch is below its anchor refuses to run and names both epochs. A deliberate re-provision removes the anchor together with the store.
+8. Forwarded control requests reuse up to 4 pooled TLS connections to the leader's Raft port. Pooled connections are dropped after 20 s idle, below the listener's 30 s idle timeout. A request is sent again on a new connection only when a pooled connection fails on write or returns EOF before any reply bytes.
 
 Restore unseals every record in the backup on the leader, proposes the sealed records, and apply validates the whole batch before writing any record.
 
@@ -207,10 +240,10 @@ Measured: with 3 replicas, rotate continues with one replica down and fails with
 
 Still open:
 
-- There is no deletion of a KEK version. Old versions remain so existing objects still unwrap.
-- Disk rollback: restoring an old disk image on a quorum of replicas can resurrect a removed grant or revocation state. Policy and revocations are replicated records now, but nothing detects a rollback of a quorum.
-- Policy rollback by an admin is just another SetPolicy; there is no history or approval step.
-- Forwarding opens a new connection per forwarded request. Append and vote connections are persistent.
+- Retire limits. A retired version can still be recovered by anyone who holds the root key and an export, store backup or snapshot taken before the retire. Deleting a file does not overwrite its blocks, but the deleted records are sealed under the root key. Shredding a version completely also needs those backups destroyed, or the root key rotated (re-seal), which is not built. The last 64 log entries after a snapshot are kept, so a version rotated very recently stays in the log until 64 more entries commit.
+- Rollback limits. The anchor only protects state that changed through policy, revocation or retire entries; a rotate does not move the epoch, so it stays free of an extra fsync. A rolled-back store that lost recent KEK versions catches up from its peers through Raft. A rollback of a single-node deployment whose anchor sits on the same disk image is not detected. The anchor is not a hardware monotonic counter: an attacker who can replace both the store and the anchor with matching old copies is not detected. A TPM NV counter would close that and is left for the TPM unseal work.
+- Policy rollback by an admin is just another SetPolicy; there is no history or approval step. Every SetPolicy is audited and moves the epoch.
+- Upgrade: nodes on this revision read the older metadata and snapshot layouts, but older nodes cannot read the new ones. Upgrade every node before a snapshot is taken on a new node. Downgrading is not supported: an older binary would read the stale pre-upgrade metadata.
 
 ## 8. Hot path
 
@@ -227,9 +260,9 @@ From the measurements above, on 4 pinned cores of a loaded host:
 - One keyd node serves about 50k single unwraps per second closed loop while using about 1.1-1.2 cores. CPU is not the limit at that rate; per-connection round trips are. More generator processes raised the total only from 47k to 53k per second.
 - Batching is the throughput path. With 64 keys per request, one node sustains 400k keys per second open loop and up to 500k closed loop. A client that opens a file striped over many objects should send one batch, not one request per object.
 - Tail latency is set by host scheduling. On a dedicated, idle host the expectation is p99 well under the 8-10 ms measured here, but that has not been shown yet.
-- Rotate is a Raft write plus an fsync'd store record, about 300-500 per second. Rotation is an administrative operation, so this is far above need.
+- Rotate is a Raft write plus an fsync'd store record: about 600-750 per second from one sequential client, flat in the number of versions. Rotation is an administrative operation, so this is far above need.
 - Followers serve unwraps from their own replicated table, so read capacity scales with node count. Writes (create of a new KEK version, policy changes) go through the leader.
-- Memory is about 21 MB at 1,000 KEK versions and 39 MB at 30,000, and an idle connection costs under 1 KB. Startup reads every KEK record: 1.75 s at 30,000 versions.
+- Memory is about 22 MB at 1,000 KEK versions and 40 MB at 30,000, and an idle connection costs under 1 KB. Startup reads every KEK record on up to 8 threads: about 0.15 s at 30,000 versions with a warm page cache.
 - Failover gives about 1.2-1.5 s of write unavailability. Unwraps on surviving followers continue during it.
 
 ## 10. Tests
@@ -246,7 +279,7 @@ bash tests/keydb-list-test.sh  # helper LIST pagination (needs the helper built)
 bash tests/bench-suite.sh      # benchmarks, section "How to rerun the benchmarks"
 ```
 
-`fault-test.sh` covers: concurrent rotation with creates on every node; forwarded-rotate audit on both nodes; log catch-up; a forced snapshot install (asserted from the node log) followed by a leader crash; complete backup from the snapshot-installed node and a full restore of it into a fresh cluster; restore through a follower; a wrong-root-key node; a conflicting restore; a client-port flood during replication; identity removal on an open connection; in-process cache purge; per-item rate charging, a batch larger than the burst and an oversized batch; handshake timeout; connection cap; and the per-frame deadline. `ldap-test.sh` covers mapping, filter injection, and deprovisioning on a new and on an already open connection.
+`fault-test.sh` covers: concurrent rotation with creates on every node; forwarded-rotate audit on both nodes; log catch-up; a forced snapshot install (asserted from the node log) followed by a leader crash; complete backup from the snapshot-installed node and a full restore of it into a fresh cluster; restore through a follower; a wrong-root-key node; a conflicting restore; a client-port flood during replication; identity removal on an open connection (access is checked before removal); in-process cache purge; per-item rate charging, a batch larger than the burst and an oversized batch; handshake timeout; connection cap; the per-frame deadline; retire through a follower (shredded records on all nodes, audit records, refusal of the current version, refusal to restore a retired version, persistence across a restart); pooled forwarding (20 forwarded rotates close no connection to the leader); and rollback protection (an older copy of a node's store and edited metadata are both refused at start). `ldap-test.sh` covers mapping, filter injection, and deprovisioning on a new and on an already open connection.
 
 ## 11. PVFS_REQ_REPLICATE
 
@@ -273,7 +306,6 @@ The prototype therefore replicates over its own Raft port and does not reuse `PV
 - Job grants with a bounded lifetime.
 - A per-filesystem KS1-required policy published by the server.
 - A stable file id that survives copy and restore.
-- Persistent forwarding connections.
 - Windows, Mac and S3 clients.
 
 ## 14. How to rerun the benchmarks
