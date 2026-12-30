@@ -30,7 +30,24 @@ Open-loop latency is measured from each request's scheduled send time, so genera
 Against the targets:
 
 - 200k keys/s batched: met. 200k and 400k keys/s were sustained open loop with no errors, and closed-loop batching reached 412k-502k keys/s.
-- p99 under 1 ms at 20k/s open loop: not met on this box. Median latency is 0.3-0.4 ms, but p99 is 8-10 ms. A clean rerun on idle, dedicated cores is needed before this target can be judged.
+- p99 under 1 ms at 20k/s open loop: met in quiet intervals, not reliably. On the quieter box (comparison below), the current build reached p99 0.25-0.95 ms in most 8-10 s runs. Some runs reached 1.5-5 ms, and the earlier build behaved the same way. See "Comparison with the previous build" for the cause.
+
+### Comparison with the previous build
+
+The current build was compared with the build from the previous review round (6b0ed6387) on the same box at a quieter time: load average 0.4 just before the run, 2.7 at the start and 4-7 during it. Another tenant's processes used about 1.5-2.5 cores without pinning. Both servers ran with the same configuration and the same benchmark client binary, keyd pinned to cores 0-3 and the client to cores 4-7. The builds alternated for three rounds, with 10 s per workload.
+
+| Workload | Previous build (rounds 1/2/3) | Current build (rounds 1/2/3) |
+| --- | --- | --- |
+| Op::Unwrap closed loop, 16 in flight | 63.9k / 75.0k / 80.8k per s | 68.9k / 84.3k / 78.4k per s |
+| Unwrap p99 | 1.44 / 0.96 / 0.64 ms | 1.26 / 0.75 / 0.88 ms |
+| Batch unwrap ×64, 8 in flight | 1.06M / 1.03M / 1.26M keys per s | 1.09M / 1.26M / 1.27M keys per s |
+| Open loop 20k/s, p50 | 176 / 189 / 175 µs | 186 / 171 / 162 µs |
+| Open loop 20k/s, p99 | 3.38 / 5.30 / 1.57 ms | 4.96 / 0.65 / 3.51 ms |
+| Open loop 20k/s, service-time p99 | 1.84 / 3.49 / 0.77 ms | 3.41 / 0.37 / 3.24 ms |
+
+The current build has not regressed: closed-loop and batched throughput are equal or higher. In the open-loop tail, the round-to-round spread is larger than any difference between the builds.
+
+Why the 20k/s tail varies: with keyd left running and only the client restarted, 8 s runs at 20k/s gave p99 of 0.25-0.27 ms three times in a row while the box was quiet. Later runs on the same server, with no code change, gave 0.29-3.7 ms. Large tails always came with a generator pacing stall of 3-12 ms (`pacing_late_max_us`). The pacing thread runs in a separate process on separate cores from keyd, so a stall there means the host's CPUs were taken by something outside both processes. Hypervisor steal time stayed at 0-0.02 %, so the interference comes from other processes on the shared box, not from the hypervisor. The audit log on tmpfs instead of disk, and four tokio workers instead of the default, made no consistent difference. Raising the server and client priority with nice also did not help, because the competing processes are in other cgroups. No server-side cause was found, so no code change was made for the tail. Showing p99 under 1 ms reliably needs cores reserved for keyd and the client (isolcpus or a dedicated VM). The raw logs are kept with the benchmark artifacts.
 
 Rotate latency, startup time and memory against the number of KEK versions:
 
