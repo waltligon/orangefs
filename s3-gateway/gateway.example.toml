@@ -1,0 +1,62 @@
+# ofs-s3-gw example configuration.  All key files are deployment secrets.
+listen = "127.0.0.1:3620"
+region = "us-east-1"
+
+# Native HTTPS (omit for plain HTTP on a trusted local network only)
+[tls]
+cert_file = "/etc/ofs-s3-gw/tls.pem"
+key_file = "/etc/ofs-s3-gw/tls.key"              # mode 0600
+
+[orangefs]
+root = "/s3"                      # directory inside the file system holding buckets
+client_key = "/etc/orangefs/pvfs2-clientkey.pem"   # host client key, mode 0600
+# issuer_host = "gw-node-1"       # keystore alias "C:<issuer_host>" (default: hostname)
+credential_ttl_secs = 3600
+blocking_threads = 8              # max concurrent libpvfs2 calls
+io_chunk_bytes = 4194304          # 4 MiB PVFS_sys_io chunks
+
+[sts]
+master_key_file = "/etc/ofs-s3-gw/master.key"      # >= 32 random bytes, hex; same on every gateway
+jwt_issuer = "https://trust.example.org"
+jwt_audience = "ofs-s3-gateway"
+jwt_public_key = "/etc/ofs-s3-gw/issuer.pub.pem"   # optional static key (Ed25519, P-256 or RSA)
+jwt_algorithms = ["EdDSA"]
+revoked_subjects_file = "/var/lib/ofs-s3-gw/revoked-subjects"
+default_session_secs = 3600
+max_session_secs = 3600
+
+# Live issuer keys (rotation without restart); fail closed on bad documents
+[sts.jwks]
+url = "https://trust.example.org/jwks"
+# ca_file = "/etc/ofs-s3-gw/trust-ca.pem"
+refresh_secs = 300
+# signed = true                                  # OpenID Federation signed JWKS (jwk-set+jwt)
+# signing_keys = ["/etc/ofs-s3-gw/federation.pub.pem"]
+
+# Signed /.well-known/revoked-subjects feed (subject AND act actors are checked)
+[revocation]
+feed_url = "https://trust.example.org/.well-known/revoked-subjects"
+issuer = "https://trust.example.org"
+trusted_keys = ["/etc/ofs-s3-gw/feed-signer.pub.pem"]
+poll_secs = 30
+
+# Optional encrypted objects (OFS-ENC-v1).  Directories may also opt in with
+#   user.ofs.enc.policy = "OFSENCPOL1;v=1;alg=A256GCM;kek=<kek_id>"         (cs from stripe)
+#   user.ofs.enc.policy = "OFSENCPOL1;v=1;alg=A256GCM;cs=262128;kek=<kek_id>" (explicit cs)
+# Chunks default to cs = strip_size - 16 (user.pvfs2.dist_params, default 65536),
+# so each on-disk chunk is exactly one stripe.
+[encryption]
+kek_file = "/etc/ofs-s3-gw/kek-2026.hex"         # 32 random bytes, hex, mode 0600
+kek_id = "kek-2026"
+# previous = [{ kek_id = "kek-2025", kek_file = "/etc/ofs-s3-gw/kek-2025.hex" }]
+buckets = []                                     # buckets always encrypted
+allow_request_header = true                      # x-amz-server-side-encryption: AES256
+# chunk_size = 65520                             # fixed cs for bucket/request encryption (default: from stripe)
+# max_chunk_size = 1048576                       # on-disk chunk cap, 4096..16777216 (default 1 MiB);
+#                                                # raise for sequential HPC/AI, lower for random I/O
+
+# federated subject -> OrangeFS identity (uid/gid 0 are refused)
+[[identity]]
+subject = "agent-a@org-one.example"
+uid = 2001
+gid = 2001
