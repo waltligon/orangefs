@@ -19,6 +19,12 @@ enum Cmd {
     /// Register the Windows service. Requires Administrator.
     InstallService,
     Rpc,
+    /// Re-establish ownership and ACLs on the state directory and remove any
+    /// links in it. Run by the installer as SYSTEM.
+    HardenState,
+    /// Uninstall: leave for every joined user (revoking each device at its
+    /// enrollment server) and remove agent-generated state.
+    LeaveAll,
     /// Write the Windows managed config the agent would generate for a profile.
     EmitWindowsConfig {
         profile: PathBuf,
@@ -30,6 +36,19 @@ fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
     match Cli::parse().cmd {
         Cmd::Rpc => ofs_agent::rpc::serve_stdio(),
+        Cmd::HardenState => {
+            let removed = ofs_agent::protect::harden_state_tree(&ofs_agent::join::state_dir())?;
+            for r in removed {
+                println!("removed link {r}");
+            }
+            Ok(())
+        }
+        Cmd::LeaveAll => {
+            for r in ofs_agent::join::leave_all()? {
+                println!("left {r}");
+            }
+            Ok(())
+        }
         Cmd::EmitWindowsConfig { profile, out } => {
             let raw = std::fs::read(&profile)?;
             let parsed: ofs_profile::schema::ClientProfile = serde_json::from_slice(&raw)?;
@@ -133,7 +152,7 @@ fn run_windows_service() -> windows_service::Result<()> {
     })?;
     // Take ownership of C:\ProgramData\OrangeFS and replace its DACL before
     // serving any request; see protect::harden_state_root.
-    if let Err(e) = ofs_agent::protect::harden_state_root(&ofs_agent::join::state_dir()) {
+    if let Err(e) = ofs_agent::protect::harden_state_tree(&ofs_agent::join::state_dir()) {
         tracing::error!("state directory hardening failed: {e}");
     }
     std::thread::spawn(|| {

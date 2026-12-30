@@ -15,7 +15,8 @@ res() {
 }
 
 "$HERE/scripts/lab-down.sh" "$ROOT" >/dev/null 2>&1 || true
-IDP_PORT=9310 ENROLL_PORT=9311 LDAP_PORT=3646 OFS_PORT=3647 \
+IDP_PORT=${SIDECAR_IDP_PORT:-9310} ENROLL_PORT=${SIDECAR_ENROLL_PORT:-9311} \
+  LDAP_PORT=${SIDECAR_LDAP_PORT:-3646} OFS_PORT=${SIDECAR_OFS_PORT:-3647} \
   "$HERE/scripts/lab-up.sh" "$ROOT" >/dev/null
 
 rm -rf "$SIDE"
@@ -25,19 +26,19 @@ git -C "$REPO" archive origin/feat/revocation-sidecar revocation-sidecar | tar -
 
 JOIN=$(awk '/Join URL:/{print $3}' "$ROOT/JOIN.txt")
 export ORANGEFS_AGENT_STATE=$ROOT/agent
-export ORANGEFS_IDP=http://127.0.0.1:9310
+export ORANGEFS_IDP=http://127.0.0.1:${SIDECAR_IDP_PORT:-9310}
 mkdir -p "$ORANGEFS_AGENT_STATE"
 echo '{ "min_security_mode": "pki", "allow_user_join": true, "trust_anchors": [] }' > "$ORANGEFS_AGENT_STATE/policy.json"
 "$HERE/target/debug/orangefs-client" join "$JOIN" --headless > "$ROOT/join.json"
 CERT=$(find "$ROOT/agent/certs" -name orangefs-cert.pem | head -1)
-KEY=$ROOT/agent/device.key
+KEY=$(find "$ROOT/agent/users" -name device.key | head -1)
 export PVFS2TAB_FILE=$ROOT/tab
-export LD_LIBRARY_PATH=/opt/ofs-pki/lib
+export LD_LIBRARY_PATH=${OFS_PREFIX:-/opt/ofs-pki}/lib
 # open the root for the leased uid
 PVFS2CERT_FILE=$ROOT/enroll/ca.pem PVFS2KEY_FILE=$ROOT/enroll/ca.key \
-  /opt/ofs-pki/bin/pvfs2-chmod 1777 "$ROOT/mnt" >/dev/null 2>&1 || true
+  ${OFS_PREFIX:-/opt/ofs-pki}/bin/pvfs2-chmod 1777 "$ROOT/mnt" >/dev/null 2>&1 || true
 as_user() { PVFS2CERT_FILE=$CERT PVFS2KEY_FILE=$KEY "$@"; }
-res "I/O before sidecar revocation" ok "$(as_user /opt/ofs-pki/bin/pvfs2-mkdir "$ROOT/mnt/s" >/dev/null 2>&1 && echo ok || echo deny)"
+res "I/O before sidecar revocation" ok "$(as_user ${OFS_PREFIX:-/opt/ofs-pki}/bin/pvfs2-mkdir "$ROOT/mnt/s" >/dev/null 2>&1 && echo ok || echo deny)"
 
 cat > "$ROOT/sidecar.toml" <<EOF
 revoked_key_ids_file = "$ROOT/revoked-kids"
@@ -48,20 +49,20 @@ poll_interval_secs = 2
 clock_skew_secs = 60
 
 [[feeds]]
-url = "http://127.0.0.1:9310/.well-known/revoked-subjects"
+url = "http://127.0.0.1:${SIDECAR_IDP_PORT:-9310}/.well-known/revoked-subjects"
 trusted_key_files = ["$ROOT/idp.jwk"]
-issuer = "http://127.0.0.1:9310"
+issuer = "http://127.0.0.1:${SIDECAR_IDP_PORT:-9310}"
 poll_interval_secs = 2
 EOF
 
 "$SIDE/revocation-sidecar/target/debug/ofs-revocation-sidecar" "$ROOT/sidecar.toml" >"$ROOT/sidecar.log" 2>&1 &
 echo $! > "$ROOT/sidecar.pid"
 sleep 1
-curl -fsS -X POST -d subject=user-1 http://127.0.0.1:9310/revoke-subject >/dev/null
+curl -fsS -X POST -d subject=user-1 http://127.0.0.1:${SIDECAR_IDP_PORT:-9310}/revoke-subject >/dev/null
 # sidecar polls every 2s
 ok=deny
 for i in $(seq 1 15); do
-  if ! as_user /opt/ofs-pki/bin/pvfs2-ls "$ROOT/mnt" >/dev/null 2>&1; then
+  if ! as_user ${OFS_PREFIX:-/opt/ofs-pki}/bin/pvfs2-ls "$ROOT/mnt" >/dev/null 2>&1; then
     ok=deny
     break
   fi

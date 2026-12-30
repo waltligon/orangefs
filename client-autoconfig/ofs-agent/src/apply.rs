@@ -3,7 +3,14 @@
 //! the safe way to add or drop mounts. Renewal only asks the client to
 //! drop cached credentials so open mounts stay up.
 
+fn restarts_disabled() -> bool {
+    std::env::var("ORANGEFS_AGENT_NO_RESTART").ok().as_deref() == Some("1")
+}
+
 pub fn restart_client() {
+    if restarts_disabled() {
+        return;
+    }
     #[cfg(windows)]
     {
         let _ = std::process::Command::new("sc.exe")
@@ -32,6 +39,9 @@ pub fn restart_client() {
 }
 
 pub fn reload_credentials() {
+    if restarts_disabled() {
+        return;
+    }
     #[cfg(windows)]
     {
         use std::ffi::OsStr;

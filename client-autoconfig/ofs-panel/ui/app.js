@@ -25,7 +25,23 @@ document.getElementById("preview").onclick = async () => {
 
 document.getElementById("confirm").onclick = async () => {
   const url = document.getElementById("url").value;
-  const result = await rpc("join.confirm", { url, headless: false });
+  // join.confirm waits for the browser sign-in. The agent service cannot
+  // open a browser in this session, so poll for its sign-in URL and open it.
+  let opened = false;
+  const poll = setInterval(async () => {
+    if (opened) return;
+    const pending = await rpc("join.pending", {});
+    if (pending && pending.url) {
+      opened = true;
+      try { await invoke("open_auth_url", { url: pending.url }); } catch (e) { console.error(e); }
+    }
+  }, 500);
+  let result;
+  try {
+    result = await rpc("join.confirm", { url, headless: false });
+  } finally {
+    clearInterval(poll);
+  }
   document.getElementById("preview-out").textContent = JSON.stringify(result, null, 2);
   refresh();
 };

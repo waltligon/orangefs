@@ -27,7 +27,22 @@ pub struct AgentState {
     pub refresh_token: Option<String>,
     pub idp_issuer: Option<String>,
     pub mounts: Vec<String>,
+    /// Windows account name of the joined user (directory name under
+    /// certs\<host>), so an administrator or uninstall can act for them.
+    #[serde(default)]
+    pub local_user: Option<String>,
 }
+
+/// Serializes changes to agent state and managed files. Pipe requests run
+/// on separate threads; slow steps (browser sign-in) run outside the lock.
+pub static STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub fn state_lock() -> std::sync::MutexGuard<'static, ()> {
+    STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// How long an interactive sign-in may wait for the browser callback.
+pub const SIGN_IN_TIMEOUT_SECS: u64 = 300;
 
 pub fn user_dir() -> PathBuf {
     let caller = crate::caller::current_caller();
@@ -239,7 +254,7 @@ pub fn join(url: &str, mounts: &[String], headless: bool) -> Result<AgentState> 
     }
 
     let key_path = user.join("device.key");
-    let key = if key_path.exists() {
+    let key = if DeviceKey::exists(&key_path) {
         DeviceKey::load(&key_path)?
     } else {
         let k = DeviceKey::generate();
@@ -248,8 +263,21 @@ pub fn join(url: &str, mounts: &[String], headless: bool) -> Result<AgentState> 
     };
 
     let idp = discover_idp(&verified)?;
-    let tokens = sign_in(&idp, headless)?;
+    let tokens = sign_in(&idp, headless, &user)?;
     let exchanged = exchange(&idp, &tokens.access_token, &verified.enrollment_endpoint)?;
+    let _guard = state_lock();
+    // Re-check under the lock: another user may have joined meanwhile.
+    for (other_dir, st) in joined_users(&dir) {
+        if other_dir != user
+            && !st.revoked
+            && st.entity_id.as_deref() != Some(verified.entity_id.as_str())
+        {
+            anyhow::bail!(
+                "another organization ({}) is managed on this computer; it must be left before joining a different one",
+                st.organization.clone().unwrap_or_default()
+            );
+        }
+    }
 
     let csr = key.csr_pem()?;
     let enroll_url = format!(
@@ -302,7 +330,7 @@ pub fn join(url: &str, mounts: &[String], headless: bool) -> Result<AgentState> 
     let key_file = user_cert_dir.join("orangefs-cert-key.pem");
     crate::config_out::write_atomic(&cert_file, cert.as_bytes())?;
     crate::protect::restrict_user_secret(&cert_file)?;
-    crate::config_out::write_atomic(&key_file, &std::fs::read(&key_path)?)?;
+    crate::config_out::write_atomic(&key_file, key.pem()?.as_bytes())?;
     // The private key is for the client service only (see INTEGRATION.md).
     crate::protect::restrict_service_only(&key_file)?;
     crate::config_out::write_atomic(
@@ -342,6 +370,7 @@ pub fn join(url: &str, mounts: &[String], headless: bool) -> Result<AgentState> 
         } else {
             mounts.to_vec()
         },
+        local_user: Some(local_user_name()?),
     };
     save_state(&user, &state)?;
     let changed = regenerate_managed(
@@ -356,6 +385,7 @@ pub fn join(url: &str, mounts: &[String], headless: bool) -> Result<AgentState> 
 }
 
 pub fn renew() -> Result<AgentState> {
+    let _guard = state_lock();
     let dir = state_dir();
     let user = user_dir();
     let mut state = load_state(&user);
@@ -425,6 +455,12 @@ pub fn renew() -> Result<AgentState> {
 }
 
 pub fn leave() -> Result<()> {
+    let _guard = state_lock();
+    leave_locked()
+}
+
+/// Leave for the caller set on this thread. Callers hold `state_lock`.
+fn leave_locked() -> Result<()> {
     let dir = state_dir();
     let user = user_dir();
     let state = load_state(&user);
@@ -445,7 +481,9 @@ pub fn leave() -> Result<()> {
         ) {
             if let Some(access) = refreshed["access_token"].as_str() {
                 if let Ok(exchanged) = exchange_at(&token_endpoint, access, &endpoint) {
-                    let client = reqwest::blocking::Client::new();
+                    let client = reqwest::blocking::Client::builder()
+                        .timeout(std::time::Duration::from_secs(20))
+                        .build()?;
                     let _ = client
                         .delete(format!("{}/devices", endpoint.trim_end_matches('/')))
                         .header("Authorization", format!("DPoP {exchanged}"))
@@ -459,16 +497,19 @@ pub fn leave() -> Result<()> {
     let _ = std::fs::remove_file(user.join("device.key.dpapi"));
     let _ = std::fs::remove_file(user.join("state.json"));
     let _ = std::fs::remove_file(user.join("profile.json"));
+    let _ = std::fs::remove_file(user.join("pending-auth.url"));
     if let Some(name) = state.username.as_ref() {
         let _ = name;
     }
-    let user_name = local_user_name()?;
+    let user_name = local_user_name().ok();
     let mut changed = false;
     if let Some(entity) = state.entity_id.as_ref() {
         let host = host_of(entity);
-        let mine = dir.join("certs").join(&host).join(&user_name);
-        if crate::protect::refuse_link(&mine).is_ok() {
-            let _ = std::fs::remove_dir_all(mine);
+        if let Some(user_name) = user_name {
+            let mine = dir.join("certs").join(&host).join(&user_name);
+            if crate::protect::refuse_link(&mine).is_ok() {
+                let _ = std::fs::remove_dir_all(mine);
+            }
         }
         // Keep the managed file while other users of this organization
         // remain joined; drop only this user's mounts.
@@ -485,6 +526,102 @@ pub fn leave() -> Result<()> {
     }
     apply_managed(changed);
     Ok(())
+}
+
+/// Joined users as (user directory name, state) for administrators.
+pub fn list_joined() -> Vec<(String, AgentState)> {
+    joined_users(&state_dir())
+        .into_iter()
+        .map(|(p, mut st)| {
+            st.refresh_token = None;
+            (
+                p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                st,
+            )
+        })
+        .collect()
+}
+
+/// Leave on behalf of another user: revoke the device at the enrollment
+/// server, remove the user's keys and certificates, and drop only that
+/// user's mounts. Requires an administrator caller.
+pub fn admin_leave(user_id: &str) -> Result<()> {
+    let me = crate::caller::current_caller();
+    if !me.admin {
+        anyhow::bail!("administrator rights are required");
+    }
+    let _guard = state_lock();
+    leave_as(user_id)?;
+    crate::caller::set_caller(me);
+    Ok(())
+}
+
+fn leave_as(user_id: &str) -> Result<()> {
+    let id = safe_file_name(user_id, "user id")?;
+    let udir = state_dir().join("users").join(&id);
+    crate::protect::refuse_link(&udir)?;
+    let st = load_state(&udir);
+    if st.entity_id.is_none() {
+        anyhow::bail!("user {id} is not joined");
+    }
+    crate::caller::set_caller(crate::caller::Caller {
+        sid: id.clone(),
+        name: st.local_user.clone().unwrap_or_default(),
+        admin: false,
+    });
+    let r = leave_locked();
+    crate::caller::clear_caller();
+    r
+}
+
+/// Uninstall: leave for every joined user (revoking each device), then
+/// remove everything the agent created. Hand-written files (orangefs.cfg,
+/// policy.json) are kept. Does not restart the client service.
+pub fn leave_all() -> Result<Vec<String>> {
+    std::env::set_var("ORANGEFS_AGENT_NO_RESTART", "1");
+    let _guard = state_lock();
+    let dir = state_dir();
+    let mut done = Vec::new();
+    for (p, _) in joined_users(&dir) {
+        if let Some(id) = p.file_name().map(|n| n.to_string_lossy().into_owned()) {
+            match leave_as(&id) {
+                Ok(()) => done.push(id),
+                Err(e) => done.push(format!("{id}: {e}")),
+            }
+        }
+    }
+    for sub in ["managed.d", "certs", "users"] {
+        let p = dir.join(sub);
+        if crate::protect::refuse_link(&p).is_ok() {
+            let _ = std::fs::remove_dir_all(&p);
+        } else {
+            let _ = std::fs::remove_file(&p).or_else(|_| std::fs::remove_dir(&p));
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let generated = (name.starts_with("managed-")
+                && (name.ends_with(".conf") || name.ends_with(".tab")))
+                || name == "ca-bundle.pem"
+                || name == "join.url"
+                || name == "pending-auth.url"
+                || name.contains(".tmp");
+            if generated {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    Ok(done)
+}
+
+/// The caller's pending interactive sign-in URL, for the panel to open in
+/// the user's session (the agent service cannot show a browser).
+pub fn pending_auth_url() -> Option<String> {
+    std::fs::read_to_string(user_dir().join("pending-auth.url"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 pub fn rewrite_mounts(enabled: &[String]) -> Result<()> {
@@ -554,7 +691,7 @@ fn discover_idp(verified: &ofs_profile::VerifiedProfile) -> Result<Idp> {
     })
 }
 
-fn sign_in(idp: &Idp, headless: bool) -> Result<Tokens> {
+fn sign_in(idp: &Idp, headless: bool, user: &Path) -> Result<Tokens> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
     let redirect = format!("http://127.0.0.1:{port}/callback");
@@ -607,16 +744,28 @@ fn sign_in(idp: &Idp, headless: bool) -> Result<Tokens> {
     }
     // Interactive sign-in: print the URL and open the system browser.
     // RFC 8252: native apps use the system browser, not an embedded webview.
+    // The URL carries the OIDC state value. It is written only to the
+    // caller's private directory and handed to the caller's panel through
+    // `join.pending`; another user who saw it could finish the sign-in
+    // with their own account and bind it to this user's device.
     println!("OPEN_BROWSER {auth_url}");
-    let _ = std::fs::write(state_dir().join("pending-auth.url"), &auth_url);
+    let pending = user.join("pending-auth.url");
+    crate::config_out::write_atomic(&pending, auth_url.as_bytes())?;
+    crate::protect::restrict_service_only(&pending)?;
     open_system_browser(&auth_url);
-    finish_code(idp, &listener, &redirect, &verifier, &state, None)
+    let r = finish_code(idp, &listener, &redirect, &verifier, &state, None);
+    let _ = std::fs::remove_file(&pending);
+    r
 }
 
 fn open_system_browser(url: &str) {
+    // Windows: the agent is a LocalSystem service in session 0 and cannot
+    // show a browser to the user; the panel opens the URL from
+    // `join.pending`. Passing the URL through `cmd /C start` would also let
+    // an '&' in an IdP-supplied endpoint run a command as SYSTEM.
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn();
+        let _ = url;
     }
     #[cfg(target_os = "macos")]
     {
@@ -639,13 +788,7 @@ fn finish_code(
     let callback = if let Some(loc) = injected {
         loc
     } else {
-        let (mut stream, _) = listener.accept()?;
-        let mut buf = [0u8; 4096];
-        let n = stream.read(&mut buf)?;
-        let req = String::from_utf8_lossy(&buf[..n]);
-        let path = req.split_whitespace().nth(1).unwrap_or("/");
-        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nSigned in. You can close this window.\n");
-        format!("http://127.0.0.1{path}")
+        wait_for_callback(listener, state)?
     };
     let url = url::Url::parse(&callback)?;
     let mut code = None;
@@ -678,6 +821,43 @@ fn finish_code(
             .to_string(),
         refresh_token: tokens["refresh_token"].as_str().map(|s| s.to_string()),
     })
+}
+
+/// Accept loopback connections until one carries the expected OIDC state,
+/// or the sign-in times out. Any local process can connect to the port;
+/// a request with the wrong state gets 400 and does not end the sign-in.
+fn wait_for_callback(listener: &TcpListener, state: &str) -> Result<String> {
+    listener.set_nonblocking(true)?;
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs(SIGN_IN_TIMEOUT_SECS);
+    loop {
+        if std::time::Instant::now() >= deadline {
+            anyhow::bail!("sign-in timed out");
+        }
+        let (mut stream, _) = match listener.accept() {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).unwrap_or(0);
+        let req = String::from_utf8_lossy(&buf[..n]);
+        let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+        let url = format!("http://127.0.0.1{path}");
+        let matches = url::Url::parse(&url)
+            .map(|u| u.query_pairs().any(|(k, v)| k == "state" && v == state))
+            .unwrap_or(false);
+        if matches {
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nSigned in. You can close this window.\n");
+            return Ok(url);
+        }
+        let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+    }
 }
 
 fn exchange(idp: &Idp, access: &str, audience: &str) -> Result<String> {
@@ -783,4 +963,32 @@ fn pin_from_url(url: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod callback_tests {
+    use super::*;
+
+    #[test]
+    fn wrong_state_is_rejected_and_sign_in_continues() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let t = std::thread::spawn(move || {
+            let send = |q: &str| {
+                let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                write!(s, "GET /callback?{q} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+                let mut out = String::new();
+                let _ = s.read_to_string(&mut out);
+                out
+            };
+            let bad = send("code=evil&state=guess");
+            let good = send("code=c1&state=expected");
+            (bad, good)
+        });
+        let url = wait_for_callback(&listener, "expected").unwrap();
+        assert!(url.contains("code=c1"), "{url}");
+        let (bad, good) = t.join().unwrap();
+        assert!(bad.starts_with("HTTP/1.1 400"), "{bad}");
+        assert!(good.starts_with("HTTP/1.1 200"), "{good}");
+    }
 }

@@ -9,6 +9,8 @@ use std::cell::RefCell;
 pub struct Caller {
     pub sid: String,
     pub name: String,
+    /// Elevated member of Administrators (Windows) or root (Unix).
+    pub admin: bool,
 }
 
 thread_local! {
@@ -30,8 +32,11 @@ pub fn current_caller() -> Caller {
     let name = std::env::var("USERNAME")
         .or_else(|_| std::env::var("USER"))
         .unwrap_or_else(|_| "user".into());
+    // In-process use (the orangefs-client CLI, tests, installer actions):
+    // the process user. Admin rights are not assumed.
     Caller {
         sid: name.clone(),
         name,
+        admin: false,
     }
 }

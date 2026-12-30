@@ -24,6 +24,29 @@ fn pending_join_url() -> Option<String> {
         .filter(|s| s.starts_with("https://"))
 }
 
+/// Open the agent's pending sign-in URL in the user's default browser.
+/// The agent runs as a service and cannot show a browser itself. The URL is
+/// passed as a single argument to explorer.exe, never through cmd.exe, so
+/// characters such as '&' in an identity provider URL are not run.
+#[tauri::command]
+fn open_auth_url(url: String) -> Result<(), String> {
+    let parsed = url::Url::parse(&url).map_err(|e| e.to_string())?;
+    if parsed.scheme() != "https" && parsed.scheme() != "http" {
+        return Err("only http(s) sign-in URLs are opened".into());
+    }
+    #[cfg(windows)]
+    let opener = "explorer.exe";
+    #[cfg(target_os = "macos")]
+    let opener = "open";
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let opener = "xdg-open";
+    std::process::Command::new(opener)
+        .arg(parsed.as_str())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn agent_rpc(method: String, params: Option<Value>) -> Result<Value, String> {
     let req = json!({
@@ -55,7 +78,7 @@ fn agent_rpc(method: String, params: Option<Value>) -> Result<Value, String> {
 
 fn main() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![agent_rpc, pending_join_url])
+        .invoke_handler(tauri::generate_handler![agent_rpc, pending_join_url, open_auth_url])
         .setup(|app| {
             let show = MenuItem::with_id(app, "show", "Open OrangeFS", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;

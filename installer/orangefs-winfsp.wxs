@@ -192,6 +192,25 @@
                   Execute="deferred"
                   Impersonate="no"
                   Return="ignore" />
+    <!-- The agent then walks the tree: removes links and junctions, and
+         replaces explicit ACEs a user may have planted on existing children
+         (icacls above changes only the root DACL and owners). -->
+    <CustomAction Id="HardenStateTree"
+                  FileKey="AgentExeFile"
+                  ExeCommand="harden-state"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+    <!-- Uninstall: leave for every joined user, which revokes each device
+         at its enrollment server, then remove agent-generated state. Runs
+         while ofs-agent.exe is still installed. Network calls are bounded
+         by timeouts. -->
+    <CustomAction Id="AgentLeaveAll"
+                  FileKey="AgentExeFile"
+                  ExeCommand="leave-all"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
     <!-- The URL is quoted: a query string with '&' would otherwise be run
          by cmd.exe as a second command. The panel strips the quotes. -->
     <CustomAction Id="SaveJoinUrl"
@@ -211,7 +230,7 @@
                   Return="ignore" />
     <CustomAction Id="RemoveManagedState"
                   Directory="TARGETDIR"
-                  ExeCommand="cmd.exe /D /C rd /S /Q C:\ProgramData\OrangeFS\managed.d &amp; rd /S /Q C:\ProgramData\OrangeFS\certs &amp; rd /S /Q C:\ProgramData\OrangeFS\users"
+                  ExeCommand="cmd.exe /D /C rd /S /Q &quot;[CommonAppDataFolder]OrangeFS\managed.d&quot; &amp; rd /S /Q &quot;[CommonAppDataFolder]OrangeFS\certs&quot; &amp; rd /S /Q &quot;[CommonAppDataFolder]OrangeFS\users&quot; &amp; del /F /Q &quot;[CommonAppDataFolder]OrangeFS\managed-*.conf&quot; &quot;[CommonAppDataFolder]OrangeFS\managed-*.tab&quot; &quot;[CommonAppDataFolder]OrangeFS\ca-bundle.pem&quot; &quot;[CommonAppDataFolder]OrangeFS\join.url&quot; &quot;[CommonAppDataFolder]OrangeFS\pending-auth.url&quot;"
                   Execute="deferred"
                   Impersonate="no"
                   Return="ignore" />
@@ -228,7 +247,10 @@
       <Custom Action="HardenStateDir" After="InstallFiles">
         <![CDATA[NOT REMOVE]]>
       </Custom>
-      <Custom Action="RestoreCfg" After="HardenStateDir">
+      <Custom Action="HardenStateTree" After="HardenStateDir">
+        <![CDATA[NOT REMOVE]]>
+      </Custom>
+      <Custom Action="RestoreCfg" After="HardenStateTree">
         <![CDATA[WIX_UPGRADE_DETECTED AND NOT REMOVE]]>
       </Custom>
       <Custom Action="EnsureIncludeDir" After="RestoreCfg">
@@ -236,6 +258,9 @@
       </Custom>
       <Custom Action="SaveJoinUrl" After="EnsureIncludeDir">
         <![CDATA[NOT Installed AND JOINURL]]>
+      </Custom>
+      <Custom Action="AgentLeaveAll" After="StopServices">
+        <![CDATA[REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE]]>
       </Custom>
       <Custom Action="RemoveManagedState" After="RemoveFiles">
         <![CDATA[REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE]]>

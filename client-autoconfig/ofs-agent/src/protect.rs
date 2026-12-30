@@ -102,6 +102,141 @@ pub fn harden_state_root(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Re-establish the expected ownership and ACLs on the whole state tree.
+/// Run at agent service start and by the installer (`ofs-agent harden-state`).
+/// Links and junctions anywhere in the tree are removed (the link itself,
+/// never its target). Explicit ACEs that a user planted before the folder
+/// was locked down are replaced. Returns what it removed.
+pub fn harden_state_tree(root: &Path) -> Result<Vec<String>> {
+    harden_state_root(root)?;
+    let mut removed = Vec::new();
+    // Account name -> user SID, from joined users' state.
+    let mut owners = std::collections::HashMap::new();
+    if let Ok(rd) = std::fs::read_dir(root.join("users")) {
+        for e in rd.flatten() {
+            let st = crate::join::load_state(&e.path());
+            if let Some(name) = st.local_user {
+                owners.insert(name, e.file_name().to_string_lossy().into_owned());
+            }
+        }
+    }
+    walk(root, root, 0, &owners, &mut removed)?;
+    Ok(removed)
+}
+
+fn is_link(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn walk(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    owners: &std::collections::HashMap<String, String>,
+    removed: &mut Vec<String>,
+) -> Result<()> {
+    if depth > 8 {
+        return Ok(());
+    }
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(_) => return Ok(()),
+    };
+    for e in rd.flatten() {
+        let path = e.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if is_link(&meta) {
+            // remove_dir on a directory junction or symlink removes the link.
+            let _ = std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir(&path));
+            removed.push(path.display().to_string());
+            continue;
+        }
+        let rel = path.strip_prefix(root).unwrap_or(&path);
+        let parts: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        apply_expected(&path, &parts, meta.is_dir(), owners)?;
+        if meta.is_dir() {
+            walk(root, &path, depth + 1, owners, removed)?;
+        }
+    }
+    Ok(())
+}
+
+/// Expected protection by position in the tree.
+fn apply_expected(
+    path: &Path,
+    parts: &[String],
+    is_dir: bool,
+    owners: &std::collections::HashMap<String, String>,
+) -> Result<()> {
+    let p: Vec<&str> = parts.iter().map(|s| s.as_str()).collect();
+    match p.as_slice() {
+        ["managed.d"] => restrict_managed_dir(path),
+        ["users"] | ["users", _] => restrict_service_only(path),
+        ["ca-bundle.pem"] => restrict_ca_bundle(path),
+        ["certs", _, user] if is_dir => restrict_user_dir_for(path, owners.get(*user)),
+        ["certs", _, user, "orangefs-cert.pem"] => restrict_user_dir_for(path, owners.get(*user)),
+        ["certs", _, _, _] => restrict_service_only(path),
+        ["pending-auth.url"] => restrict_service_only(path),
+        _ => reset_inherited_portable(path, is_dir),
+    }
+}
+
+fn restrict_user_dir_for(path: &Path, sid: Option<&String>) -> Result<()> {
+    #[cfg(windows)]
+    {
+        let inherit = if path.is_dir() { "OICI" } else { "" };
+        let user_ace = sid
+            .filter(|s| s.starts_with("S-1-") && s.chars().all(|c| c.is_ascii_digit() || c == '-' || c == 'S'))
+            .map(|s| format!("(A;{inherit};FR;;;{s})"))
+            .unwrap_or_default();
+        set_protected_sddl(
+            path,
+            &format!("O:BAD:P(A;{inherit};FA;;;SY)(A;{inherit};FA;;;BA){user_ace}"),
+        )?;
+    }
+    #[cfg(unix)]
+    {
+        let _ = sid;
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if path.is_dir() { 0o700 } else { 0o600 };
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
+}
+
+fn reset_inherited_portable(path: &Path, is_dir: bool) -> Result<()> {
+    #[cfg(windows)]
+    {
+        let _ = is_dir;
+        reset_to_inherited(path)?;
+    }
+    #[cfg(unix)]
+    {
+        // Unix: nothing inherits; only drop group/other write bits.
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::symlink_metadata(path)?.permissions().mode() & 0o7777;
+        let want = mode & !0o022;
+        if want != mode {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(want))?;
+        }
+        let _ = is_dir;
+    }
+    Ok(())
+}
+
 pub fn restrict_managed_dir(path: &Path) -> Result<()> {
     refuse_link(path)?;
     #[cfg(windows)]
@@ -134,7 +269,9 @@ pub fn protect_key_file(path: &Path) -> Result<()> {
     }
     #[cfg(windows)]
     {
-        windows_acl_and_dpapi(path)?;
+        // keys.rs keeps the device key DPAPI-wrapped; this covers any other
+        // private key file the agent writes.
+        restrict_service_only(path)?;
     }
     #[cfg(target_os = "macos")]
     {
@@ -154,22 +291,42 @@ fn caller_sid() -> Option<String> {
     }
 }
 
+/// Unwrap a DPAPI blob written by `dpapi_protect` under the same account.
 #[cfg(windows)]
-fn windows_acl_and_dpapi(path: &Path) -> Result<()> {
-    // Restrict the key to SYSTEM and Administrators, then write a DPAPI
-    // blob next to it. The user does not need the key: the client service
-    // signs with it.
-    restrict_service_only(path)?;
-    let data = std::fs::read(path)?;
-    let wrapped = dpapi_protect(&data)?;
-    let blob = path.with_extension("key.dpapi");
-    crate::config_out::write_atomic(&blob, &wrapped)?;
-    restrict_service_only(&blob)?;
-    Ok(())
+pub fn dpapi_unprotect(data: &[u8]) -> Result<Vec<u8>> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    unsafe {
+        let mut input = CRYPT_INTEGER_BLOB {
+            cbData: data.len() as u32,
+            pbData: data.as_ptr() as *mut u8,
+        };
+        let mut output = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: std::ptr::null_mut(),
+        };
+        let ok = CryptUnprotectData(
+            &mut input,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        );
+        if ok == 0 {
+            return Err(anyhow!("CryptUnprotectData failed"));
+        }
+        let out = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        LocalFree(output.pbData as _);
+        Ok(out)
+    }
 }
 
 #[cfg(windows)]
-fn dpapi_protect(data: &[u8]) -> Result<Vec<u8>> {
+pub fn dpapi_protect(data: &[u8]) -> Result<Vec<u8>> {
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{
         CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
@@ -204,6 +361,18 @@ fn dpapi_protect(data: &[u8]) -> Result<Vec<u8>> {
 
 #[cfg(windows)]
 fn set_protected_sddl(path: &Path, sddl: &str) -> Result<()> {
+    set_sddl(path, sddl, true)
+}
+
+/// Drop every explicit ACE and inherit from the parent again; owner
+/// becomes Administrators. Used for leftovers a user may have planted.
+#[cfg(windows)]
+fn reset_to_inherited(path: &Path) -> Result<()> {
+    set_sddl(path, "O:BAD:AI", false)
+}
+
+#[cfg(windows)]
+fn set_sddl(path: &Path, sddl: &str, protected: bool) -> Result<()> {
     // Replace owner and DACL in one call, with inheritance from the parent
     // turned off. icacls /grant:r keeps any other explicit ACE, so an ACE a
     // user planted earlier would survive; this does not. SIDs are used
@@ -218,6 +387,7 @@ fn set_protected_sddl(path: &Path, sddl: &str) -> Result<()> {
         GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, ACL,
         DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
         PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        UNPROTECTED_DACL_SECURITY_INFORMATION,
     };
     refuse_link(path)?;
     let sddl_w: Vec<u16> = std::ffi::OsStr::new(sddl)
@@ -251,7 +421,11 @@ fn set_protected_sddl(path: &Path, sddl: &str) -> Result<()> {
             SE_FILE_OBJECT,
             OWNER_SECURITY_INFORMATION
                 | DACL_SECURITY_INFORMATION
-                | PROTECTED_DACL_SECURITY_INFORMATION,
+                | if protected {
+                    PROTECTED_DACL_SECURITY_INFORMATION
+                } else {
+                    UNPROTECTED_DACL_SECURITY_INFORMATION
+                },
             owner,
             std::ptr::null_mut(),
             dacl,
