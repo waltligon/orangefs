@@ -292,12 +292,13 @@ stop_one(){ [ -f pid0 ] && kill "$(cat pid0)" 2>/dev/null; rm -f pid0; sleep 0.3
 client aone admin "\"127.0.0.1:$((CP+50))\""; client wone writer "\"127.0.0.1:$((CP+50))\""
 one_node
 $CLI --config aone.toml rotate --fs 7 --kek org/data >/dev/null
+$CLI --config wone.toml create --fs 7 --kek org/data --handle 2 >/dev/null 2>&1 && before=allowed || before=denied
 "$BIN/ofs-key-bench" --config wone.toml --fs 7 --kek org/data --objects 50 --seconds 6 --mode unwrap --concurrency 2 > depro.out 2>&1 & BP=$!
 sleep 2; printf "admin-a 1 1\n" > ids.map; kill -HUP "$(cat pid0)"; sleep 0.5
 $CLI --config wone.toml create --fs 7 --kek org/data --handle 1 >/dev/null 2>&1 && fresh=allowed || fresh=denied
 wait $BP && brc=0 || brc=$?
-note "F: new connection after removal: $fresh; persistent bench exit $brc: $(grep -m1 -o 'service status [0-9]*\|mode=unwrap.*' depro.out | cut -c1-100)"
-if [ "$fresh" = denied ] && [ "$brc" != 0 ] && ! grep -q "mode=unwrap" depro.out; then ok "F: removed identity is cut off on its open connection"; else bad "F: removed identity keeps unwrapping on its open connection"; fi
+note "F: before removal: $before; new connection after removal: $fresh; persistent bench exit $brc: $(grep -m1 -o 'service status [0-9]*\|mode=unwrap.*' depro.out | cut -c1-100)"
+if [ "$before" = allowed ] && [ "$fresh" = denied ] && [ "$brc" != 0 ] && ! grep -q "mode=unwrap" depro.out; then ok "F: removed identity is cut off on its open connection"; else bad "F: removed identity keeps unwrapping on its open connection"; fi
 printf "admin-a 1 1\nwriter-a 2 2\n" > ids.map
 stop_one
 
@@ -389,5 +390,70 @@ fd=$(sed -n 's/closed_after=//p' fd.out)
 note "G7: trickling sender (1 byte per 0.5 s, frame never completes) closed after $fd s"
 python3 -c "import sys; v=float('$fd' or 99); sys.exit(0 if v<=8.0 else 1)" && ok "G7: per-frame deadline closes a trickling sender (not reset by each byte)" || bad "G7: frame deadline ($fd s)"
 stop_one
+### R1. retire (crypto-shred) through a follower, with audit, restore refusal and restart
+stopall; rm -f pid*; [ -n "$HOLDPID" ] && kill "$HOLDPID" 2>/dev/null; HOLDPID=""
+export STOREGEN=r
+start_node 0 boot; start_node 1; start_node 2; sleep 3
+for n in 1 2; do $CLI --config aall.toml rotate --fs 7 --kek org/data >/dev/null 2>&1; done
+o1=$($CLI --config wall.toml create --fs 7 --kek org/data --handle 901 2>/dev/null)
+for n in 1 2 3; do $CLI --config aall.toml rotate --fs 7 --kek org/data >/dev/null 2>&1; done
+o2=$($CLI --config wall.toml create --fs 7 --kek org/data --handle 902 2>/dev/null)
+v1=$(echo "$o1" | awk '{print $2}'); w1=$(echo "$o1" | awk '{print $4}')
+v2=$(echo "$o2" | awk '{print $2}'); w2=$(echo "$o2" | awk '{print $4}')
+L=$(leader_by_audit); F=$(( (L+1)%3 ))
+$CLI --config a$L.toml export --out pre-retire.bin >/dev/null 2>&1
+TW0=$(ss -tan state time-wait "( dport = :$((RP+L)) )" 2>/dev/null | tail -n +2 | wc -l)
+rr=$($CLI --config a$F.toml retire --fs 7 --kek org/data --upto 3 2>&1)
+sleep 1
+shred=0; kept=0
+for i in 0 1 2; do for v in 01000000 02000000 03000000; do [ -e "$OUT/storer$i/0107000000086f72672f64617461$v" ] && shred=$((shred+1)); done
+  for v in 04000000 05000000; do [ -e "$OUT/storer$i/0107000000086f72672f64617461$v" ] && kept=$((kept+1)); done; done
+old_ok=0; new_ok=0
+for n in 0 1 2; do unwrap_on w$n org/data 901 "$v1" "$w1" && old_ok=$((old_ok+1)); unwrap_on w$n org/data 902 "$v2" "$w2" && new_ok=$((new_ok+1)); done
+echo "$rr" | grep -q "retired through version 3" && [ "$v1" = 2 ] && [ "$shred" -eq 0 ] && [ "$kept" -eq 6 ] && [ "$old_ok" -eq 0 ] && [ "$new_ok" -eq 3 ] \
+  && ok "R1: retire through a follower shredded versions 1-3 on all 3 nodes; a DEK under v2 no longer unwraps, one under v5 still does" \
+  || bad "R1: retire out='$rr' v1=$v1 left=$shred kept=$kept old_ok=$old_ok new_ok=$new_ok"
+grep -Eq "op=retire fs=7 kek=org/data ver=3 .*oid=upto=3 result=ok" "audit$STOREGEN$L.log" && grep -q "op=retire .*result=intent" "audit$STOREGEN$L.log" \
+  && grep -q "op=retire .*result=forward" "audit$STOREGEN$F.log" && grep -Eq "op=retire .*ver=3 .*result=ok" "audit$STOREGEN$F.log" \
+  && ok "R1: retire is audited (intent and outcome on the leader, forward and outcome on the follower, ver=3)" \
+  || bad "R1: retire audit records: $(grep -h 'op=retire' audit$STOREGEN*.log | cut -c1-160 | head -4)"
+$CLI --config aall.toml retire --fs 7 --kek org/data --upto 5 >/dev/null 2>&1 && bad "R1: retiring the current version was accepted" || ok "R1: retiring the current version is refused"
+$CLI --config aall.toml restore --input pre-retire.bin >/dev/null 2>&1; sleep 0.5
+unwrap_on wall org/data 901 "$v1" "$w1" && bad "R1: restore of a pre-retire export resurrected v2" || ok "R1: a pre-retire export cannot restore a retired version"
+kill -9 "$(cat pid$F)"; sleep 0.3; start_node $F; sleep 2
+unwrap_on w$F org/data 901 "$v1" "$w1"; a=$?; unwrap_on w$F org/data 902 "$v2" "$w2"; b=$?
+[ $a -ne 0 ] && [ $b -eq 0 ] && ok "R1: after a restart the retired version stays gone and the current one serves" || bad "R1: after restart old_rc=$a new_rc=$b"
+
+### R2. persistent forwarding: 20 forwarded rotates reuse pooled connections to the leader
+L=$(leader_by_audit); F=$(( (L+1)%3 ))
+TW0=$(ss -tan state time-wait "( dport = :$((RP+L)) )" 2>/dev/null | tail -n +2 | wc -l)
+fok=0; for n in $(seq 1 20); do $CLI --config a$F.toml rotate --fs 7 --kek org/conc 2>/dev/null | grep -q version && fok=$((fok+1)); done
+TW1=$(ss -tan state time-wait "( dport = :$((RP+L)) )" 2>/dev/null | tail -n +2 | wc -l)
+[ "$fok" -eq 20 ] && [ $((TW1-TW0)) -le 2 ] && ok "R2: 20 forwarded rotates committed and closed $((TW1-TW0)) connections to the leader (pooled)" \
+  || bad "R2: forwarded ok=$fok, closed connections to the leader: $((TW1-TW0))"
+
+### R3. rollback anchor: an older copy of a node's store is refused at start
+V=$(( (L+2)%3 ))
+kill -9 "$(cat pid$V)"; sleep 0.3
+cp -a "$OUT/storer$V" "$OUT/storer$V.old"
+start_node $V; sleep 2
+$CLI --config aall.toml set-revoked --ids "nobody-$RANDOM" >/dev/null 2>&1; sleep 1
+kill -9 "$(cat pid$V)"; sleep 0.3
+mv "$OUT/storer$V" "$OUT/storer$V.new"; cp -a "$OUT/storer$V.old" "$OUT/storer$V"
+: > log$V.r3; "$BIN/ofs-keyd" --config "$OUT/keyd$V.toml" > log$V.r3 2>&1 & RP3=$!; sleep 2
+if kill -0 $RP3 2>/dev/null; then kill -9 $RP3; bad "R3: node started on a rolled-back store"; else
+  grep -q "rollback detected" log$V.r3 && ok "R3: a rolled-back store is refused at start ($(grep -o 'epoch [0-9]* but.*epoch [0-9]*' log$V.r3))" || bad "R3: refused for another reason: $(tail -1 log$V.r3)"; fi
+rm -rf "$OUT/storer$V"; mv "$OUT/storer$V.new" "$OUT/storer$V"
+meta=$(ls "$OUT/storer$V" | grep -x "$(printf 'raft/smmeta2' | od -An -tx1 | tr -d ' \n')")
+cp "$OUT/storer$V/$meta" meta.bak
+python3 -c "import sys; p=sys.argv[1]; b=bytearray(open(p,'rb').read()); b[-3]^=1; open(p,'wb').write(b)" "$OUT/storer$V/$meta"
+"$BIN/ofs-keyd" --config "$OUT/keyd$V.toml" > log$V.r3b 2>&1 & RP3=$!; sleep 2
+if kill -0 $RP3 2>/dev/null; then kill -9 $RP3; bad "R3: node started with edited metadata"; else
+  grep -q "corrupt raft state machine" log$V.r3b && ok "R3: edited state-machine metadata is refused (sealed under the root key)" || bad "R3: edited metadata: $(tail -1 log$V.r3b)"; fi
+cp meta.bak "$OUT/storer$V/$meta"
+start_node $V; sleep 3
+unwrap_on w$V org/data 902 "$v2" "$w2" && ok "R3: the node starts and serves again on its newest store" || bad "R3: node did not recover on its newest store"
+stopall
+
 echo "RESULT pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]

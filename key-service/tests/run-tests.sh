@@ -239,8 +239,9 @@ if "$BIN/ofs-keyd" --config "$OUT/keyd.toml" >"$OUT/keyd-tamper.log" 2>&1; then
 else
   ok "tampered record fails closed"
 fi
-# restore from export into a fresh store
-rm -rf store
+# restore from export into a fresh store (a deliberate re-provision also
+# removes the rollback anchor)
+rm -rf store store.anchor
 mkdir store
 "$BIN/ofs-keyd" --config "$OUT/keyd.toml" --bootstrap >"$OUT/keyd.log" 2>&1 &
 echo $! > keyd.pid

@@ -62,6 +62,10 @@ pub struct Config {
     /// Per-peer certificate pins and names for outbound Raft.
     #[serde(default)]
     pub peer_pins: Vec<PeerPin>,
+    /// Rollback anchor file.  Keep it on different media from the store.
+    /// Defaults to "<store path>.anchor" for the standalone store and
+    /// "<audit_log>.anchor" otherwise.  Set to "" to disable.
+    pub rollback_anchor: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize, Clone)]

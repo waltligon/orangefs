@@ -25,6 +25,8 @@ enum Cmd {
     Health,
     SetRevoked { #[arg(long)] ids: String },
     SetPolicy { #[arg(long)] text: String },
+    /// Crypto-shred every version of a KEK up to and including --upto.
+    Retire { #[arg(long)] fs: u32, #[arg(long)] kek: String, #[arg(long)] upto: u32 },
     Handshake,
 }
 
@@ -54,6 +56,16 @@ fn main() {
                     eprintln!("handshake: {e}");
                     std::process::exit(1);
                 }
+            }
+        }
+        Cmd::Retire { fs, kek, upto } => {
+            let mut p = Vec::new();
+            p.extend_from_slice(&fs.to_le_bytes());
+            put_kek_id(&mut p, &kek);
+            p.extend_from_slice(&upto.to_le_bytes());
+            match cli.admin_rpc(Op::Retire, &p) {
+                Ok(_) => println!("retired through version {upto}"),
+                Err(e) => { eprintln!("retire: {e}"); std::process::exit(1); }
             }
         }
         Cmd::Rotate { fs, kek } => {

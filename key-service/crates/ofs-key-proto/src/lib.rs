@@ -48,6 +48,7 @@ pub enum Op {
     RaftRpc = 30,
     SetPolicy = 31,
     SetRevoked = 32,
+    Retire = 33,
 }
 
 impl Op {
@@ -70,6 +71,7 @@ impl Op {
             30 => Self::RaftRpc,
             31 => Self::SetPolicy,
             32 => Self::SetRevoked,
+            33 => Self::Retire,
             _ => return None,
         })
     }

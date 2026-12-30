@@ -33,6 +33,13 @@ pub trait Store: Send + Sync {
     /// write-if-absent.
     fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StoreError>;
     fn delete(&self, key: &[u8]) -> Result<(), StoreError>;
+    /// Delete several keys.  Backends may make this one durable step.
+    fn delete_many(&self, keys: &[Vec<u8>]) -> Result<(), StoreError> {
+        for k in keys {
+            self.delete(k)?;
+        }
+        Ok(())
+    }
 }
 
 /* ---------------------------------------------------------- standalone */
@@ -124,9 +131,28 @@ impl Store for DirStore {
         }
     }
 
+    fn delete_many(&self, keys: &[Vec<u8>]) -> Result<(), StoreError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let _g = self.lock.lock().unwrap();
+        for k in keys {
+            match fs::remove_file(self.path_for(k)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(StoreError::Io(e.to_string())),
+            }
+        }
+        let dir = File::open(&self.root).map_err(|e| StoreError::Io(e.to_string()))?;
+        dir.sync_all().map_err(|e| StoreError::Io(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Reads the matching files on up to 8 threads: startup reads every
+    /// KEK record.
     fn list_prefix(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StoreError> {
         let want = hex::encode(prefix);
-        let mut out = Vec::new();
+        let mut names = Vec::new();
         let rd = fs::read_dir(&self.root).map_err(|e| StoreError::Io(e.to_string()))?;
         for ent in rd {
             let ent = ent.map_err(|e| StoreError::Io(e.to_string()))?;
@@ -136,8 +162,35 @@ impl Store for DirStore {
                 continue;
             }
             let key = hex::decode(name.as_bytes()).map_err(|_| StoreError::Corrupt)?;
-            let val = fs::read(ent.path()).map_err(|e| StoreError::Io(e.to_string()))?;
-            out.push((key, val));
+            names.push((key, ent.path()));
+        }
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 8);
+        let per = names.len().div_ceil(threads).max(1);
+        let parts: Vec<Result<Vec<(Vec<u8>, Vec<u8>)>, StoreError>> = std::thread::scope(|s| {
+            let hs: Vec<_> = names
+                .chunks(per)
+                .map(|part| {
+                    s.spawn(move || {
+                        let mut out = Vec::with_capacity(part.len());
+                        for (key, path) in part {
+                            match fs::read(path) {
+                                Ok(v) => out.push((key.clone(), v)),
+                                // Deleted between listing and reading.
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(e) => return Err(StoreError::Io(e.to_string())),
+                            }
+                        }
+                        Ok(out)
+                    })
+                })
+                .collect();
+            hs.into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| Err(StoreError::Io("reader thread".into()))))
+                .collect()
+        });
+        let mut out = Vec::with_capacity(names.len());
+        for p in parts {
+            out.extend(p?);
         }
         Ok(out)
     }

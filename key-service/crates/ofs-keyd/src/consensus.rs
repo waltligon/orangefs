@@ -55,6 +55,13 @@ pub enum Request {
     Restore {
         records: Vec<RestoreRec>,
     },
+    /// Crypto-shred every version of a KEK up to and including `upto`.
+    /// The current version can never be retired.
+    Retire {
+        fs: u32,
+        kek_id: String,
+        upto: u32,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -89,6 +96,60 @@ pub struct SmData {
     pub keys: BTreeMap<String, Vec<u8>>,
     pub policy: String,
     pub revoked: BTreeSet<String>,
+    /// "fs/kek" -> highest retired version.  Versions at or below it were
+    /// shredded; restore refuses them.
+    pub retired: BTreeMap<String, u32>,
+    /// Replicated rollback counter.  Every applied policy, revocation and
+    /// retire entry increments it.  The local anchor must never be ahead.
+    pub epoch: u64,
+    /// Highest version per KEK.  Rebuilt from `keys` on load.
+    #[serde(skip)]
+    pub maxv: HashMap<(u32, String), u32>,
+}
+
+/// Snapshot layout before retire and the rollback counter.
+#[derive(Deserialize)]
+struct SmDataV1 {
+    last_applied: Option<LogId<NodeId>>,
+    membership: StoredMembership<NodeId, BasicNode>,
+    keys: BTreeMap<String, Vec<u8>>,
+    policy: String,
+    revoked: BTreeSet<String>,
+}
+
+impl SmData {
+    fn reindex(&mut self) {
+        self.maxv.clear();
+        for name in self.keys.keys() {
+            if let Some((fs, kek, ver)) = parse_name(name) {
+                let e = self.maxv.entry((fs, kek.to_string())).or_insert(0);
+                if ver > *e {
+                    *e = ver;
+                }
+            }
+        }
+    }
+
+    fn retired_floor(&self, fs: u32, kek: &str) -> u32 {
+        self.retired.get(&format!("{fs}/{kek}")).copied().unwrap_or(0)
+    }
+
+    fn decode_snapshot(data: &[u8]) -> Result<SmData, String> {
+        if let Ok(sm) = postcard::from_bytes::<SmData>(data) {
+            return Ok(sm);
+        }
+        if let Ok(v1) = postcard::from_bytes::<SmDataV1>(data) {
+            return Ok(SmData {
+                last_applied: v1.last_applied,
+                membership: v1.membership,
+                keys: v1.keys,
+                policy: v1.policy,
+                revoked: v1.revoked,
+                ..SmData::default()
+            });
+        }
+        serde_json::from_slice(data).map_err(|e| e.to_string())
+    }
 }
 
 /// Persisted state-machine metadata.  KEK versions are not part of it:
@@ -101,7 +162,26 @@ struct SmMetaRef<'a> {
     membership: &'a StoredMembership<NodeId, BasicNode>,
     policy: &'a str,
     revoked: &'a BTreeSet<String>,
+    retired: &'a BTreeMap<String, u32>,
+    epoch: u64,
 }
+
+/// Current metadata, sealed under the root key at `raft/smmeta2` so it
+/// cannot be edited on disk.  Replay of an older copy is caught by the
+/// rollback anchor.
+#[derive(Deserialize)]
+struct SmMeta2 {
+    last_applied: Option<LogId<NodeId>>,
+    membership: StoredMembership<NodeId, BasicNode>,
+    policy: String,
+    revoked: BTreeSet<String>,
+    retired: BTreeMap<String, u32>,
+    epoch: u64,
+}
+
+const META_KEY: &[u8] = b"raft/smmeta2";
+const META_SEAL_ID: &str = "raft/smmeta";
+const ANCHOR_SEAL_ID: &str = "rollback-anchor";
 
 #[derive(Deserialize)]
 struct SmMeta {
@@ -122,7 +202,7 @@ fn parse_name(name: &str) -> Option<(u32, &str, u32)> {
 /// record, so the records are the export source.  Older stores that keep the
 /// whole state machine in one blob are read from that blob.
 pub fn replicated_keys(store: &dyn crate::store::Store) -> Result<BTreeMap<String, Vec<u8>>, String> {
-    if store.get(b"raft/smmeta").is_err() {
+    if store.get(META_KEY).is_err() && store.get(b"raft/smmeta").is_err() {
         if let Ok(b) = store.get(b"raft/sm") {
             let sm: SmData = postcard::from_bytes(&b).map_err(|e| e.to_string())?;
             return Ok(sm.keys);
@@ -141,18 +221,83 @@ fn key_name(fs: u32, kek: &str, ver: u32) -> String {
 }
 
 fn max_version(sm: &SmData, fs: u32, kek: &str) -> u32 {
-    let prefix = format!("{fs}/{kek}/");
-    let mut max = 0u32;
-    for name in sm.keys.keys() {
-        if let Some(rest) = name.strip_prefix(&prefix) {
-            if let Ok(v) = rest.parse::<u32>() {
-                if v > max {
-                    max = v;
-                }
-            }
+    sm.maxv.get(&(fs, kek.to_string())).copied().unwrap_or(0)
+}
+
+fn unseal_kek(root: &[u8; 32], fs: u32, kek: &str, ver: u32, sealed: &[u8]) -> Option<crate::state::KekVersion> {
+    let mut pt = ofs_key_proto::unseal_record(root, ofs_key_proto::KIND_KEK, fs, kek, ver, sealed).ok()?;
+    let out = if pt.len() == 32 {
+        let mut raw = [0u8; 32];
+        raw.copy_from_slice(&pt);
+        let kv = crate::state::KekVersion { version: ver, kek: raw };
+        raw.zeroize();
+        Some(kv)
+    } else {
+        None
+    };
+    pt.zeroize();
+    out
+}
+
+/// Build a key table from the state machine.  Versions present in \`prev\`
+/// are reused; the rest are unsealed on up to 8 threads.  Returns the table
+/// and the name of the first record that failed to open, if any.
+fn build_table(
+    root: &[u8; 32],
+    sm: &SmData,
+    prev: Option<&crate::state::KeyTable>,
+) -> (crate::state::KeyTable, Option<String>) {
+    let items: Vec<(&String, &Vec<u8>)> = sm.keys.iter().collect();
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 8);
+    let per = items.len().div_ceil(threads).max(1);
+    let parts: Vec<(Vec<(u32, String, crate::state::KekVersion)>, Option<String>)> = std::thread::scope(|s| {
+        let handles: Vec<_> = items
+            .chunks(per)
+            .map(|part| {
+                s.spawn(move || {
+                    let mut out = Vec::with_capacity(part.len());
+                    let mut bad = None;
+                    for (name, sealed) in part {
+                        let Some((fs, kek, ver)) = parse_name(name) else {
+                            bad.get_or_insert_with(|| (*name).clone());
+                            continue;
+                        };
+                        if let Some(kv) = prev.and_then(|p| p.get(fs, kek)).and_then(|l| l.get(ver).cloned()) {
+                            out.push((fs, kek.to_string(), kv));
+                            continue;
+                        }
+                        match unseal_kek(root, fs, kek, ver, sealed) {
+                            Some(kv) => out.push((fs, kek.to_string(), kv)),
+                            None => {
+                                bad.get_or_insert_with(|| (*name).clone());
+                            }
+                        }
+                    }
+                    (out, bad)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+    });
+    let mut bad = None;
+    let mut grouped: HashMap<(u32, String), Vec<crate::state::KekVersion>> = HashMap::new();
+    for (out, b) in parts {
+        if bad.is_none() {
+            bad = b;
+        }
+        for (fs, kek, kv) in out {
+            grouped.entry((fs, kek)).or_default().push(kv);
         }
     }
-    max
+    let mut table = crate::state::KeyTable::default();
+    for ((fs, kek), mut vs) in grouped {
+        vs.sort_by_key(|k| k.version);
+        let list = table.list_mut(fs, &kek);
+        for kv in vs {
+            list.insert(kv);
+        }
+    }
+    (table, bad)
 }
 
 fn io_err(e: impl std::fmt::Display) -> StorageError<NodeId> {
@@ -173,6 +318,10 @@ pub struct StoreLog {
     /// In-memory state machine.  Apply mutates this copy and publishes only
     /// the changed keys, so a rotate does not unseal every KEK version.
     cache: Arc<parking_lot::Mutex<Option<SmData>>>,
+    /// Rollback anchor file, kept outside the store.  Holds the highest
+    /// epoch this node has applied, sealed under the root key.
+    anchor: Option<std::path::PathBuf>,
+    anchor_epoch: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl StoreLog {
@@ -183,6 +332,7 @@ impl StoreLog {
         policy: Arc<arc_swap::ArcSwap<String>>,
         policy_map: Arc<arc_swap::ArcSwap<HashMap<(u32, String), crate::authz::KeyPolicy>>>,
         revoked: Arc<arc_swap::ArcSwap<BTreeSet<String>>>,
+        anchor: Option<std::path::PathBuf>,
     ) -> Self {
         Self {
             store,
@@ -192,6 +342,8 @@ impl StoreLog {
             policy_map,
             revoked,
             cache: Arc::new(parking_lot::Mutex::new(None)),
+            anchor,
+            anchor_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -204,6 +356,8 @@ impl StoreLog {
             policy_map: self.policy_map.clone(),
             revoked: self.revoked.clone(),
             cache: self.cache.clone(),
+            anchor: self.anchor.clone(),
+            anchor_epoch: self.anchor_epoch.clone(),
         }
     }
 
@@ -223,6 +377,65 @@ impl StoreLog {
     }
 
     fn load_sm_disk(&self) -> SmData {
+        let mut sm = self.load_sm_disk_raw();
+        if sm.policy != "__corrupt__" {
+            // Finish any shredding a crash interrupted.
+            if !sm.retired.is_empty() {
+                let mut gone = Vec::new();
+                for name in sm.keys.keys() {
+                    if let Some((fs, kek, ver)) = parse_name(name) {
+                        if ver <= sm.retired_floor(fs, kek) {
+                            gone.push(name.clone());
+                        }
+                    }
+                }
+                for name in gone {
+                    if let Some((fs, kek, ver)) = parse_name(&name) {
+                        let _ = self.store.delete(&ofs_key_proto::record_key(ofs_key_proto::KIND_KEK, fs, kek, ver));
+                    }
+                    sm.keys.remove(&name);
+                }
+            }
+            sm.reindex();
+        }
+        sm
+    }
+
+    fn list_kek_records(&self) -> BTreeMap<String, Vec<u8>> {
+        let mut keys = BTreeMap::new();
+        if let Ok(rows) = self.store.list_prefix(&[ofs_key_proto::KIND_KEK]) {
+            for (k, sealed) in rows {
+                if let Ok((fs, kek, ver)) = crate::state::parse_record_key(&k) {
+                    keys.insert(key_name(fs, &kek, ver), sealed);
+                }
+            }
+        }
+        keys
+    }
+
+    fn load_sm_disk_raw(&self) -> SmData {
+        if let Ok(b) = self.store.get(META_KEY) {
+            let corrupt = SmData {
+                policy: "__corrupt__".into(),
+                ..SmData::default()
+            };
+            let Ok(mut pt) = ofs_key_proto::unseal_record(&self.root, ofs_key_proto::KIND_META, 0, META_SEAL_ID, 2, &b) else {
+                return corrupt;
+            };
+            let m: Result<SmMeta2, _> = postcard::from_bytes(&pt);
+            pt.zeroize();
+            let Ok(m) = m else { return corrupt };
+            return SmData {
+                last_applied: m.last_applied,
+                membership: m.membership,
+                keys: self.list_kek_records(),
+                policy: m.policy,
+                revoked: m.revoked,
+                retired: m.retired,
+                epoch: m.epoch,
+                maxv: HashMap::new(),
+            };
+        }
         if let Ok(b) = self.store.get(b"raft/smmeta") {
             let m: SmMeta = match postcard::from_bytes(&b) {
                 Ok(m) => m,
@@ -233,20 +446,13 @@ impl StoreLog {
                     }
                 }
             };
-            let mut keys = BTreeMap::new();
-            if let Ok(rows) = self.store.list_prefix(&[ofs_key_proto::KIND_KEK]) {
-                for (k, sealed) in rows {
-                    if let Ok((fs, kek, ver)) = crate::state::parse_record_key(&k) {
-                        keys.insert(key_name(fs, &kek, ver), sealed);
-                    }
-                }
-            }
             return SmData {
                 last_applied: m.last_applied,
                 membership: m.membership,
-                keys,
+                keys: self.list_kek_records(),
                 policy: m.policy,
                 revoked: m.revoked,
+                ..SmData::default()
             };
         }
         // Older layout: the whole state machine in one blob.
@@ -270,9 +476,73 @@ impl StoreLog {
             membership: &sm.membership,
             policy: &sm.policy,
             revoked: &sm.revoked,
+            retired: &sm.retired,
+            epoch: sm.epoch,
         };
-        let b = postcard::to_allocvec(&m).map_err(io_err)?;
-        self.store.put(b"raft/smmeta", &b).map_err(io_err)
+        let mut b = postcard::to_allocvec(&m).map_err(io_err)?;
+        let sealed = ofs_key_proto::seal_record(&self.root, ofs_key_proto::KIND_META, 0, META_SEAL_ID, 2, &b)
+            .map_err(|_| io_err("seal state-machine metadata"));
+        b.zeroize();
+        self.store.put(META_KEY, &sealed?).map_err(io_err)?;
+        self.raise_anchor(sm.epoch)
+    }
+
+    /// Advance the rollback anchor to `epoch`.  Written only when the epoch
+    /// moves, so a rotate costs nothing here.
+    fn raise_anchor(&self, epoch: u64) -> Result<(), StorageError<NodeId>> {
+        use std::sync::atomic::Ordering;
+        let Some(path) = &self.anchor else { return Ok(()) };
+        if epoch <= self.anchor_epoch.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.write_anchor(path, epoch)
+    }
+
+    fn write_anchor(&self, path: &std::path::Path, epoch: u64) -> Result<(), StorageError<NodeId>> {
+        use std::sync::atomic::Ordering;
+        let sealed = ofs_key_proto::seal_record(&self.root, ofs_key_proto::KIND_META, 0, ANCHOR_SEAL_ID, 1, &epoch.to_le_bytes())
+            .map_err(|_| io_err("seal rollback anchor"))?;
+        let tmp = path.with_extension("tmp");
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp).map_err(io_err)?;
+            f.write_all(&sealed).map_err(io_err)?;
+            f.sync_all().map_err(io_err)?;
+        }
+        std::fs::rename(&tmp, path).map_err(io_err)?;
+        if let Some(dir) = path.parent() {
+            if let Ok(d) = std::fs::File::open(if dir.as_os_str().is_empty() { std::path::Path::new(".") } else { dir }) {
+                let _ = d.sync_all();
+            }
+        }
+        self.anchor_epoch.store(epoch, Ordering::Release);
+        Ok(())
+    }
+
+    /// Refuse to start when the local state is older than the anchor.
+    fn check_anchor(&self, epoch: u64) -> Result<(), String> {
+        use std::sync::atomic::Ordering;
+        let Some(path) = &self.anchor else { return Ok(()) };
+        match std::fs::read(path) {
+            Ok(b) => {
+                let pt = ofs_key_proto::unseal_record(&self.root, ofs_key_proto::KIND_META, 0, ANCHOR_SEAL_ID, 1, &b)
+                    .map_err(|_| format!("rollback anchor {} does not open under this root key", path.display()))?;
+                if pt.len() != 8 {
+                    return Err("rollback anchor length".into());
+                }
+                let anchored = u64::from_le_bytes(pt[..8].try_into().unwrap());
+                if anchored > epoch {
+                    return Err(format!(
+                        "rollback detected: stored state is at epoch {epoch} but the anchor {} records epoch {anchored};                          restore the newer state or remove the anchor deliberately",
+                        path.display()
+                    ));
+                }
+                self.anchor_epoch.store(anchored, Ordering::Release);
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.write_anchor(path, epoch).map_err(|e| e.to_string()),
+            Err(e) => Err(format!("rollback anchor: {e}")),
+        }
     }
 
     fn save_sm(&self, sm: &SmData) -> Result<(), StorageError<NodeId>> {
@@ -281,112 +551,62 @@ impl StoreLog {
         Ok(())
     }
 
-    /// Publish only what one apply batch changed.  Unchanged KEK lists are
-    /// shared with the previous table, so a rotate unseals one record and
-    /// copies one list.
-    fn publish_changes(&self, sm: &SmData, changed: &[String], meta_changed: bool) {
-        if !changed.is_empty() {
-            let prev = self.keys.load_full();
-            let mut table = crate::state::KeyTable { keys: prev.keys.clone() };
+    /// Publish only what one apply batch changed.  The table shares every
+    /// unchanged shard and version chunk with the previous generation, so a
+    /// rotate unseals one record and copies one shard and one chunk.
+    fn publish_changes(&self, sm: &SmData, changed: &[String], retired: &[(u32, String, u32)], meta_changed: bool) {
+        if !changed.is_empty() || !retired.is_empty() {
+            let mut table = (**self.keys.load()).clone();
             for name in changed {
                 let Some((fs, kek, ver)) = parse_name(name) else { continue };
                 let Some(sealed) = sm.keys.get(name) else { continue };
-                if let Ok(mut pt) = ofs_key_proto::unseal_record(&self.root, ofs_key_proto::KIND_KEK, fs, kek, ver, sealed) {
-                    if pt.len() == 32 {
-                        let mut raw = [0u8; 32];
-                        raw.copy_from_slice(&pt);
-                        let v = Arc::make_mut(table.keys.entry((fs, kek.to_string())).or_default());
-                        if let Err(pos) = v.binary_search_by_key(&ver, |k| k.version) {
-                            v.insert(pos, crate::state::KekVersion { version: ver, kek: raw });
-                        }
-                        raw.zeroize();
-                    }
-                    pt.zeroize();
+                if let Some(kv) = unseal_kek(&self.root, fs, kek, ver, sealed) {
+                    table.list_mut(fs, kek).insert(kv);
                 }
+            }
+            for (fs, kek, floor) in retired {
+                table.list_mut(*fs, kek).remove_upto(*floor);
             }
             self.keys.store(Arc::new(table));
         }
         if meta_changed {
-            self.policy.store(Arc::new(sm.policy.clone()));
-            let parsed = crate::authz::parse_policy_text(&sm.policy).unwrap_or_default();
-            self.policy_map.store(Arc::new(parsed));
-            self.revoked.store(Arc::new(sm.revoked.clone()));
+            self.publish_meta(sm);
         }
     }
 
-    fn publish(&self, sm: &SmData) {
-        let prev = self.keys.load();
-        let mut tmp: HashMap<(u32, String), Vec<crate::state::KekVersion>> = HashMap::new();
-        for (name, sealed) in &sm.keys {
-            let Some((fs2, kek, ver)) = parse_name(name) else { continue };
-            let existing = prev
-                .keys
-                .get(&(fs2, kek.to_string()))
-                .and_then(|vs| vs.binary_search_by_key(&ver, |k| k.version).ok().map(|i| vs[i].clone()));
-            if let Some(existing) = existing {
-                tmp.entry((fs2, kek.to_string())).or_default().push(existing);
-                continue;
-            }
-            if let Ok(mut pt) = ofs_key_proto::unseal_record(&self.root, ofs_key_proto::KIND_KEK, fs2, kek, ver, sealed) {
-                if pt.len() == 32 {
-                    let mut raw = [0u8; 32];
-                    raw.copy_from_slice(&pt);
-                    tmp.entry((fs2, kek.to_string()))
-                        .or_default()
-                        .push(crate::state::KekVersion { version: ver, kek: raw });
-                    raw.zeroize();
-                }
-                pt.zeroize();
-            }
-        }
-        let mut table = crate::state::KeyTable::default();
-        for (k, mut vs) in tmp {
-            vs.sort_by_key(|k| k.version);
-            table.keys.insert(k, Arc::new(vs));
-        }
-        self.keys.store(Arc::new(table));
+    fn publish_meta(&self, sm: &SmData) {
         self.policy.store(Arc::new(sm.policy.clone()));
         let parsed = crate::authz::parse_policy_text(&sm.policy).unwrap_or_default();
         self.policy_map.store(Arc::new(parsed));
         self.revoked.store(Arc::new(sm.revoked.clone()));
     }
 
-    /// Fail closed if any sealed KEK record cannot be opened.
-    pub fn verify_records(&self) -> Result<(), String> {
+    /// Publish the whole state machine.  Versions already in the current
+    /// table are reused; only new ones are unsealed, in parallel.
+    fn publish(&self, sm: &SmData) {
+        let prev = self.keys.load_full();
+        let table = build_table(&self.root, sm, Some(&prev)).0;
+        self.keys.store(Arc::new(table));
+        self.publish_meta(sm);
+    }
+
+    /// Load the state machine, check the rollback anchor, unseal every KEK
+    /// version once (in parallel) and publish the table.  Fails closed if any
+    /// record cannot be opened.  Returns the number of versions loaded.
+    pub fn verify_records(&self) -> Result<usize, String> {
         let sm = self.load_sm();
         if sm.policy == "__corrupt__" {
             return Err("corrupt raft state machine".into());
         }
-        let mut stored = std::collections::BTreeMap::new();
-        if let Ok(rows) = self.store.list_prefix(&[ofs_key_proto::KIND_KEK]) {
-            for (k, sealed) in rows {
-                if let Ok((fs, kek, ver)) = crate::state::parse_record_key(&k) {
-                    let mut pt = ofs_key_proto::unseal_record(&self.root, ofs_key_proto::KIND_KEK, fs, &kek, ver, &sealed)
-                        .map_err(|_| format!("tampered record {kek} v{ver}"))?;
-                    pt.zeroize();
-                    stored.insert(key_name(fs, &kek, ver), sealed);
-                }
-            }
+        self.check_anchor(sm.epoch)?;
+        let (table, bad) = build_table(&self.root, &sm, None);
+        if let Some(name) = bad {
+            return Err(format!("tampered record {name}"));
         }
-        if !sm.keys.is_empty() || !stored.is_empty() {
-            if sm.keys != stored {
-                return Err("state machine KEKs do not match stored records".into());
-            }
-        }
-        for (name, sealed) in &sm.keys {
-            let Some((left, ver_s)) = name.rsplit_once('/') else {
-                return Err("bad key name".into());
-            };
-            let Some((fs_s, kek)) = left.split_once('/') else {
-                return Err("bad key name".into());
-            };
-            let fs: u32 = fs_s.parse().map_err(|_| "bad fs")?;
-            let ver: u32 = ver_s.parse().map_err(|_| "bad version")?;
-            let mut pt = ofs_key_proto::unseal_record(&self.root, ofs_key_proto::KIND_KEK, fs, kek, ver, sealed)
-                .map_err(|_| format!("tampered record {name}"))?;
-            pt.zeroize();
-        }
-        Ok(())
+        let n = table.version_count();
+        self.keys.store(Arc::new(table));
+        self.publish_meta(&sm);
+        Ok(n)
     }
 
     fn write_snapshot(&self, meta: &SnapshotMeta<NodeId, BasicNode>, data: &[u8]) -> Result<(), StorageError<NodeId>> {
@@ -549,7 +769,11 @@ impl RaftStorage<TypeConfig> for StoreLog {
         &mut self,
     ) -> Result<(Option<LogId<NodeId>>, StoredMembership<NodeId, BasicNode>), StorageError<NodeId>> {
         let sm = self.load_sm();
-        self.publish(&sm);
+        if self.keys.load().version_count() == sm.keys.len() {
+            self.publish_meta(&sm);
+        } else {
+            self.publish(&sm);
+        }
         Ok((sm.last_applied, sm.membership))
     }
 
@@ -566,6 +790,7 @@ impl RaftStorage<TypeConfig> for StoreLog {
         let sm = guard.as_mut().expect("state machine loaded");
         let mut replies = Vec::with_capacity(entries.len());
         let mut changed = Vec::new();
+        let mut retired = Vec::new();
         let mut meta_changed = false;
         for e in entries {
             sm.last_applied = Some(e.log_id);
@@ -576,12 +801,12 @@ impl RaftStorage<TypeConfig> for StoreLog {
                     replies.push(Response::ok(0));
                 }
                 EntryPayload::Normal(req) => {
-                    replies.push(apply_one(self, sm, req, &mut changed, &mut meta_changed)?);
+                    replies.push(apply_one(self, sm, req, &mut changed, &mut retired, &mut meta_changed)?);
                 }
             }
         }
         self.save_meta(sm)?;
-        self.publish_changes(sm, &changed, meta_changed);
+        self.publish_changes(sm, &changed, &retired, meta_changed);
         Ok(replies)
     }
 
@@ -599,7 +824,7 @@ impl RaftStorage<TypeConfig> for StoreLog {
         snapshot: Box<Cursor<Vec<u8>>>,
     ) -> Result<(), StorageError<NodeId>> {
         let data = snapshot.into_inner();
-        let mut sm: SmData = postcard::from_bytes(&data).or_else(|_| serde_json::from_slice(&data).map_err(|e| io_err(e))).map_err(io_err)?;
+        let mut sm = SmData::decode_snapshot(&data).map_err(io_err)?;
         sm.last_applied = meta.last_log_id;
         sm.membership = meta.last_membership.clone();
         // Materialize every sealed KEK so a later cross-check sees the same
@@ -621,6 +846,21 @@ impl RaftStorage<TypeConfig> for StoreLog {
                 Err(e) => return Err(io_err(e)),
             }
         }
+        // Shred versions the cluster retired while this node was behind.
+        if !sm.retired.is_empty() {
+            if let Ok(rows) = self.store.list_prefix(&[ofs_key_proto::KIND_KEK]) {
+                let mut gone = Vec::new();
+                for (k, _) in rows {
+                    if let Ok((fs, kek, ver)) = crate::state::parse_record_key(&k) {
+                        if ver <= sm.retired_floor(fs, &kek) {
+                            gone.push(k);
+                        }
+                    }
+                }
+                self.store.delete_many(&gone).map_err(io_err)?;
+            }
+        }
+        sm.reindex();
         self.save_sm(&sm)?;
         self.write_snapshot(meta, &data)?;
         let n = match self.store.get(b"raft/snap_installs") {
@@ -653,6 +893,7 @@ fn apply_one(
     sm: &mut SmData,
     req: &Request,
     changed: &mut Vec<String>,
+    retired: &mut Vec<(u32, String, u32)>,
     meta_changed: &mut bool,
 ) -> Result<Response, StorageError<NodeId>> {
     match req {
@@ -698,6 +939,7 @@ fn apply_one(
                 Err(e) => return Err(io_err(e)),
             }
             sm.keys.insert(name.clone(), sealed.clone());
+            sm.maxv.insert((*fs, kek_id.clone()), *version);
             changed.push(name);
             Ok(Response::ok(*version))
         }
@@ -706,13 +948,40 @@ fn apply_one(
                 return Ok(Response::fail(ofs_key_proto::Status::BadRequest as u8));
             }
             sm.policy = text.clone();
+            sm.epoch += 1;
             *meta_changed = true;
             Ok(Response::ok(0))
         }
         Request::Revoked { ids } => {
             sm.revoked = ids.iter().cloned().collect();
+            sm.epoch += 1;
             *meta_changed = true;
             Ok(Response::ok(0))
+        }
+        Request::Retire { fs, kek_id, upto } => {
+            let current = max_version(sm, *fs, kek_id);
+            if *upto == 0 || *upto >= current {
+                return Ok(Response::fail(ofs_key_proto::Status::BadRequest as u8));
+            }
+            let floor = sm.retired_floor(*fs, kek_id);
+            if *upto <= floor {
+                return Ok(Response::ok(*upto));
+            }
+            // Record the new floor first: if the process stops part way, the
+            // next load finishes the deletion.
+            sm.retired.insert(format!("{fs}/{kek_id}"), *upto);
+            sm.epoch += 1;
+            *meta_changed = true;
+            log.save_meta(sm)?;
+            let mut gone = Vec::new();
+            for v in (floor + 1)..=*upto {
+                if sm.keys.remove(&key_name(*fs, kek_id, v)).is_some() {
+                    gone.push(ofs_key_proto::record_key(ofs_key_proto::KIND_KEK, *fs, kek_id, v));
+                }
+            }
+            log.store.delete_many(&gone).map_err(io_err)?;
+            retired.push((*fs, kek_id.clone(), *upto));
+            Ok(Response::ok(*upto))
         }
         Request::Restore { records } => {
             // Validate every record before writing any of them.  A record
@@ -735,6 +1004,9 @@ fn apply_one(
                 pt.zeroize();
                 if !good {
                     return Err(io_err("restore KEK length"));
+                }
+                if r.version <= sm.retired_floor(r.fs, &r.kek_id) {
+                    return Ok(Response::fail(ofs_key_proto::Status::Conflict as u8));
                 }
                 let name = key_name(r.fs, &r.kek_id, r.version);
                 if let Some(prev) = seen.insert(name.clone(), &r.sealed) {
@@ -765,6 +1037,10 @@ fn apply_one(
                     Err(e) => return Err(io_err(e)),
                 }
                 sm.keys.insert(name.clone(), r.sealed.clone());
+                let e = sm.maxv.entry((r.fs, r.kek_id.clone())).or_insert(0);
+                if r.version > *e {
+                    *e = r.version;
+                }
                 changed.push(name);
             }
             Ok(Response::ok(0))
@@ -1062,21 +1338,72 @@ pub async fn forward_rpc(svc: &Service, raft_addr: &str, body: &[u8]) -> Result<
     payload.extend_from_slice(b"fwd");
     payload.extend_from_slice(body);
     let frame = ofs_key_proto::encode_frame(ofs_key_proto::Op::RaftRpc, 1, &payload);
-    // Connect, handshake, write and read all share one deadline.
+    // Connect, handshake, write and read all share one deadline.  Connections
+    // to the leader are pooled.  A pooled connection that the peer already
+    // closed fails on write or at the first read with EOF before the request
+    // was read, and only then is the request sent again on a new connection.
     let io = async {
-        let mut tls = connect_peer(target).await?;
-        tls.write_all(&frame).await.map_err(|e| e.to_string())?;
-        let mut lenb = [0u8; 4];
-        tls.read_exact(&mut lenb).await.map_err(|e| e.to_string())?;
-        let n = u32::from_le_bytes(lenb) as usize;
-        if n < 6 || n > RAFT_MAX_FRAME {
-            return Err("bad forward frame".into());
+        for attempt in 0..2 {
+            let pooled = if attempt == 0 { fwd_take(raft_addr) } else { None };
+            let reused = pooled.is_some();
+            let mut tls = match pooled {
+                Some(t) => t,
+                None => connect_peer(target).await?,
+            };
+            if let Err(e) = tls.write_all(&frame).await {
+                if reused {
+                    continue;
+                }
+                return Err(e.to_string());
+            }
+            let mut lenb = [0u8; 4];
+            match tls.read_exact(&mut lenb).await {
+                Ok(_) => {}
+                Err(e) if reused && e.kind() == std::io::ErrorKind::UnexpectedEof => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+            let n = u32::from_le_bytes(lenb) as usize;
+            if n < 6 || n > RAFT_MAX_FRAME {
+                return Err("bad forward frame".into());
+            }
+            let mut resp = vec![0u8; n];
+            tls.read_exact(&mut resp).await.map_err(|e| e.to_string())?;
+            fwd_put(raft_addr, tls);
+            return Ok((ofs_key_proto::Status::from_u8(resp[1]), resp[6..].to_vec()));
         }
-        let mut resp = vec![0u8; n];
-        tls.read_exact(&mut resp).await.map_err(|e| e.to_string())?;
-        Ok((ofs_key_proto::Status::from_u8(resp[1]), resp[6..].to_vec()))
+        Err("forward failed".to_string())
     };
     tokio::time::timeout(std::time::Duration::from_secs(6), io)
         .await
         .map_err(|_| "forward timeout".to_string())?
+}
+
+type FwdConn = tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
+const FWD_POOL_MAX: usize = 4;
+/// The leader's Raft listener closes connections idle for 30 s.
+const FWD_IDLE: Duration = Duration::from_secs(20);
+
+fn fwd_pool() -> &'static parking_lot::Mutex<HashMap<String, Vec<(std::time::Instant, FwdConn)>>> {
+    static POOL: std::sync::OnceLock<parking_lot::Mutex<HashMap<String, Vec<(std::time::Instant, FwdConn)>>>> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+}
+
+fn fwd_take(addr: &str) -> Option<FwdConn> {
+    let mut p = fwd_pool().lock();
+    let v = p.get_mut(addr)?;
+    while let Some((at, c)) = v.pop() {
+        if at.elapsed() < FWD_IDLE {
+            return Some(c);
+        }
+    }
+    None
+}
+
+fn fwd_put(addr: &str, c: FwdConn) {
+    let mut p = fwd_pool().lock();
+    let v = p.entry(addr.to_string()).or_default();
+    if v.len() < FWD_POOL_MAX {
+        v.push((std::time::Instant::now(), c));
+    }
 }

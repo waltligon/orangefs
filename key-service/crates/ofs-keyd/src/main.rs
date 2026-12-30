@@ -248,8 +248,14 @@ async fn run(args: Args) -> Result<(), String> {
         svc.policy_text.clone(),
         svc.policy_map.clone(),
         svc.revoked_set.clone(),
+        anchor_path(&cfg),
     );
-    log.verify_records()?;
+    let t0 = std::time::Instant::now();
+    let loaded = log.verify_records()?;
+    eprintln!(
+        "ofs-keyd: loaded {loaded} KEK versions in {} ms",
+        t0.elapsed().as_millis()
+    );
     let raft = consensus::start_raft(
         cfg.replica_id as u64,
         log,
@@ -295,7 +301,7 @@ async fn run(args: Args) -> Result<(), String> {
             if text.trim().is_empty() {
                 return;
             }
-            let mut delay = std::time::Duration::from_millis(100);
+            let mut delay = std::time::Duration::from_millis(50);
             loop {
                 if !svc_seed.policy_text.load().trim().is_empty() {
                     break;
@@ -312,13 +318,19 @@ async fn run(args: Args) -> Result<(), String> {
                                     eprintln!("ofs-keyd: local policy file rejected; not seeded");
                                     break;
                                 }
-                                Err(_) => {}
+                                Err(_) => {
+                                    // Back off only after a failed proposal.
+                                    delay = (delay * 2).min(std::time::Duration::from_secs(2));
+                                }
                             }
                         }
                     }
+                    tokio::time::sleep(delay).await;
+                } else {
+                    // Not leader (yet): check again soon so a fresh node
+                    // seeds its policy right after it wins the election.
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }
-                tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(std::time::Duration::from_secs(2));
             }
         });
     }
@@ -590,6 +602,8 @@ async fn serve_conn(
                             control_reply(&svc, &ctx, op, &payload).await
                         } else if op == Op::Restore {
                             restore_reply(&svc, &ctx, &payload).await
+                        } else if op == Op::Retire {
+                            retire_reply(&svc, &ctx, &payload).await
                         } else {
                             handle(&svc, &ctx, op, &payload).await
                         };
@@ -792,7 +806,7 @@ where
     } else {
         forward_control(svc, op, payload, ctx.fp_hex, &ctx.id.cn, ctx.req_id).await
     };
-    let ver = if op == Op::Rotate && reply.status == Status::Ok && reply.payload.len() >= 4 {
+    let ver = if (op == Op::Rotate || op == Op::Retire) && reply.status == Status::Ok && reply.payload.len() >= 4 {
         u32::from_le_bytes(reply.payload[0..4].try_into().unwrap())
     } else {
         0
@@ -842,6 +856,57 @@ async fn rotate_reply(svc: &Service, ctx: &ReqCtx<'_>, payload: &[u8]) -> Reply 
         .await
     })
     .await
+}
+
+/// Retire: crypto-shred every version of one KEK up to and including
+/// \`upto\`.  Payload: fs u32 | kek id | upto u32.  Audited like every control
+/// request; the outcome record carries \`ver=<upto>\`.  After the entry
+/// commits, a snapshot is triggered so the Raft log that still carries the
+/// sealed versions is purged.
+async fn retire_reply(svc: &Service, ctx: &ReqCtx<'_>, payload: &[u8]) -> Reply {
+    let mut c = Cursor::new(payload);
+    let fs = c.u32().unwrap_or(0);
+    let kek = c.kek_id().unwrap_or("-").to_string();
+    let upto = c.u32().unwrap_or(0);
+    let detail = format!("upto={upto}");
+    let kek2 = kek.clone();
+    control_path(svc, ctx, Op::Retire, "retire", fs, &kek, &detail, payload, || async move {
+        let Some(raft) = svc.raft.get() else {
+            return Reply::err(Status::Unavailable);
+        };
+        if kek2 == "-" || upto == 0 {
+            return Reply::err(Status::BadRequest);
+        }
+        let req = consensus::Request::Retire { fs, kek_id: kek2, upto };
+        match consensus::propose(raft, req).await {
+            Ok(r) if r.ok => {
+                let _ = raft.trigger().snapshot().await;
+                Reply::ok(r.version.to_le_bytes().to_vec())
+            }
+            Ok(r) => Reply::err(Status::from_u8(r.err)),
+            Err(_) => Reply::err(Status::Unavailable),
+        }
+    })
+    .await
+}
+
+fn anchor_path(cfg: &config::Config) -> Option<std::path::PathBuf> {
+    match &cfg.rollback_anchor {
+        Some(p) if p.as_os_str().is_empty() => None,
+        Some(p) => Some(p.clone()),
+        None => Some(match &cfg.storage {
+            StorageConfig::Standalone { path } => {
+                let mut s = path.clone().into_os_string();
+                s.push(".anchor");
+                s.into()
+            }
+            StorageConfig::Trove { .. } => {
+                let mut s = cfg.audit_log.clone().into_os_string();
+                s.push(".anchor");
+                s.into()
+            }
+        }),
+    }
 }
 
 async fn restore_reply(svc: &Service, ctx: &ReqCtx<'_>, payload: &[u8]) -> Reply {
@@ -980,6 +1045,7 @@ async fn raft_forward(svc: &Service, body: &[u8]) -> Reply {
         Op::Rotate => rotate_reply(svc, &ctx, payload).await,
         Op::SetPolicy | Op::SetRevoked => control_reply(svc, &ctx, op, payload).await,
         Op::Restore => restore_reply(svc, &ctx, payload).await,
+        Op::Retire => retire_reply(svc, &ctx, payload).await,
         _ => Reply::err(Status::BadRequest),
     }
 }
