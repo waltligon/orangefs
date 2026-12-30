@@ -404,3 +404,24 @@ int PINT_certcache_insert(const PVFS_certificate * cert,
 }
 
 #endif /* ENABLE_CERTCACHE */
+
+static int certcache_match_all(void *arg, void *entry)
+{
+    seccache_entry_t *e = (seccache_entry_t *) entry;
+    (void) arg;
+    /* keep each chain's placeholder entry (no data) */
+    return (e == NULL || e->data == NULL);
+}
+
+/** PINT_certcache_purge_all
+ * Removes every entry (e.g. after the CA trust store changed).
+ * Returns the number of entries removed.
+ */
+int PINT_certcache_purge_all(void)
+{
+    if (certcache == NULL)
+    {
+        return 0;
+    }
+    return PINT_seccache_purge(certcache, certcache_match_all, NULL);
+}

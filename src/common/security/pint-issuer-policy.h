@@ -47,4 +47,17 @@ int PINT_issuer_cap_precheck(const char *issuer, uint64_t timeout,
                              uint64_t now, uint64_t max_lifetime,
                              int check_time);
 
+/* lifetime check for a client-presented credential: expired if now is past
+ * timeout; too long if more than max_lifetime seconds remain (servers use
+ * max(MaxCredentialTimeoutSecs, CredentialTimeoutSecs) + clock skew), so a
+ * client cannot mint a credential that lives for years. */
+enum
+{
+    PINT_CRED_LIFETIME_OK = 0,
+    PINT_CRED_LIFETIME_EXPIRED,
+    PINT_CRED_LIFETIME_TOO_LONG
+};
+int PINT_cred_lifetime_check(uint64_t timeout, uint64_t now,
+                             uint64_t max_lifetime);
+
 #endif /* PINT_ISSUER_POLICY_H */

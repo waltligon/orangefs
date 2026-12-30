@@ -45,6 +45,12 @@
 #include "pint-security-policy.h"
 #include "pint-issuer-policy.h"
 #include "pint-openssl-compat.h"
+#ifdef ENABLE_CREDCACHE
+#include "credcache.h"
+#endif
+#ifdef ENABLE_CAPCACHE
+#include "capcache.h"
+#endif
 
 #ifdef ENABLE_SECURITY_CERT
 #include "pint-cert.h"
@@ -65,8 +71,12 @@ static int security_init_status = 0;
 /* CA public key - used for encryption */
 EVP_PKEY *security_pubkey;
 
-/* CA cert */
+/* CA cert: the first certificate of the TrustStore (CAFile) bundle */
 X509 *ca_cert = NULL;
+
+/* every certificate of the live TrustStore (CAFile) bundle; used to tell
+ * whether a SIGHUP reload changed the trusted CAs */
+static STACK_OF(X509) *trust_ca_certs = NULL;
 #endif
 /* private key used for signing */
 EVP_PKEY *security_privkey = NULL;
@@ -137,7 +147,7 @@ static void cleanup_threading(void) { }
 static int load_private_key(const char*);
 #endif
 #if defined(ENABLE_SECURITY_KEY) || defined(ENABLE_SECURITY_CERT)
-static int load_public_keys(const char*);
+static int load_public_keys(const char*, PINT_keyring*);
 #endif
 #ifdef ENABLE_SECURITY_CERT
 static int cert_mode_init_keys(const struct server_configuration_s *config);
@@ -220,7 +230,7 @@ int PINT_security_initialize(void)
         return -PVFS_ESECURITY;
     }
 
-    ret = load_public_keys(config->keystore_path);
+    ret = load_public_keys(config->keystore_path, NULL);
     if (ret < 0)
     {
         PINT_security_policy_finalize();
@@ -254,21 +264,22 @@ int PINT_security_initialize(void)
 
 #elif defined(ENABLE_SECURITY_CERT)
 
-    /* load the CA cert */
-    ret = PINT_init_trust_store();
-    PINT_SECURITY_CHECK(ret, init_error, "could not initialize trust store\n");
-
+    /* load the CA certificate(s): one PEM file, one or more CA certs */
     PINT_SECURITY_CHECK_NULL(config->ca_file, init_error,
                              "CAFile not defined in configuration file... "
                              "aborting\n");
 
-    ret = PINT_load_cert_from_file(config->ca_file, &ca_cert);
-    PINT_SECURITY_CHECK(ret, init_error, "could not open cert file %s:\n", 
-                        config->ca_file);
-    
-    ret = PINT_add_trusted_certificate(ca_cert);
-    PINT_SECURITY_CHECK(ret, init_error, 
-                        "could not add CA cert to trust store\n");
+    {
+        X509_STORE *store = NULL;
+
+        ret = PINT_trust_store_load_file(config->ca_file, &store,
+                                         &trust_ca_certs);
+        PINT_SECURITY_CHECK(ret, init_error, "could not load CA "
+                            "certificate file %s\n", config->ca_file);
+        PINT_trust_store_swap(store);
+        ca_cert = sk_X509_value(trust_ca_certs, 0);
+        X509_up_ref(ca_cert);
+    }
 
     /* load private key */
     ret = PINT_load_key_from_file(config->serverkey_path, &security_privkey);
@@ -300,6 +311,13 @@ init_error:
 
 #ifdef ENABLE_SECURITY_CERT
     PINT_cleanup_trust_store();
+    if (trust_ca_certs)
+    {
+        sk_X509_pop_free(trust_ca_certs, X509_free);
+        trust_ca_certs = NULL;
+    }
+    X509_free(ca_cert);
+    ca_cert = NULL;
 
     PINT_ldap_finalize();
 
@@ -355,6 +373,13 @@ int PINT_security_finalize(void)
 
 #ifdef ENABLE_SECURITY_CERT
     PINT_cleanup_trust_store();
+    if (trust_ca_certs)
+    {
+        sk_X509_pop_free(trust_ca_certs, X509_free);
+        trust_ca_certs = NULL;
+    }
+    X509_free(ca_cert);
+    ca_cert = NULL;
 
     PINT_ldap_finalize();
 
@@ -629,7 +654,17 @@ int PINT_verify_capability(const PVFS_capability *cap)
     unsigned char *canon = NULL;
     EVP_PKEY *bound_key = NULL;
     int nsegs, ret, pre;
-    
+
+    /* the null capability (blank issuer, no rights) carries no signature;
+     * accept it before the parameter checks.  With the capability cache
+     * enabled the server never got here for it, so --disable-capcache
+     * builds refused every request with a null capability (getconfig). */
+    if (cap != NULL && cap->issuer != NULL && PINT_capability_is_null(cap))
+    {
+        gossip_debug(GOSSIP_SECURITY_DEBUG, "Verified null capability\n");
+        return 1;
+    }
+
     if (cap == NULL || cap->issuer == NULL || cap->signature == NULL ||
         (cap->num_handles != 0 && cap->handle_array == NULL))
     {
@@ -875,16 +910,45 @@ int PINT_verify_credential(const PVFS_credential *cred)
     gossip_debug(GOSSIP_SECURITY_DEBUG, "Verifying credential: %s\n",
                  PINT_util_bytes2str(cred->signature, sigbuf, 4));
 
-    /* Are we suppose to check for timeouts? */
+    /* Are we suppose to check for timeouts?  A credential must not be
+     * expired, and its remaining lifetime must not exceed
+     * MaxCredentialTimeoutSecs (never below CredentialTimeoutSecs) plus
+     * clock skew: clients sign their own credentials, so without this
+     * ceiling a client could mint one that is valid for years. */
     if ( !config->bypass_timeout_check )
     {
-       /* check credential for a timeout */
-       if (PINT_util_get_current_time() > cred->timeout)
+       uint64_t now = (uint64_t) PINT_util_get_current_time();
+       uint64_t ceiling = (uint64_t) (config->max_credential_timeout >
+                                      config->credential_timeout ?
+                                      config->max_credential_timeout :
+                                      config->credential_timeout);
+       int life = PINT_cred_lifetime_check((uint64_t) cred->timeout, now,
+                                           ceiling + PINT_SECURITY_CLOCK_SKEW);
+
+       if (life == PINT_CRED_LIFETIME_EXPIRED)
        {
            gossip_debug(GOSSIP_SECURITY_DEBUG, "Credential (%s) expired "
                         "(timeout %llu)\n", 
                         PINT_util_bytes2str(cred->signature, sigbuf, 4),
                         llu(cred->timeout));
+           return 0;
+       }
+       if (life == PINT_CRED_LIFETIME_TOO_LONG)
+       {
+           static uint64_t last_logged;
+
+           /* at most one line per second; the check runs before the
+            * signature is verified */
+           if (now != last_logged)
+           {
+               last_logged = now;
+               gossip_err("Security: credential from %.64s (uid %u) "
+                          "rejected: remaining lifetime %llu s exceeds "
+                          "MaxCredentialTimeoutSecs %llu + %d s clock "
+                          "skew\n", cred->issuer, (unsigned) cred->userid,
+                          llu((uint64_t) cred->timeout - now), llu(ceiling),
+                          PINT_SECURITY_CLOCK_SKEW);
+           }
            return 0;
        }
     }
@@ -1015,8 +1079,10 @@ int PINT_security_cred_is_admin(const PVFS_credential *cred)
     {
         /* the credential verified against a key bound to this issuer in
          * the local KeyStore */
-        return PINT_keyring_has_issuer(PINT_security_keyring(),
-                                       cred->issuer);
+        PINT_keyring *ring = PINT_security_keyring_get();
+        int has = PINT_keyring_has_issuer(ring, cred->issuer);
+        PINT_security_keyring_put(ring);
+        return has;
     }
     return PINT_issuer_list_match(list, cred->issuer);
 #endif
@@ -1278,15 +1344,16 @@ static int load_private_key(const char *path)
  *
  *  Internal function to load keys from a file.
  *  File path includes the filename
- *  When finished without error, hash table will be filled
- *  with all host ID / public key pairs.
+ *  With ring NULL (start-up) the keys go to the current key ring and the
+ *  name hash; otherwise only to ring (a reload being prepared, which is
+ *  swapped in only if the whole file loads).
  *
  *  Uses static storage.
  *    
  *  returns -1 on error
  *  returns 0 on success
  */
-static int load_public_keys(const char *path)
+static int load_public_keys(const char *path, PINT_keyring *ring)
 {
     FILE *keyfile;
     int ch, ptr;
@@ -1322,6 +1389,8 @@ static int load_public_keys(const char *path)
             ch = fgetc(keyfile);
             if (ch == EOF)
             {
+                gossip_err("Error loading keystore: %s: truncated entry\n",
+                           path);
                 fclose(keyfile);
                 return -1;
             }
@@ -1349,6 +1418,20 @@ static int load_public_keys(const char *path)
             gossip_err("Error loading public key: %s %s\n", path, buf);
             fclose(keyfile);
             return -1;
+        }
+
+        if (ring)
+        {
+            /* reload: the ring takes its own reference */
+            ret = PINT_security_ring_add_key(ring, buf, key);
+            EVP_PKEY_free(key);
+            if (ret < 0)
+            {
+                fclose(keyfile);
+                return -1;
+            }
+            ch = fgetc(keyfile);
+            continue;
         }
 
         /* the kid-indexed key ring allows several keys per issuer (key
@@ -1400,7 +1483,7 @@ static int cert_mode_init_keys(const struct server_configuration_s *config)
 
     if (config->keystore_path)
     {
-        if (load_public_keys(config->keystore_path) < 0)
+        if (load_public_keys(config->keystore_path, NULL) < 0)
         {
             return -PVFS_EIO;
         }
@@ -1451,6 +1534,303 @@ static int cert_mode_init_keys(const struct server_configuration_s *config)
     return 0;
 }
 #endif /* ENABLE_SECURITY_CERT */
+
+#if defined(ENABLE_SECURITY_KEY) || defined(ENABLE_SECURITY_CERT)
+/* reload: load the new trust store into ring */
+static int reload_load_keys(PINT_keyring *ring, void *arg)
+{
+    const struct server_configuration_s *config = arg;
+#ifdef ENABLE_SECURITY_KEY
+    PINT_llist_p host_aliases;
+    host_alias_s *host_alias;
+    char buf[HOST_NAME_MAX+2];
+    int missing = 0;
+
+    if (config->keystore_path == NULL)
+    {
+        gossip_err("Security: reload: no TrustStore (KeyStore) set\n");
+        return -PVFS_EINVAL;
+    }
+    if (load_public_keys(config->keystore_path, ring) < 0)
+    {
+        return -PVFS_EIO;
+    }
+    if (PINT_keyring_count(ring) == 0)
+    {
+        gossip_err("Security: reload: TrustStore %s has no keys\n",
+                   config->keystore_path);
+        return -PVFS_EINVAL;
+    }
+    for (host_aliases = config->host_aliases; host_aliases;
+         host_aliases = PINT_llist_next(host_aliases))
+    {
+        host_alias = PINT_llist_head(host_aliases);
+        if (host_alias == NULL)
+        {
+            continue;
+        }
+        snprintf(buf, sizeof(buf), "S:%s", host_alias->host_alias);
+        if (PINT_keyring_has_issuer(ring, buf))
+        {
+            continue;
+        }
+        if (config->server_alias &&
+            strcmp(host_alias->host_alias, config->server_alias) == 0)
+        {
+            /* this server could no longer verify its own capabilities */
+            gossip_err("Security: reload: TrustStore %s has no usable key "
+                       "for this server ('%s')\n", config->keystore_path,
+                       buf);
+            return -PVFS_ENXIO;
+        }
+        /* a revoked or retired server key: its capabilities are refused
+         * until the server has a new trusted key */
+        gossip_err("Security: reload: no usable key for '%s'; its "
+                   "capabilities will be refused\n", buf);
+        missing++;
+    }
+    (void) missing;
+    return 0;
+#else
+    if (!cert_mode_server_keys)
+    {
+        return 0;
+    }
+    if (load_public_keys(config->keystore_path, ring) < 0)
+    {
+        return -PVFS_EIO;
+    }
+    return 0;
+#endif
+}
+
+/* reload: drop cached credentials and capabilities signed by kid */
+static int reload_purge(const unsigned char *kid, void *arg)
+{
+    int n = 0, r;
+    (void) arg;
+    (void) r;
+#ifdef ENABLE_CREDCACHE
+    r = PINT_credcache_purge_by_kid(kid);
+    if (r > 0)
+    {
+        n += r;
+    }
+#endif
+#ifdef ENABLE_CAPCACHE
+    r = PINT_capcache_purge_by_kid(kid);
+    if (r > 0)
+    {
+        n += r;
+    }
+#endif
+    (void) kid;
+    return n;
+}
+
+#ifdef ENABLE_SECURITY_CERT
+/* reload: the CA bundle changed; drop every cached certificate mapping
+ * and credential, since cache hits skip certificate verification (a
+ * certificate from a removed CA must be refused on the next request).
+ * Capabilities are server-signed and keep their (short) lifetimes. */
+static int reload_purge_ca(void)
+{
+    int n = 0, r;
+    (void) r;
+#ifdef ENABLE_CERTCACHE
+    r = PINT_certcache_purge_all();
+    if (r > 0)
+    {
+        n += r;
+    }
+    /* the CA certificate itself is cached as root (file system creation) */
+    if (PINT_security_cache_ca_cert() != 0)
+    {
+        gossip_err("Security: reload: could not cache the new CA "
+                   "certificate\n");
+    }
+#endif
+#ifdef ENABLE_CREDCACHE
+    r = PINT_credcache_purge_all();
+    if (r > 0)
+    {
+        n += r;
+    }
+#endif
+    return n;
+}
+#endif
+
+static void swap_str(char **a, char **b)
+{
+    char *t = *a;
+    *a = *b;
+    *b = t;
+}
+
+/*  PINT_security_reload
+ *
+ *  SIGHUP: re-read the trust store, RevokedKeyIDs, RevokedKeyIDsFile,
+ *  AdminIssuers and the
+ *  algorithm policy (CryptoProfile, AllowedAlgorithms, LegacyCryptoCompat)
+ *  from newcfg, a freshly parsed configuration.  Called from the server
+ *  main loop, never from a signal handler.  On success the security
+ *  settings of the live configuration are swapped with newcfg's (so the
+ *  caller's release of newcfg frees the old values); on failure nothing
+ *  changes and the previous trust store stays active.
+ *
+ *  returns 0 or a negative PVFS error
+ */
+int PINT_security_reload(struct server_configuration_s *newcfg)
+{
+    struct server_configuration_s *live = PINT_server_config_mgr_get_config();
+    PINT_security_reload_stats st;
+    PINT_keyring *ring;
+    const char *store;
+    int ret;
+#ifdef ENABLE_SECURITY_CERT
+    STACK_OF(X509) *new_certs = NULL;
+    X509_STORE *ca_store = NULL;
+    int ca_changed = 0, ca_purged = 0, ca_count = 0;
+#endif
+
+    if (newcfg == NULL || live == NULL)
+    {
+        return -PVFS_EINVAL;
+    }
+    gen_mutex_lock(&security_init_mutex);
+    if (!security_init_status)
+    {
+        gen_mutex_unlock(&security_init_mutex);
+        return -PVFS_EINVAL;
+    }
+#ifdef ENABLE_SECURITY_KEY
+    store = newcfg->keystore_path;
+#else
+    store = newcfg->keystore_path ? newcfg->keystore_path : newcfg->ca_file;
+    if ((newcfg->keystore_path != NULL) != (cert_mode_server_keys != 0))
+    {
+        gossip_err("Security: reload: adding or removing KeyStore in pki "
+                   "mode needs a restart\n");
+        ret = -PVFS_EINVAL;
+        goto failed;
+    }
+    /* the CA bundle (TrustStore/CAFile): parse and validate the new one
+     * completely before anything changes */
+    if (newcfg->ca_file == NULL)
+    {
+        gossip_err("Security: reload: no TrustStore (CAFile) set\n");
+        ret = -PVFS_EINVAL;
+        goto failed;
+    }
+    ret = PINT_trust_store_load_file(newcfg->ca_file, &ca_store, &new_certs);
+    if (ret < 0)
+    {
+        goto failed;
+    }
+    ca_count = sk_X509_num(new_certs);
+    if (!cert_mode_server_keys &&
+        PINT_cert_stack_find_key(new_certs, security_pubkey) < 0)
+    {
+        /* without a KeyStore, servers sign capabilities with the CA key */
+        gossip_err("Security: reload: TrustStore %s no longer holds the CA "
+                   "certificate whose key the servers sign with (no "
+                   "KeyStore); changing that CA needs a KeyStore or a "
+                   "restart\n", newcfg->ca_file);
+        ret = -PVFS_EINVAL;
+        goto failed;
+    }
+    if (security_ca_privkey &&
+        PINT_cert_stack_find_key(new_certs, security_ca_privkey) < 0)
+    {
+        gossip_err("Security: reload: CAKeyFile does not match any CA "
+                   "certificate in TrustStore %s; change both and restart\n",
+                   newcfg->ca_file);
+        ret = -PVFS_EINVAL;
+        goto failed;
+    }
+    ca_changed = !PINT_cert_stack_equal(trust_ca_certs, new_certs);
+#endif
+
+    ret = PINT_security_policy_reload(newcfg, security_privkey,
+                                      reload_load_keys, newcfg,
+                                      reload_purge, NULL, &st);
+    if (ret < 0)
+    {
+        goto failed;
+    }
+
+#ifdef ENABLE_SECURITY_CERT
+    if (ca_changed)
+    {
+        /* cannot fail from here on */
+        PINT_trust_store_swap(ca_store);
+        ca_store = NULL;
+        sk_X509_pop_free(trust_ca_certs, X509_free);
+        trust_ca_certs = new_certs;
+        new_certs = NULL;
+        X509_free(ca_cert);
+        ca_cert = sk_X509_value(trust_ca_certs, 0);
+        X509_up_ref(ca_cert);
+        ca_purged = reload_purge_ca();
+    }
+    else
+    {
+        X509_STORE_free(ca_store);
+        ca_store = NULL;
+        sk_X509_pop_free(new_certs, X509_free);
+        new_certs = NULL;
+    }
+    swap_str(&live->ca_file, &newcfg->ca_file);
+    gossip_err("Security: reload: CA TrustStore %s: %d CA certificate%s, "
+               "%s; purged %d cached certificates/credentials\n",
+               live->ca_file, ca_count, ca_count == 1 ? "" : "s",
+               ca_changed ? "changed" : "unchanged", ca_purged);
+#endif
+    swap_str(&live->keystore_path, &newcfg->keystore_path);
+    swap_str(&live->trust_store, &newcfg->trust_store);
+    swap_str(&live->crypto_profile, &newcfg->crypto_profile);
+    swap_str(&live->allowed_algorithms, &newcfg->allowed_algorithms);
+    swap_str(&live->legacy_crypto_compat, &newcfg->legacy_crypto_compat);
+    swap_str(&live->revoked_key_ids, &newcfg->revoked_key_ids);
+    swap_str(&live->revoked_key_ids_file, &newcfg->revoked_key_ids_file);
+    swap_str(&live->admin_issuers, &newcfg->admin_issuers);
+
+    gossip_err("Security: reload OK: TrustStore %s, CryptoProfile %s: "
+               "%d keys, %d revoked kids (%d new), %d keys no longer "
+               "trusted; purged %d cached entries for %d kids "
+               "(generation %lu)\n", store ? store : "(none)",
+               live->crypto_profile ? live->crypto_profile : "modern",
+               st.keys, st.revoked, st.newly_revoked, st.removed,
+               st.purged_entries, st.purged_kids,
+               PINT_security_trust_generation());
+    gen_mutex_unlock(&security_init_mutex);
+    return 0;
+
+failed:
+#ifdef ENABLE_SECURITY_CERT
+    if (ca_store)
+    {
+        X509_STORE_free(ca_store);
+    }
+    if (new_certs)
+    {
+        sk_X509_pop_free(new_certs, X509_free);
+    }
+#endif
+    ring = PINT_security_keyring_get();
+    {
+        char ebuf[64];
+        PVFS_strerror_r(ret, ebuf, sizeof(ebuf));
+        gossip_err("Security: reload FAILED (%s); keeping the previous "
+                   "trust store (%d keys), revocation list and policy\n",
+                   ebuf, PINT_keyring_count(ring));
+    }
+    PINT_security_keyring_put(ring);
+    gen_mutex_unlock(&security_init_mutex);
+    return ret;
+}
+#endif /* ENABLE_SECURITY_KEY || ENABLE_SECURITY_CERT */
 
 /* PINT_security_error 
  * Log security errors to gossip, (usually OpenSSL errors)

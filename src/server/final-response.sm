@@ -80,7 +80,16 @@ static PINT_sm_action final_response_release(
     /* NOTE: we filter out any subsystem mask and make sure that this
      * shows up as a generic pvfs error on the client side
      */
-    s_op->resp.status = -PVFS_ERROR_CODE(-js_p->error_code);
+    /* PVFS_ERROR_CODE drops the non-errno bit, which would turn
+     * PVFS_EENCBOUND into an unrelated errno.  Keep that status intact. */
+    if ((-js_p->error_code) == PVFS_EENCBOUND)
+    {
+        s_op->resp.status = js_p->error_code;
+    }
+    else
+    {
+        s_op->resp.status = -PVFS_ERROR_CODE(-js_p->error_code);
+    }
 
     /* catch cases in which the operation has not been scheduled */
     if (!s_op->scheduled_id)

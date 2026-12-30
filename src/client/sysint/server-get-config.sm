@@ -443,6 +443,15 @@ static int server_get_config_comp_fn(void *v_p,
     /* only posted one msgpair */
     assert(i==0);
 
+    /* an error response, or one without a configuration buffer, must not
+     * be dereferenced */
+    if (resp_p->status != 0 || resp_p->u.getconfig.fs_config_buf == NULL)
+    {
+        gossip_err("%s: server returned no configuration (error %d)\n",
+                   __func__, resp_p->status);
+        return resp_p->status ? resp_p->status : -PVFS_EPROTO;
+    }
+
     /* if this particular request was successful, then store the server
      * response and let the caller sort it out
      */

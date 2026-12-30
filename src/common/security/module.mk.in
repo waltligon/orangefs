@@ -15,6 +15,12 @@ endif
 LIBSRC += $(DIR)/security-util.c \
 	  $(DIR)/client-capcache.c
 
+# optional client-side object encryption (OFS-ENC-v1); OpenSSL only, so
+# it is available in every security mode
+ifneq (,@OPENSSL_LIB@)
+LIBSRC += $(DIR)/pint-crypto-enc.c
+endif
+
 ifdef ENABLE_SECURITY_KEY
 SERVERSRC += $(DIR)/pint-security.c \
              $(DIR)/security-hash.c \

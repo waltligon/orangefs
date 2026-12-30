@@ -30,6 +30,32 @@ directory; nothing is installed.
                           rejection of every single-bit flip and of
                           alg_id / kid / kid_len / sig_len / version /
                           payload / context tampering.
+      trust-profile-test - stand-alone: CryptoProfile presets (modern,
+                          strict, compat), AllowedAlgorithms /
+                          LegacyCryptoCompat overrides, reference-counted key
+                          ring and PINT_keyring_foreach.
+      trust-config-test - configuration parser: TrustStore as the unified
+                          name for KeyStore (key) / CAFile (pki), legacy names,
+                          conflicting paths, CryptoProfile validation.
+      trust-reload-test - PINT_security_policy_reload against the real
+                          server caches: ring swap, in-flight ring references,
+                          purge of newly revoked / removed kids, and every
+                          refused reload keeping the previous trust state
+                          (key/pki builds only); in pki builds also the
+                          reloadable CA bundle: parse/validate, refcounted
+                          store swap, refusal of empty/corrupt/truncated/
+                          leaf/missing files, CA change detection, and the
+                          certificate and credential cache purge.
+                          Also RevokedKeyIDsFile: parser (comments, blank
+                          lines, commas, NUL bytes, bad lengths), start-up
+                          refusal of a missing/malformed file, SIGHUP adding
+                          a kid (revoked and purged), missing / malformed /
+                          unreadable files keeping the previous revocations,
+                          merge with RevokedKeyIDs, own ServerKey refused.
+      panel-fixes-test also checks the credential lifetime ceiling
+                          (MaxCredentialTimeoutSecs + skew; 10-year
+                          credential rejected); trust-config-test parses
+                          RevokedKeyIDsFile and MaxCredentialTimeoutSecs.
       On an unpatched tree only the message-level wire checks are compiled
       (-DLEGACY_TREE), which is how the pre-fix crash is reproduced.
 
@@ -49,6 +75,84 @@ directory; nothing is installed.
       with two trusted kids, RevokedKeyIDs, and refusal to start with a
       ServerKey the policy does not allow.
 
+  sighup-smoke.sh <install-prefix> <tcp-port>
+      Live key-mode SIGHUP reload on one running server (TrustStore and
+      CryptoProfile config names): a key added to the TrustStore works right
+      after SIGHUP; a kid added to RevokedKeyIDs is rejected right after
+      SIGHUP and its cached entries are purged; a corrupt or empty
+      TrustStore is refused while the server stays up with the previous
+      trust; CryptoProfile strict/modern switches live; a burst of 20
+      SIGHUPs; same server pid throughout.
+
+  pki-smoke.sh <install-prefix> <tcp-port> [ldap-port]
+      Live pki-mode test against an installed --enable-security=pki build.
+      Starts a throwaway, unprivileged slapd on 127.0.0.1:<ldap-port>
+      (default tcp-port+10; config and database under /tmp, never the
+      system LDAP config; set SLAPD_ROOT to an unpacked slapd package if
+      slapd is not installed) with users mapped by certificate CN, makes
+      CA A, CA B and user certificates, and checks: I/O with a CA A user
+      certificate and LDAP uid mapping; AdminIssuers by certificate subject
+      (the admin DN gets admin requests and uid 0 ownership, a non-admin DN
+      mapped to uid 0 is denied and its mkdir squashed to 65534); SIGHUP
+      swap of the TrustStore from CA A to CA B on the same server (B users
+      accepted at once, cached A users rejected at once, cache purge
+      reported); corrupt, empty, leaf-only and missing TrustStore refused
+      with the server alive; an A+B bundle; an unchanged reload purging
+      nothing; a burst of 20 SIGHUPs; no processes left afterwards.
+
 Example:
-  ./prepare && ./configure --enable-security-key && make
+  ./prepare && ./configure --enable-security=key && make
   test/security-regress/run-tests.sh .
+
+Client-side encrypted objects and in-process credential signing
+(doc/security-crypto-agility.md):
+
+  run-tests.sh also runs
+      crypto-enc-test   - stand-alone (OpenSSL only) tests of OFS-ENC-v1:
+                          round trips at chunk-boundary sizes, O(1) range
+                          math, arbitrary byte-range reads, single-bit
+                          ciphertext/tag tamper, chunk swap, truncation,
+                          wrong object id, wrong KEK, header tamper,
+                          canonical header/policy encodings, KEK ring
+                          lookup (unknown ids fail closed).  Also runs
+                          natively on Windows in .github/workflows/windows-msvc.yml.
+
+  enc-smoke.sh <key-mode install prefix> <port>
+      live server: pvfs2-enc put/get/info; stored size follows the
+      chunk + 16-byte tag layout; a plaintext marker never reaches the
+      server's storage directory (while a plaintext control file's does);
+      exact whole-file and byte-range reads; wrong KEK, storage-side bit
+      flip, header copied onto another object all rejected; rewrite uses a
+      fresh DEK; directory policy: /enc-project policy -> inherited by
+      subdirectories -> files encrypted automatically, sibling
+      /plain-project stays plaintext, unheld or malformed policy fails
+      closed; stripe-aligned chunk sizes (64 KiB stripe -> cs 65520,
+      256 KiB -> 262128, --stripe-size/--max-chunk/--chunk-size) with
+      multi-chunk range reads and rewrites, readers using the header's cs.
+      crypto-enc-test also checks the stripe-to-chunk rule (1 MiB default
+      cap, 4 MiB and 64 MiB stripes split into 1 MiB chunks, configurable
+      cap up to 16 MiB) and runs its tamper suite at five chunk sizes.
+
+  inproc-sign-smoke.sh <key-mode install prefix> <port> <inproc-sign-bench> [n]
+      in-process vs pvfs2-gencred credential signing: which path runs
+      (PVFS2_DEBUGMASK=security), server acceptance for Ed25519 / P-256 /
+      RSA-PSS keys, fallbacks (PVFS2_FORCE_GENCRED_EXEC=1, unreadable key,
+      unknown algorithm), byte-identical Ed25519 credentials from both
+      paths (also after an in-place key rotation), and latency numbers.
+      Build inproc-sign-bench.c against the build tree (see the script).
+
+  [CACHES=no] revoke-file-smoke.sh <install-prefix> <tcp-port> <cred-ttl-check>
+      Live key-mode test: RevokedKeyIDsFile read at start-up and on SIGHUP
+      (kid added -> rejected at once and purged, malformed / missing /
+      directory file -> reload FAILED with revocations kept, two kids on
+      one line, comment-only file lifts them), fs.conf byte-identical
+      throughout and after a restart, start-up refused with a missing or
+      malformed file; credential lifetime ceiling with the cred-ttl-check
+      helper (60/3600/3900 s accepted, 4000 s, 1 day, 10 years and expired
+      rejected, raised MaxCredentialTimeoutSecs); pvfs2-ls / pvfs2-stat
+      exit status (0 when trusted, non-zero for untrusted or revoked keys
+      and missing paths).
+  cred-ttl-check.c
+      Helper: mints a credential with a given timeout, optionally waits,
+      then lookup + getattr of the root; exit 0 accepted, 1 refused.
+      pki-smoke.sh runs it too when CRED_TTL_CHECK points at a build of it.

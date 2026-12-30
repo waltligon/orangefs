@@ -5,7 +5,9 @@
  *
  * kid-indexed public key ring; see pint-keyring.h.
  */
+#include <stdio.h>
 #include <stdlib.h>
+#include <errno.h>
 #include <string.h>
 #include <ctype.h>
 #ifdef _WIN32
@@ -45,6 +47,7 @@ typedef struct
 struct PINT_keyring
 {
     keyring_mutex_t lock;
+    int refs;
     keyring_entry *entries;
     int count;
     int alloc;
@@ -89,14 +92,33 @@ PINT_keyring *PINT_keyring_new(void)
     if (ring)
     {
         keyring_mutex_init(&ring->lock);
+        ring->refs = 1;
+    }
+    return ring;
+}
+
+PINT_keyring *PINT_keyring_ref(PINT_keyring *ring)
+{
+    if (ring)
+    {
+        keyring_mutex_lock(&ring->lock);
+        ring->refs++;
+        keyring_mutex_unlock(&ring->lock);
     }
     return ring;
 }
 
 void PINT_keyring_free(PINT_keyring *ring)
 {
-    int i;
+    int i, refs;
     if (ring == NULL)
+    {
+        return;
+    }
+    keyring_mutex_lock(&ring->lock);
+    refs = --ring->refs;
+    keyring_mutex_unlock(&ring->lock);
+    if (refs > 0)
     {
         return;
     }
@@ -240,40 +262,38 @@ int PINT_keyring_revoke(PINT_keyring *ring,
     return PINT_SIG_OK;
 }
 
-int PINT_keyring_revoke_list(PINT_keyring *ring, const char *list)
+/* revoke the kids in list[0..len) (comma/space separated); *n counts them */
+static int revoke_tokens(PINT_keyring *ring, const char *list, size_t len,
+                         int *n)
 {
     char tok[2 * PINT_SIG_KID_LEN + 2];
     unsigned char kid[PINT_SIG_KID_LEN];
-    const char *p = list;
-    size_t n;
+    size_t p = 0, k;
     int ret;
 
-    if (ring == NULL || list == NULL)
+    while (p < len)
     {
-        return PINT_SIG_EINVAL;
-    }
-    while (*p)
-    {
-        while (*p && (isspace((unsigned char) *p) || *p == ','))
+        while (p < len && (isspace((unsigned char) list[p]) || list[p] == ','))
         {
             p++;
         }
-        if (!*p)
+        if (p >= len)
         {
             break;
         }
-        n = 0;
-        while (p[n] && !isspace((unsigned char) p[n]) && p[n] != ',')
+        k = 0;
+        while (p + k < len && !isspace((unsigned char) list[p + k]) &&
+               list[p + k] != ',')
         {
-            n++;
+            k++;
         }
-        if (n != 2 * PINT_SIG_KID_LEN)
+        if (k != 2 * PINT_SIG_KID_LEN)
         {
             return PINT_SIG_EINVAL;
         }
-        memcpy(tok, p, n);
-        tok[n] = '\0';
-        p += n;
+        memcpy(tok, list + p, k);
+        tok[k] = '\0';
+        p += k;
         if (PINT_sig_kid_from_hex(tok, kid) != PINT_SIG_OK)
         {
             return PINT_SIG_EINVAL;
@@ -283,8 +303,120 @@ int PINT_keyring_revoke_list(PINT_keyring *ring, const char *list)
         {
             return ret;
         }
+        (*n)++;
     }
     return PINT_SIG_OK;
+}
+
+int PINT_keyring_revoke_list(PINT_keyring *ring, const char *list)
+{
+    int n = 0;
+
+    if (ring == NULL || list == NULL)
+    {
+        return PINT_SIG_EINVAL;
+    }
+    return revoke_tokens(ring, list, strlen(list), &n);
+}
+
+int PINT_keyring_revoke_text(PINT_keyring *ring, const char *text,
+                             size_t len, int *count)
+{
+    size_t p = 0, eol, end;
+    int n = 0, ret;
+
+    if (count)
+    {
+        *count = 0;
+    }
+    if (ring == NULL || (text == NULL && len != 0))
+    {
+        return PINT_SIG_EINVAL;
+    }
+    if (len != 0 && memchr(text, '\0', len) != NULL)
+    {
+        return PINT_SIG_EINVAL;
+    }
+    while (p < len)
+    {
+        eol = p;
+        while (eol < len && text[eol] != '\n')
+        {
+            eol++;
+        }
+        /* a comment runs to the end of the line */
+        end = p;
+        while (end < eol && text[end] != '#')
+        {
+            end++;
+        }
+        ret = revoke_tokens(ring, text + p, end - p, &n);
+        if (ret != PINT_SIG_OK)
+        {
+            return ret;
+        }
+        p = eol + 1;
+    }
+    if (count)
+    {
+        *count = n;
+    }
+    return PINT_SIG_OK;
+}
+
+int PINT_keyring_revoke_file(PINT_keyring *ring, const char *path,
+                             int *count)
+{
+    FILE *f;
+    char *buf;
+    size_t len = 0, got;
+    int ret, err;
+
+    if (count)
+    {
+        *count = 0;
+    }
+    if (ring == NULL || path == NULL || path[0] == '\0')
+    {
+        return PINT_SIG_EINVAL;
+    }
+    f = fopen(path, "rb");
+    if (f == NULL)
+    {
+        return PINT_SIG_EIO;
+    }
+    buf = malloc(PINT_KEYRING_REVOKE_FILE_MAX + 1);
+    if (buf == NULL)
+    {
+        fclose(f);
+        return PINT_SIG_ENOMEM;
+    }
+    while (len <= PINT_KEYRING_REVOKE_FILE_MAX)
+    {
+        got = fread(buf + len, 1, PINT_KEYRING_REVOKE_FILE_MAX + 1 - len, f);
+        if (got == 0)
+        {
+            break;
+        }
+        len += got;
+    }
+    if (ferror(f))
+    {
+        err = errno ? errno : EIO;
+        fclose(f);
+        free(buf);
+        errno = err;
+        return PINT_SIG_EIO;
+    }
+    fclose(f);
+    if (len > PINT_KEYRING_REVOKE_FILE_MAX)
+    {
+        free(buf);
+        return PINT_SIG_ETOOBIG;
+    }
+    ret = PINT_keyring_revoke_text(ring, buf, len, count);
+    free(buf);
+    return ret;
 }
 
 int PINT_keyring_is_revoked(PINT_keyring *ring,
@@ -444,6 +576,52 @@ int PINT_keyring_count(PINT_keyring *ring)
     }
     keyring_mutex_unlock(&ring->lock);
     return n;
+}
+
+typedef struct
+{
+    unsigned char kid[PINT_SIG_KID_LEN];
+    int has_key;
+    int revoked;
+} keyring_snap;
+
+int PINT_keyring_foreach(PINT_keyring *ring, PINT_keyring_foreach_fn fn,
+                         void *arg)
+{
+    keyring_snap *snap = NULL;
+    int i, n;
+    if (ring == NULL || fn == NULL)
+    {
+        return 0;
+    }
+    keyring_mutex_lock(&ring->lock);
+    n = ring->count;
+    if (n > 0)
+    {
+        snap = malloc((size_t) n * sizeof(*snap));
+        if (snap == NULL)
+        {
+            keyring_mutex_unlock(&ring->lock);
+            return PINT_SIG_ENOMEM;
+        }
+        for (i = 0; i < n; i++)
+        {
+            memcpy(snap[i].kid, ring->entries[i].kid, PINT_SIG_KID_LEN);
+            snap[i].has_key = ring->entries[i].key != NULL;
+            snap[i].revoked = ring->entries[i].revoked;
+        }
+    }
+    keyring_mutex_unlock(&ring->lock);
+    for (i = 0; i < n; i++)
+    {
+        if (fn(snap[i].kid, snap[i].has_key, snap[i].revoked, arg) != 0)
+        {
+            i++;
+            break;
+        }
+    }
+    free(snap);
+    return i;
 }
 
 /*

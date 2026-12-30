@@ -94,7 +94,8 @@ enum PINT_sig_error
     PINT_SIG_EISSUER       = -10, /* key not bound to the claimed issuer */
     PINT_SIG_EKEYTYPE      = -11, /* alg_id does not match the key */
     PINT_SIG_EBADSIG       = -12, /* cryptographic verification failed */
-    PINT_SIG_ECRYPTO       = -13  /* OpenSSL failure */
+    PINT_SIG_ECRYPTO       = -13, /* OpenSSL failure */
+    PINT_SIG_EIO           = -14  /* file missing or unreadable (errno) */
 };
 
 /* one piece of the signed payload, hashed in order */
@@ -135,6 +136,25 @@ const char *PINT_sig_strerror(int err);
 
 /* default policy: modern algorithms only, legacy disabled */
 void PINT_sig_policy_default(PINT_sig_policy *policy);
+
+/* CryptoProfile presets:
+ *   modern  (default) Ed25519, ECDSA P-256/P-384, RSA-PSS SHA-256/384
+ *           (RSA >= 2048 bits); no RSA/SHA-1
+ *   strict  Ed25519 and ECDSA P-384 only
+ *   compat  modern plus LegacyCryptoCompat (rolling upgrades only)
+ * returns 1 if name (case-insensitive) is a known profile; NULL or "" is
+ * the default profile */
+int PINT_sig_profile_valid(const char *name);
+/* build a policy from a profile and the explicit overrides, in this order:
+ * profile preset; legacy ("yes"/"true"/"1" or anything else for no) if
+ * non-NULL replaces the preset's legacy setting; allowed, if non-NULL,
+ * replaces the preset's algorithm set (naming legacy-rsa-sha1 in it turns
+ * legacy compat on, as AllowedAlgorithms always has).  Returns 0,
+ * PINT_SIG_EINVAL for an unknown profile or PINT_SIG_EUNKNOWNALG for an
+ * unknown algorithm; the offending name is copied to badname if given. */
+int PINT_sig_policy_from_config(PINT_sig_policy *policy, const char *profile,
+                                const char *allowed, const char *legacy,
+                                char *badname, size_t badname_len);
 /* parse a comma/space separated list of algorithm names into policy->allowed;
  * returns 0 or PINT_SIG_EUNKNOWNALG (bad name copied to badname if given) */
 int PINT_sig_policy_set_allowed(PINT_sig_policy *policy, const char *list,

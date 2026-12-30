@@ -43,6 +43,7 @@ int PINT_certcache_insert(const PVFS_certificate * cert,
                           PVFS_uid uid,
                           uint32_t num_groups,
                           PVFS_gid * group_array);
+int PINT_certcache_purge_all(void);
 /* End of Externally Visible Certificate Cache API */
 
 #endif /* _CERTCACHE_H */

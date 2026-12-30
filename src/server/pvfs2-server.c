@@ -99,7 +99,10 @@ static struct server_configuration_s server_config;
 /* A flag to stop the main loop from processing and handle the signal
  * after all threads complete and are no longer blocking.
  */
-static int signal_recvd_flag = 0;
+static volatile sig_atomic_t signal_recvd_flag = 0;
+/* set by the SIGHUP handler, handled by the main loop (separate from
+ * signal_recvd_flag so a SIGHUP cannot cancel a pending shutdown) */
+static volatile sig_atomic_t hup_recvd_flag = 0;
 static pid_t server_controlling_pid = 0;
 
 static PINT_event_id PINT_sm_event_id;
@@ -408,39 +411,38 @@ int main(int argc, char **argv)
     {
         int i, comp_ct = PVFS_SERVER_TEST_COUNT;
 
+        if (hup_recvd_flag != 0 && signal_recvd_flag == 0)
+        {
+            /* SIGHUP: reload configuration (and security trust state)
+             * here, outside the signal handler */
+            hup_recvd_flag = 0;
+            gossip_err("PVFS2 server got SIGHUP: reloading %s\n", fs_conf);
+            reload_config();
+
+            /* re-open log file to allow normal rotation */
+            gossip_reopen_file(server_config.logfile, "a");
+            gossip_set_debug_mask(1, GOSSIP_SERVER_DEBUG);
+            gossip_debug(GOSSIP_SERVER_DEBUG,
+                         "Re-opened log %s, continuing\n",
+                         server_config.logfile);
+            gossip_set_debug_mask(1, debug_mask);
+        }
         if (signal_recvd_flag != 0)
         {
-            /* If the signal is a SIGHUP, catch and reload configuration */
-            if (signal_recvd_flag == SIGHUP)
+            /*
+             * If we received a signal and we have drained all the state
+             * machines that were in progress, we initiate a shutdown of
+             * the server. Find out if we can exit now * by checking if
+             * all s_ops (for expected messages) have either finished or
+             * timed out,
+             */
+            if (qlist_empty(&inprogress_sop_list))
             {
-                reload_config();
-
-                /* re-open log file to allow normal rotation */
-                gossip_reopen_file(server_config.logfile, "a");
-                gossip_set_debug_mask(1, GOSSIP_SERVER_DEBUG);
-                gossip_debug(GOSSIP_SERVER_DEBUG,
-                             "Re-opened log %s, continuing\n", 
-                             server_config.logfile);
-                gossip_set_debug_mask(1, debug_mask);
-                signal_recvd_flag = 0; /* Reset the flag */
+                ret = 0;
+                siglevel = signal_recvd_flag;
+                goto server_shutdown;
             }
-            else
-            {
-                /*
-                 * If we received a signal and we have drained all the state
-                 * machines that were in progress, we initiate a shutdown of
-                 * the server. Find out if we can exit now * by checking if
-                 * all s_ops (for expected messages) have either finished or
-                 * timed out,
-                 */
-                if (qlist_empty(&inprogress_sop_list))
-                {
-                    ret = 0;
-                    siglevel = signal_recvd_flag;
-                    goto server_shutdown;
-                }
-                /* not completed. continue... */
-            }
+            /* not completed. continue... */
         }
         ret = job_testcontext(server_job_id_array,
                               &comp_ct,
@@ -1587,17 +1589,12 @@ static void bt_sighandler(int sig, siginfo_t *info, void *secret)
  */
 static void hup_sighandler(int sig, siginfo_t *info, void *secret)
 {
-    uint64_t debug_mask;
-    int debug_on;
-
-    /* Let's make sure this message is printed out */
-    gossip_get_debug_mask(&debug_on, &debug_mask); /* Need to set back later */
-    gossip_set_debug_mask(1, GOSSIP_SERVER_DEBUG); /* Make sure debug set */
-    gossip_debug(GOSSIP_SERVER_DEBUG, "PVFS2 received server: signal %d\n", sig);
-    gossip_set_debug_mask(debug_on, debug_mask); /* Set to original values */
-
-    /* Set the flag so the next server loop picks it up and reloads config */
-    signal_recvd_flag = sig;
+    /* async-signal-safe: only set a flag; the main loop logs and reloads
+     * (no allocation, locking, logging or OpenSSL here) */
+    (void) sig;
+    (void) info;
+    (void) secret;
+    hup_recvd_flag = 1;
 }
 
 static void reload_config(void)
@@ -1678,7 +1675,7 @@ static void reload_config(void)
                     found_matching_config = 1;
                     break;
                 }
-                hup_filesystems = PINT_llist_head(hup_filesystems);
+                hup_filesystems = PINT_llist_next(hup_filesystems);
             }
             if(!found_matching_config)
             {
@@ -1791,6 +1788,11 @@ static void reload_config(void)
         BMI_set_info(0,
                      BMI_TRUSTED_CONNECTION,
                      (void *) &server_config);
+#endif
+#if defined(ENABLE_SECURITY_KEY) || defined(ENABLE_SECURITY_CERT)
+        /* trust store, RevokedKeyIDs, AdminIssuers, algorithm policy;
+         * fail-safe: on error the previous trust state stays active */
+        (void) PINT_security_reload(&sighup_server_config);
 #endif
         PINT_config_release(&sighup_server_config); /* Free memory */
     }

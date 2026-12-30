@@ -41,7 +41,13 @@
 
 typedef struct PINT_keyring PINT_keyring;
 
+/* A ring is reference counted.  PINT_keyring_new returns a ring holding
+ * one reference; PINT_keyring_ref takes another and PINT_keyring_free
+ * drops one, freeing the ring when the last reference goes.  This lets a
+ * trust store reload build a new ring and swap it in while verifications
+ * that took a reference on the old ring finish against it. */
 PINT_keyring *PINT_keyring_new(void);
+PINT_keyring *PINT_keyring_ref(PINT_keyring *ring);
 void PINT_keyring_free(PINT_keyring *ring);
 
 /* role implied by an issuer name ("S:x" server, "C:x" client, other
@@ -60,6 +66,20 @@ int PINT_keyring_revoke(PINT_keyring *ring,
                         const unsigned char kid[PINT_SIG_KID_LEN]);
 /* parse a comma/space separated list of hex kids and revoke them */
 int PINT_keyring_revoke_list(PINT_keyring *ring, const char *list);
+/* parse RevokedKeyIDsFile text and revoke the kids: hex kids separated by
+ * commas, white space or new lines; '#' starts a comment that runs to the
+ * end of the line; blank lines are ignored.  Text with no kids (empty or
+ * comments only) is valid.  *count (optional) gets the number of kids.
+ * PINT_SIG_EINVAL on a malformed kid or a NUL byte; the ring may then hold
+ * some of the kids, so callers discard it. */
+int PINT_keyring_revoke_text(PINT_keyring *ring, const char *text,
+                             size_t len, int *count);
+/* read path (at most PINT_KEYRING_REVOKE_FILE_MAX bytes) and apply it with
+ * PINT_keyring_revoke_text.  PINT_SIG_EIO (errno set) if it cannot be
+ * opened or read, PINT_SIG_ETOOBIG if it is too large. */
+#define PINT_KEYRING_REVOKE_FILE_MAX (4 * 1024 * 1024)
+int PINT_keyring_revoke_file(PINT_keyring *ring, const char *path,
+                             int *count);
 int PINT_keyring_is_revoked(PINT_keyring *ring,
                             const unsigned char kid[PINT_SIG_KID_LEN]);
 
@@ -87,5 +107,15 @@ unsigned PINT_keyring_roles(PINT_keyring *ring,
                             const unsigned char kid[PINT_SIG_KID_LEN]);
 
 int PINT_keyring_count(PINT_keyring *ring);
+
+/* call fn once per entry (keys and revocation-only entries) with the
+ * entry's kid, whether it holds a key, and whether it is revoked.  The
+ * entries are copied first, so fn runs without the ring lock held and may
+ * use this or other rings.  A nonzero return from fn stops the walk.
+ * Returns the number of entries visited or PINT_SIG_ENOMEM. */
+typedef int (*PINT_keyring_foreach_fn)(const unsigned char *kid,
+                                       int has_key, int revoked, void *arg);
+int PINT_keyring_foreach(PINT_keyring *ring, PINT_keyring_foreach_fn fn,
+                         void *arg);
 
 #endif /* PINT_KEYRING_H */

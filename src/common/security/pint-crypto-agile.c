@@ -5,6 +5,7 @@
  *
  * Crypto-agile signature envelope; see pint-crypto-agile.h.
  */
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
@@ -149,6 +150,7 @@ const char *PINT_sig_strerror(int err)
     case PINT_SIG_EKEYTYPE:    return "algorithm does not match key";
     case PINT_SIG_EBADSIG:     return "signature verification failed";
     case PINT_SIG_ECRYPTO:     return "OpenSSL error";
+    case PINT_SIG_EIO:         return "file missing or unreadable";
     default:                   return "unknown error";
     }
 }
@@ -161,6 +163,86 @@ void PINT_sig_policy_default(PINT_sig_policy *policy)
                       PINT_sig_alg_bit(PINT_SIG_ALG_RSA_PSS_SHA256) |
                       PINT_sig_alg_bit(PINT_SIG_ALG_RSA_PSS_SHA384);
     policy->legacy_compat = 0;
+}
+
+static int profile_is(const char *name, const char *profile)
+{
+    const char *a = name, *b = profile;
+    for (; *a && *b; a++, b++)
+    {
+        char ca = *a, cb = *b;
+        if (ca >= 'A' && ca <= 'Z') ca = (char) (ca - 'A' + 'a');
+        if (ca != cb)
+        {
+            return 0;
+        }
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+int PINT_sig_profile_valid(const char *name)
+{
+    return name == NULL || name[0] == '\0' || profile_is(name, "modern") ||
+           profile_is(name, "strict") || profile_is(name, "compat");
+}
+
+static int legacy_yes(const char *s)
+{
+    return profile_is(s, "yes") || profile_is(s, "true") ||
+           (s[0] == '1' && s[1] == '\0');
+}
+
+int PINT_sig_policy_from_config(PINT_sig_policy *policy, const char *profile,
+                                const char *allowed, const char *legacy,
+                                char *badname, size_t badname_len)
+{
+    int ret;
+
+    if (policy == NULL)
+    {
+        return PINT_SIG_EINVAL;
+    }
+    PINT_sig_policy_default(policy);
+    if (profile && profile[0] != '\0' && !profile_is(profile, "modern"))
+    {
+        if (profile_is(profile, "strict"))
+        {
+            policy->allowed = PINT_sig_alg_bit(PINT_SIG_ALG_ED25519) |
+                              PINT_sig_alg_bit(PINT_SIG_ALG_ECDSA_P384_SHA384);
+        }
+        else if (profile_is(profile, "compat"))
+        {
+            policy->legacy_compat = 1;
+        }
+        else
+        {
+            if (badname && badname_len)
+            {
+                snprintf(badname, badname_len, "%s", profile);
+            }
+            return PINT_SIG_EINVAL;
+        }
+    }
+    if (legacy)
+    {
+        policy->legacy_compat = legacy_yes(legacy);
+    }
+    if (allowed)
+    {
+        ret = PINT_sig_policy_set_allowed(policy, allowed, badname,
+                                          badname_len);
+        if (ret != PINT_SIG_OK)
+        {
+            return ret;
+        }
+        if (policy->allowed & PINT_sig_alg_bit(PINT_SIG_ALG_LEGACY_RSA_SHA1))
+        {
+            policy->allowed &=
+                ~PINT_sig_alg_bit(PINT_SIG_ALG_LEGACY_RSA_SHA1);
+            policy->legacy_compat = 1;
+        }
+    }
+    return PINT_SIG_OK;
 }
 
 int PINT_sig_policy_set_allowed(PINT_sig_policy *policy, const char *list,

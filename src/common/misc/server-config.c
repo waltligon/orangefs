@@ -102,6 +102,7 @@ static DOTCONF_CB(get_handle_recycle_timeout_seconds);
 static DOTCONF_CB(get_flow_buffer_size_bytes);
 static DOTCONF_CB(get_flow_buffers_per_flow);
 static DOTCONF_CB(get_attr_cache_keywords_list);
+static DOTCONF_CB(get_enc_boundary_enforce);
 static DOTCONF_CB(get_attr_cache_size);
 static DOTCONF_CB(get_attr_cache_max_num_elems);
 static DOTCONF_CB(get_trove_sync_meta);
@@ -137,6 +138,7 @@ static DOTCONF_CB(directio_timeout);
 static DOTCONF_CB(get_key_store);
 static DOTCONF_CB(get_server_key);
 static DOTCONF_CB(get_credential_timeout);
+static DOTCONF_CB(get_max_credential_timeout);
 static DOTCONF_CB(get_capability_timeout);
 static DOTCONF_CB(get_turn_off_timeouts);
 static DOTCONF_CB(get_credcache_timeout);
@@ -144,6 +146,9 @@ static DOTCONF_CB(get_capcache_timeout);
 static DOTCONF_CB(get_certcache_timeout);
 static DOTCONF_CB(get_ca_file);
 static DOTCONF_CB(get_crypto_agility_option);
+#if defined(ENABLE_SECURITY_KEY) || defined(ENABLE_SECURITY_CERT)
+static int resolve_trust_store(struct server_configuration_s *config_s);
+#endif
 static DOTCONF_CB(get_user_cert_dn);
 static DOTCONF_CB(get_user_cert_exp);
 static DOTCONF_CB(enter_ldap_context);
@@ -338,6 +343,13 @@ static const configoption_t options[] =
     {"CredentialTimeoutSecs", ARG_INT, get_credential_timeout, NULL,
         CTX_SECURITY, "3600"},
 
+    /* Longest remaining lifetime (seconds) a server accepts on a presented
+     * credential, plus PINT_SECURITY_CLOCK_SKEW; longer ones are rejected
+     * so a client cannot mint a long-lived credential.  The ceiling is
+     * never below CredentialTimeoutSecs. */
+    {"MaxCredentialTimeoutSecs", ARG_INT, get_max_credential_timeout, NULL,
+        CTX_SECURITY, "3600"},
+
     /* Capability timeout in seconds */
     {"CapabilityTimeoutSecs", ARG_INT, get_capability_timeout, NULL,
         CTX_SECURITY, "600"},
@@ -380,6 +392,9 @@ static const configoption_t options[] =
      * LegacyCryptoCompat: yes|no (default no), accept RSA/SHA-1 signatures
      *   from releases without the signature envelope (rolling upgrades).
      * RevokedKeyIDs: comma separated hex key ids to reject.
+     * RevokedKeyIDsFile: file of hex key ids to reject (one or more per
+     *   line, '#' comments), re-read on SIGHUP; revoking a key then never
+     *   changes fs.conf, so every server keeps serving identical bytes.
      * CAKeyFile: certificate mode, CA private key for issuing user
      *   certificates when ServerKey is not the CA key.
      * AdminIssuers: issuers whose uid 0 is root (PINT_CAP_ADMIN, no
@@ -393,9 +408,35 @@ static const configoption_t options[] =
         CTX_DEFAULTS|CTX_SERVER_OPTIONS|CTX_SECURITY, NULL},
     {"RevokedKeyIDs", ARG_STR, get_crypto_agility_option, NULL,
         CTX_DEFAULTS|CTX_SERVER_OPTIONS|CTX_SECURITY, NULL},
+    {"RevokedKeyIDsFile", ARG_STR, get_crypto_agility_option, NULL,
+        CTX_DEFAULTS|CTX_SERVER_OPTIONS|CTX_SECURITY, NULL},
     {"CAKeyFile", ARG_STR, get_crypto_agility_option, NULL,
         CTX_DEFAULTS|CTX_SERVER_OPTIONS|CTX_SECURITY, NULL},
     {"AdminIssuers", ARG_STR, get_crypto_agility_option, NULL,
+        CTX_DEFAULTS|CTX_SERVER_OPTIONS|CTX_SECURITY, NULL},
+
+    /* Unified trust settings (Milestone 3).  A security configuration
+     * needs three things: ServerKey (this server's private key, above),
+     * TrustStore and CryptoProfile.
+     *
+     * TrustStore: the keys or certificates this server trusts.  In key
+     *   mode it is the KeyStore file of "S:"/"C:" public keys; in pki
+     *   (certificate) mode it is the CA certificate file (CAFile).  The
+     *   older names keep working; giving both TrustStore and the older
+     *   name with different paths is a configuration error.
+     * CryptoProfile: modern (default), strict or compat; see
+     *   pint-crypto-agile.h.  AllowedAlgorithms and LegacyCryptoCompat,
+     *   when present, override the profile.
+     *
+     * Trust store, revocation, AdminIssuers and the algorithm policy are
+     * re-read when the server gets SIGHUP.
+     */
+    {"EncBoundaryEnforce", ARG_STR, get_enc_boundary_enforce, NULL,
+        CTX_DEFAULTS, "no"},
+
+    {"TrustStore", ARG_STR, get_crypto_agility_option, NULL,
+        CTX_DEFAULTS|CTX_SERVER_OPTIONS|CTX_SECURITY, NULL},
+    {"CryptoProfile", ARG_STR, get_crypto_agility_option, NULL,
         CTX_DEFAULTS|CTX_SERVER_OPTIONS|CTX_SECURITY, NULL},
 
     /* DN used for root of generated user certificate subject DN
@@ -1425,10 +1466,18 @@ int PINT_parse_config(struct server_configuration_s *config_obj,
         return 1;
     }
 
+#if defined(ENABLE_SECURITY_KEY) || defined(ENABLE_SECURITY_CERT)
+    if (resolve_trust_store(config_s) != 0)
+    {
+        return 1;
+    }
+#endif
+
 #ifdef ENABLE_SECURITY_KEY
     if (server_flag && !config_s->keystore_path)
     {
-        gossip_err("Configuration file error. No keystore path specified.\n");
+        gossip_err("Configuration file error. No TrustStore (KeyStore) "
+                   "path specified.\n");
         return 1;
     }
 #endif
@@ -3542,6 +3591,24 @@ DOTCONF_CB(get_credential_timeout)
     return NULL;
 }
 
+DOTCONF_CB(get_max_credential_timeout)
+{
+    struct server_configuration_s *config_s =
+        (struct server_configuration_s *)cmd->context;
+
+    if (cmd->data.value >= PVFS2_SECURITY_TIMEOUT_MIN &&
+        cmd->data.value <= PVFS2_SECURITY_TIMEOUT_MAX)
+    {
+        config_s->max_credential_timeout = (int) cmd->data.value;
+    }
+    else
+    {
+        return "MaxCredentialTimeoutSecs must be between 5 and 315360000 "
+               "seconds\n";
+    }
+    return NULL;
+}
+
 DOTCONF_CB(get_capability_timeout)
 {
     struct server_configuration_s *config_s =
@@ -3677,6 +3744,68 @@ DOTCONF_CB(get_certcache_timeout)
 }
 
 
+/* kept in step with PINT_sig_profile_valid (pint-crypto-agile.c), which
+ * is not linked into every program that parses the configuration */
+static int crypto_profile_name_valid(const char *name)
+{
+    return name != NULL && (strcasecmp(name, "modern") == 0 ||
+                            strcasecmp(name, "strict") == 0 ||
+                            strcasecmp(name, "compat") == 0);
+}
+
+#if defined(ENABLE_SECURITY_KEY) || defined(ENABLE_SECURITY_CERT)
+/* TrustStore is the unified name for KeyStore (key mode) and CAFile
+ * (pki/cert mode); returns 0, or 1 when both names give different paths */
+static int resolve_trust_store(struct server_configuration_s *config_s)
+{
+#ifdef ENABLE_SECURITY_KEY
+    char **legacy = &config_s->keystore_path;
+    const char *legacy_name = "KeyStore";
+#else
+    char **legacy = &config_s->ca_file;
+    const char *legacy_name = "CAFile";
+#endif
+    if (config_s->trust_store == NULL)
+    {
+        return 0;
+    }
+    if (*legacy && strcmp(*legacy, config_s->trust_store) != 0)
+    {
+        gossip_err("Configuration file error. TrustStore %s conflicts with "
+                   "%s %s; set only one of them.\n", config_s->trust_store,
+                   legacy_name, *legacy);
+        return 1;
+    }
+    if (*legacy == NULL)
+    {
+        *legacy = strdup(config_s->trust_store);
+        if (*legacy == NULL)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+#endif
+
+DOTCONF_CB(get_enc_boundary_enforce)
+{
+    struct server_configuration_s *config_s =
+        (struct server_configuration_s *)cmd->context;
+
+    if (cmd->data.str == NULL || strcasecmp(cmd->data.str, "no") == 0)
+    {
+        config_s->enc_boundary_enforce = 0;
+        return NULL;
+    }
+    if (strcasecmp(cmd->data.str, "yes") == 0)
+    {
+        config_s->enc_boundary_enforce = 1;
+        return NULL;
+    }
+    return "EncBoundaryEnforce must be yes or no\n";
+}
+
 DOTCONF_CB(get_crypto_agility_option)
 {
     struct server_configuration_s *config_s =
@@ -3696,10 +3825,22 @@ DOTCONF_CB(get_crypto_agility_option)
         field = &config_s->legacy_crypto_compat;
     else if (strcasecmp(cmd->name, "RevokedKeyIDs") == 0)
         field = &config_s->revoked_key_ids;
+    else if (strcasecmp(cmd->name, "RevokedKeyIDsFile") == 0)
+        field = &config_s->revoked_key_ids_file;
     else if (strcasecmp(cmd->name, "CAKeyFile") == 0)
         field = &config_s->ca_key_path;
     else if (strcasecmp(cmd->name, "AdminIssuers") == 0)
         field = &config_s->admin_issuers;
+    else if (strcasecmp(cmd->name, "TrustStore") == 0)
+        field = &config_s->trust_store;
+    else if (strcasecmp(cmd->name, "CryptoProfile") == 0)
+    {
+        if (!crypto_profile_name_valid(cmd->data.str))
+        {
+            return "CryptoProfile must be modern, strict or compat\n";
+        }
+        field = &config_s->crypto_profile;
+    }
     if (field == NULL)
     {
         return "Unknown crypto agility option\n";
@@ -4183,10 +4324,16 @@ void PINT_config_release(struct server_configuration_s *config_s)
         config_s->legacy_crypto_compat = NULL;
         free(config_s->revoked_key_ids);
         config_s->revoked_key_ids = NULL;
+        free(config_s->revoked_key_ids_file);
+        config_s->revoked_key_ids_file = NULL;
         free(config_s->ca_key_path);
         config_s->ca_key_path = NULL;
         free(config_s->admin_issuers);
         config_s->admin_issuers = NULL;
+        free(config_s->trust_store);
+        config_s->trust_store = NULL;
+        free(config_s->crypto_profile);
+        config_s->crypto_profile = NULL;
 
         if (config_s->bmi_opts)
         {

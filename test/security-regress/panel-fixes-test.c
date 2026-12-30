@@ -195,6 +195,37 @@ static void test_lifetime(void)
           "time checks skipped only when timeouts are turned off");
 }
 
+static void test_cred_lifetime(void)
+{
+    /* MaxCredentialTimeoutSecs 3600 + skew 300 */
+    const uint64_t now = 1800000000ULL, max = 3600 + 300;
+
+    printf("== credential lifetime ceiling\n");
+    CHECK(PINT_cred_lifetime_check(now + 60, now, max) ==
+          PINT_CRED_LIFETIME_OK, "60 s credential accepted");
+    CHECK(PINT_cred_lifetime_check(now + 3600, now, max) ==
+          PINT_CRED_LIFETIME_OK, "default 3600 s credential accepted");
+    CHECK(PINT_cred_lifetime_check(now + 3900, now, max) ==
+          PINT_CRED_LIFETIME_OK, "credential at the ceiling (skew) accepted");
+    CHECK(PINT_cred_lifetime_check(now, now, max) == PINT_CRED_LIFETIME_OK,
+          "credential expiring this second accepted");
+    CHECK(PINT_cred_lifetime_check(now + 3901, now, max) ==
+          PINT_CRED_LIFETIME_TOO_LONG, "1 s past the ceiling REJECTED");
+    CHECK(PINT_cred_lifetime_check(now + 86400, now, max) ==
+          PINT_CRED_LIFETIME_TOO_LONG, "1 day credential REJECTED");
+    CHECK(PINT_cred_lifetime_check(now + 315360000ULL, now, max) ==
+          PINT_CRED_LIFETIME_TOO_LONG,
+          "ten-year client-minted credential REJECTED");
+    CHECK(PINT_cred_lifetime_check(now - 1, now, max) ==
+          PINT_CRED_LIFETIME_EXPIRED, "expired credential REJECTED");
+    CHECK(PINT_cred_lifetime_check(UINT64_MAX, now, max) ==
+          PINT_CRED_LIFETIME_TOO_LONG, "wrapped timeout REJECTED");
+    CHECK(PINT_cred_lifetime_check(now + 315360000ULL, now,
+                                   315360000ULL + 300) ==
+          PINT_CRED_LIFETIME_OK,
+          "an explicitly raised ceiling accepts long credentials");
+}
+
 static void test_null_issuer(void)
 {
     EVP_PKEY *k = ed25519();
@@ -407,6 +438,7 @@ int main(void)
     PINT_sig_policy_default(&pol);
     test_roles();
     test_lifetime();
+    test_cred_lifetime();
     test_null_issuer();
     test_admin();
     test_canonical();

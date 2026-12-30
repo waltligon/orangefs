@@ -137,6 +137,13 @@
 int PINT_security_initialize(void);
 int PINT_security_finalize(void);
 
+#if defined(ENABLE_SECURITY_KEY) || defined(ENABLE_SECURITY_CERT)
+struct server_configuration_s;
+/* SIGHUP live reload of trust store, revocation, AdminIssuers and policy;
+ * see pint-security.c.  Never call from a signal handler. */
+int PINT_security_reload(struct server_configuration_s *newcfg);
+#endif
+
 #ifdef ENABLE_CERTCACHE
 int PINT_security_cache_ca_cert(void);
 #endif

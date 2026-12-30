@@ -39,6 +39,7 @@ int PINT_credcache_insert(const PVFS_credential *cred);
 int PINT_credcache_remove(seccache_entry_t *entry);
 /* drop every cached credential signed with kid; returns count */
 int PINT_credcache_purge_by_kid(const unsigned char *kid);
+int PINT_credcache_purge_all(void);
 
 #endif /* _CREDCACHE_H */
 #endif /* ENABLE_CREDCACHE */

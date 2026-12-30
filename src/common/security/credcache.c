@@ -392,4 +392,25 @@ int PINT_credcache_purge_by_kid(const unsigned char *kid)
     return PINT_seccache_purge(credcache, credcache_kid_match, (void *) kid);
 }
 
+static int credcache_match_all(void *arg, void *entry)
+{
+    seccache_entry_t *e = (seccache_entry_t *) entry;
+    (void) arg;
+    /* keep each chain's placeholder entry (no data) */
+    return (e == NULL || e->data == NULL);
+}
+
+/** PINT_credcache_purge_all
+ * Removes every entry (e.g. after the CA trust store changed).
+ * Returns the number of entries removed.
+ */
+int PINT_credcache_purge_all(void)
+{
+    if (credcache == NULL)
+    {
+        return 0;
+    }
+    return PINT_seccache_purge(credcache, credcache_match_all, NULL);
+}
+
 #endif /* ENABLE_CREDCACHE */

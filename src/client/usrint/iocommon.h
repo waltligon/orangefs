@@ -321,7 +321,7 @@ do {                                                            \
         if (IS_PVFS_NON_ERRNO_ERROR(-(rc)))                     \
         {                                                       \
             pvfs_errno = -rc;                                   \
-            errno = EIO;                                        \
+            errno = ((-(rc)) == PVFS_EENCBOUND) ? EXDEV : EIO; \
         }                                                       \
         else if (IS_PVFS_ERROR(-(rc)))                          \
         {                                                       \

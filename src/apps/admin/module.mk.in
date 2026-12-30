@@ -32,6 +32,11 @@ ADMINSRC += \
 	$(DIR)/pvfs2-drop-caches.c \
 	$(DIR)/pvfs2-get-uid.c
 
+# client-side encrypted objects (needs OpenSSL)
+ifneq (,@OPENSSL_LIB@)
+	ADMINSRC += $(DIR)/pvfs2-enc.c
+endif
+
 ifdef ENABLE_SECURITY_KEY
 	ADMINSRC += $(DIR)/pvfs2-gencred.c
 else ifdef ENABLE_SECURITY_CERT

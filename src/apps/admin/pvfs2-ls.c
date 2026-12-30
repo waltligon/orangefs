@@ -444,6 +444,9 @@ void print_entry_attr(
     }
 }
 
+/* set when a lookup, getattr or readdir fails; makes the exit status 1 */
+static int ls_failed = 0;
+
 void print_entry(
     char *entry_name,
     PVFS_handle handle,
@@ -471,7 +474,14 @@ void print_entry(
         return;
     }
 
-    if (attr_error == 0)
+    if (attr_error != 0)
+    {
+        fprintf(stderr, "Failed to get attributes on %s\n", entry_name);
+        PVFS_perror("Getattr failure", attr_error);
+        ls_failed = 1;
+        return;
+    }
+    else
     {
         if(!attr)
         {
@@ -486,6 +496,7 @@ void print_entry(
             if (ret < 0)
             {
                 PVFS_perror("PVFS_util_gen_credential_defaults", ret);
+                ls_failed = 1;
                 return;
             }
 
@@ -496,6 +507,7 @@ void print_entry(
                 fprintf(stderr,"Failed to get attributes on handle %llu,%d\n",
                     llu(handle),fs_id);
                 PVFS_perror("Getattr failure", ret);
+                ls_failed = 1;
                 return;
             }
             print_entry_attr(handle, entry_name,  &getattr_response.attr, opts, entry_buffer);
@@ -542,6 +554,7 @@ int do_list(
     if (ret < 0)
     {
         PVFS_perror("PVFS_util_gen_credential_defaults", ret);
+        ls_failed = 1;
         return -1;
     }
 
@@ -562,6 +575,7 @@ int do_list(
     if(ret < 0)
     {
         PVFS_perror("PVFS_sys_lookup", ret);
+        ls_failed = 1;
         return -1;
     }
 
@@ -627,6 +641,7 @@ int do_list(
         if(ret < 0)
         {
             PVFS_perror("PVFS_sys_readdir", ret);
+            ls_failed = 1;
             return -1;
         }
 
@@ -1223,7 +1238,11 @@ int main(int argc, char **argv)
 
         PINT_string_rm_extra_slashes_rts(user_opts->start[i], 1);
 
-        do_list(user_opts->start[i], pvfs_path[i], fs_id_array[i], user_opts, entry_buffer);
+        if (do_list(user_opts->start[i], pvfs_path[i], fs_id_array[i],
+                    user_opts, entry_buffer) != 0)
+        {
+            ls_failed = 1;
+        }
 
         if (user_opts->num_starts > 1)
         {
@@ -1235,7 +1254,8 @@ int main(int argc, char **argv)
     free(user_opts);
     free(entry_buffer);
 
-    return(ret);
+    /* like ls(1): 1 if any listed path or entry could not be read */
+    return(ls_failed ? 1 : ret);
 }
 
 /*
