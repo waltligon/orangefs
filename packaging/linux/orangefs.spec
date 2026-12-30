@@ -32,7 +32,7 @@ OrangeFS S3 gateway (orangefs-s3-gateway).
 %package server
 Summary:        OrangeFS server
 Requires:       %{name}-libs%{?_isa} = %{version}-%{release}
-Requires:       perl(Term::ReadLine), perl(Getopt::Long)
+Requires:       perl(Term::ReadLine), perl(Getopt::Long), perl(Math::BigInt), perl(FindBin)
 
 %description server
 The OrangeFS server daemon (pvfs2-server) and server administration tools.
