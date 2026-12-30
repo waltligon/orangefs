@@ -234,7 +234,10 @@ mod windows_pipe {
         // FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_EA |
         // FILE_WRITE_ATTRIBUTES, without FILE_CREATE_PIPE_INSTANCE, so a
         // user can talk to the agent but cannot serve a rogue instance.
-        let sddl = wide("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;IU)");
+        // OW (owner rights) lets the process that created the pipe add its
+        // own further instances; for the service that is SYSTEM or
+        // Administrators already, and it lets an unelevated test run serve.
+        let sddl = wide("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;0x0012019b;;;IU)");
         unsafe {
             let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
             if ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -401,22 +404,44 @@ mod windows_pipe {
 
     fn serve_conn(conn: Owned) {
         let pipe = conn.0;
+        // Count the connection against its caller before reading, so a
+        // caller that opens connections and stays silent holds at most
+        // MAX_PER_CALLER of them. Impersonation needs a read first, so the
+        // early key comes from the client process token; the authoritative
+        // identity is still the impersonated one below.
+        let early = match client_process_sid(pipe) {
+            Some(sid) => match InFlight::try_new(&sid) {
+                Some(slot) => Some(slot),
+                None => {
+                    reply(pipe, &error_response(-32002, "too many requests in progress for this caller"));
+                    return;
+                }
+            },
+            None => None,
+        };
         let request = match read_request(pipe) {
             Ok(r) if !r.is_empty() => r,
             _ => return,
         };
         let resp = match identify_pipe_caller(pipe) {
-            Ok(caller) => match InFlight::try_new(&caller.sid) {
-                Some(_slot) => {
+            Ok(caller) => {
+                let late = if early.is_none() { InFlight::try_new(&caller.sid) } else { None };
+                if early.is_some() || late.is_some() {
                     crate::caller::set_caller(caller);
                     let resp = handle_line(&request);
                     crate::caller::clear_caller();
                     resp
+                } else {
+                    error_response(-32002, "too many requests in progress for this caller")
                 }
-                None => error_response(-32002, "too many requests in progress for this caller"),
-            },
+            }
             Err(e) => error_response(-32001, &e.to_string()),
         };
+        reply(pipe, &resp);
+        drop(early);
+    }
+
+    fn reply(pipe: HANDLE, resp: &Value) {
         let text = resp.to_string() + "\n";
         if write_all(pipe, text.as_bytes()) {
             // Let the client read the reply before the instance is
@@ -431,6 +456,49 @@ mod windows_pipe {
             };
         }
         let _ = ERROR_BROKEN_PIPE;
+    }
+
+    /// User SID of the process at the other end of the pipe, from its
+    /// process token. Used only to count connections per caller.
+    fn client_process_sid(pipe: HANDLE) -> Option<String> {
+        use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+        use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+        use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        unsafe {
+            let mut pid = 0u32;
+            if GetNamedPipeClientProcessId(pipe, &mut pid) == 0 || pid == 0 {
+                return None;
+            }
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                return None;
+            }
+            let mut token = std::ptr::null_mut();
+            let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token);
+            CloseHandle(process);
+            if opened == 0 {
+                return None;
+            }
+            let mut needed = 0u32;
+            GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+            let mut buf = vec![0u8; needed as usize];
+            let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr() as *mut _, needed, &mut needed);
+            CloseHandle(token);
+            if ok == 0 {
+                return None;
+            }
+            let user = &*(buf.as_ptr() as *const TOKEN_USER);
+            let mut text: *mut u16 = std::ptr::null_mut();
+            if ConvertSidToStringSidW(user.User.Sid, &mut text) == 0 {
+                return None;
+            }
+            let sid = wide_to_string(text);
+            LocalFree(text as _);
+            Some(sid)
+        }
     }
 
     fn token_is_admin(token: HANDLE) -> bool {
