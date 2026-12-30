@@ -131,12 +131,24 @@ calls are not checked this way, because clients use AUTH_NULL for some
 protocol calls; those calls are covered only by the connection check.
 
 On Linux the owner is read from `/proc/net/tcp` and `/proc/net/tcp6`.
-On macOS, `sysctl net.inet.tcp.pcblist_n` only lists sockets owned by the
-calling process when the daemon is not root, so it cannot see `mount_nfs` or
-another local process. The daemon instead reads `netstat -anv -p tcp`, which
-names the process that owns each TCP connection, and maps that process id to
-a uid with `ps`. A process id of 0 is treated as root. If the owner cannot be
-determined, the connection is refused.
+If the owner cannot be determined, the connection is refused.
+
+On macOS an unprivileged daemon cannot use `sysctl
+net.inet.tcp.pcblist_n` or `netstat` to see another process's sockets:
+`pcblist_n` returns only header records, and `netstat -anv` prints nothing
+when it is started by this daemon. `lsof` does list established TCP sockets
+owned by the same user, including sockets of that user's other processes.
+The daemon matches the client socket by the peer port and its own local
+port and reads the owner from the `lsof` user column.
+
+The macOS NFS client runs in the kernel. Its loopback socket is owned by
+`kernel_task` and is not listed by `lsof`. If `lsof` runs successfully and
+does not show the client socket, the connection is treated as the kernel
+NFS client, which is treated as root. AUTH_SYS is then checked: the
+credential uid must be root or `allow_uid`. `mount_nfs` is started by the
+logged-in user with `noresvport`, and the kernel connection was observed
+with an unprivileged source port, so a reserved source port is not used
+as the test.
 
 Limits:
 
@@ -149,13 +161,18 @@ Limits:
 - `caller_check = no` turns the check off. Use that only for testing.
 - If the daemon is started as root and `allow_uid` is not set, only root is
   allowed.
-- On macOS the owner lookup depends on `netstat -anv` naming the process.
-  If a future macOS release hides other processes from `netstat`, or if the
-  kernel NFS client socket is not attributed to a process, the connection is
-  refused rather than allowed. A sandboxed parent that blocks `netstat`
-  output has the same effect.
-- AUTH_SYS is not authenticated. The connection owner check is what stops
-  another local user from presenting the allowed uid.
+- On macOS, `lsof` run by the daemon lists that user's sockets and does not
+  list root sockets or the kernel NFS socket. Sockets of other local users
+  were not visible either in the checks that could be run without root.
+  A connection whose client socket `lsof` does not show is therefore
+  treated as the kernel client. If another local user can open a userspace
+  connection that `lsof` also does not show, that connection is accepted at
+  the connection check, and AUTH_SYS can be forged by a userspace client.
+  The AUTH_SYS check still rejects a credential uid other than root or
+  `allow_uid`, but it cannot tell a forged credential from a real one.
+- AUTH_NULL calls are not checked by credential uid, because clients use
+  AUTH_NULL for some protocol calls. They are covered only by the
+  connection check.
 
 Test: `python3 macos-client/test/caller-check.py <ofs-mac-nfs>`.
 - LOOKUP `..` inside an OrangeFS export relies on parents learned while
