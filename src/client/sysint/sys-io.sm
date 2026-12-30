@@ -1921,7 +1921,8 @@ static PINT_sm_action io_analyze_results(struct PINT_smcb *smcb,
       not properly marked as flow errors either, so we check for them
       explicitly here (but not all -- fix it for real).
     */
-    if (((PVFS_ERROR_CLASS(-ret) == PVFS_ERROR_BMI) ||
+    if ((-ret) != PVFS_EENCBOUND &&
+        ((PVFS_ERROR_CLASS(-ret) == PVFS_ERROR_BMI) ||
          (PVFS_ERROR_CLASS(-ret) == PVFS_ERROR_FLOW) ||
          (ret == -ECONNRESET) || (ret == -PVFS_EPROTO)) &&
         (sm_p->u.io.retry_count < sm_p->msgarray_op.params.retry_limit))

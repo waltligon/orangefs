@@ -23,6 +23,13 @@ machine pvfs2_truncate_sm
     state prelude
     {
         jump pvfs2_prelude_sm;
+        success => enc_boundary;
+        default => final_response;
+    }
+
+    state enc_boundary
+    {
+        jump pvfs2_enc_boundary_sm;
         success => resize;
         default => final_response;
     }

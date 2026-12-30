@@ -221,6 +221,10 @@ static int del_eattr_comp_fn(
     /* only posted one msgpair */
     assert(i==0);
 
+    /* msgpairarray does not set op_status from resp_p->status before
+     * this completion function runs. */
+    sm_p->msgarray_op.msgarray[i].op_status = resp_p->status;
+
     /* no return value from del eattrib so just check status */
 
     if (sm_p->msgarray_op.msgarray[i].op_status != 0)

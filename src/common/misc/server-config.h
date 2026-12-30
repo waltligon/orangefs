@@ -234,6 +234,7 @@ typedef struct server_configuration_s
     char *trust_store;               /* TrustStore: KeyStore (key mode) or
                                       * CAFile (pki/cert mode) */
     char *crypto_profile;            /* CryptoProfile modern|strict|compat */
+    int enc_boundary_enforce;        /* EncBoundaryEnforce yes|no; default no */
     char *user_cert_dn;              /* dn that forms the root of the 
                                       * user certificate dn
                                       */

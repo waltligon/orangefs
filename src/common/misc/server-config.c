@@ -102,6 +102,7 @@ static DOTCONF_CB(get_handle_recycle_timeout_seconds);
 static DOTCONF_CB(get_flow_buffer_size_bytes);
 static DOTCONF_CB(get_flow_buffers_per_flow);
 static DOTCONF_CB(get_attr_cache_keywords_list);
+static DOTCONF_CB(get_enc_boundary_enforce);
 static DOTCONF_CB(get_attr_cache_size);
 static DOTCONF_CB(get_attr_cache_max_num_elems);
 static DOTCONF_CB(get_trove_sync_meta);
@@ -430,6 +431,9 @@ static const configoption_t options[] =
      * Trust store, revocation, AdminIssuers and the algorithm policy are
      * re-read when the server gets SIGHUP.
      */
+    {"EncBoundaryEnforce", ARG_STR, get_enc_boundary_enforce, NULL,
+        CTX_DEFAULTS, "no"},
+
     {"TrustStore", ARG_STR, get_crypto_agility_option, NULL,
         CTX_DEFAULTS|CTX_SERVER_OPTIONS|CTX_SECURITY, NULL},
     {"CryptoProfile", ARG_STR, get_crypto_agility_option, NULL,
@@ -3783,6 +3787,24 @@ static int resolve_trust_store(struct server_configuration_s *config_s)
     return 0;
 }
 #endif
+
+DOTCONF_CB(get_enc_boundary_enforce)
+{
+    struct server_configuration_s *config_s =
+        (struct server_configuration_s *)cmd->context;
+
+    if (cmd->data.str == NULL || strcasecmp(cmd->data.str, "no") == 0)
+    {
+        config_s->enc_boundary_enforce = 0;
+        return NULL;
+    }
+    if (strcasecmp(cmd->data.str, "yes") == 0)
+    {
+        config_s->enc_boundary_enforce = 1;
+        return NULL;
+    }
+    return "EncBoundaryEnforce must be yes or no\n";
+}
 
 DOTCONF_CB(get_crypto_agility_option)
 {
