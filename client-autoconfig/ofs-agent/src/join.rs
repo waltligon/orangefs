@@ -1,4 +1,4 @@
-use crate::config_out::{generate, write_managed};
+use crate::config_out::{generate_checked, write_managed};
 use crate::http::{self, ReqwestFetcher};
 use crate::keys::DeviceKey;
 use crate::policy::load_policy;
@@ -160,27 +160,38 @@ pub fn join(url: &str, mounts: &[String], headless: bool) -> Result<AgentState> 
         .get("certificate_chain")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow!("enroll response missing certificate"))?;
-    let username = enrolled["lease"]["username"]
-        .as_str()
-        .unwrap_or("unknown")
-        .to_string();
+    // The lease username names files the agent writes, so it must be a
+    // plain file name, not a path.
+    let username = safe_file_name(
+        enrolled["lease"]["username"].as_str().unwrap_or("unknown"),
+        "lease username",
+    )?;
     let uid = enrolled["lease"]["uid"].as_u64().unwrap_or(0) as u32;
     let kid = enrolled["kid"].as_str().unwrap_or("").to_string();
     let cert_exp = enrolled["cert_exp"].as_i64();
     let next_renew = enrolled["renew_after"].as_i64();
 
     let cert_dir = dir.join("certs").join(host_of(&verified.entity_id));
+    crate::protect::refuse_link(&dir.join("certs"))?;
+    crate::protect::refuse_link(&cert_dir)?;
     std::fs::create_dir_all(&cert_dir)?;
     let cert_path = cert_dir.join(format!("{username}.pem"));
-    std::fs::write(&cert_path, cert)?;
-    std::fs::write(dir.join("ca-bundle.pem"), &verified.ca_bundle_pem)?;
+    crate::config_out::write_atomic(&cert_path, cert.as_bytes())?;
+    crate::config_out::write_atomic(&dir.join("ca-bundle.pem"), &verified.ca_bundle_pem)?;
 
-    let user_cert_dir = cert_dir.join(local_user_name());
+    let user_cert_dir = cert_dir.join(local_user_name()?);
+    crate::protect::refuse_link(&user_cert_dir)?;
     std::fs::create_dir_all(&user_cert_dir)?;
-    std::fs::write(user_cert_dir.join("orangefs-cert.pem"), cert)?;
-    std::fs::copy(&key_path, user_cert_dir.join("orangefs-cert-key.pem"))?;
+    crate::config_out::write_atomic(&user_cert_dir.join("orangefs-cert.pem"), cert.as_bytes())?;
+    let key_file = user_cert_dir.join("orangefs-cert-key.pem");
+    crate::config_out::write_atomic(&key_file, &std::fs::read(&key_path)?)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600))?;
+    }
     let tab_path = dir.join(format!("managed-{}.tab", host_of(&verified.entity_id)));
-    let generated = generate(
+    let generated = generate_checked(
         &verified.profile,
         &verified.entity_id,
         &username,
@@ -189,7 +200,7 @@ pub fn join(url: &str, mounts: &[String], headless: bool) -> Result<AgentState> 
         &cert_path,
         &dir.join("ca-bundle.pem"),
         &tab_path,
-    );
+    )?;
     write_managed(&dir, &host_of(&verified.entity_id), &generated)?;
 
     let state = AgentState {
@@ -254,14 +265,19 @@ pub fn renew() -> Result<AgentState> {
     let cert = enrolled["certificate_chain"]
         .as_str()
         .ok_or_else(|| anyhow!("renew missing certificate"))?;
-    let username = state.username.clone().unwrap_or_else(|| "user".into());
+    let username = safe_file_name(
+        state.username.as_deref().unwrap_or("user"),
+        "lease username",
+    )?;
     let entity = state.entity_id.clone().unwrap_or_default();
     let cert_dir = dir.join("certs").join(host_of(&entity));
+    crate::protect::refuse_link(&cert_dir)?;
     std::fs::create_dir_all(&cert_dir)?;
-    let user_cert_dir = cert_dir.join(local_user_name());
+    let user_cert_dir = cert_dir.join(local_user_name()?);
+    crate::protect::refuse_link(&user_cert_dir)?;
     std::fs::create_dir_all(&user_cert_dir)?;
-    std::fs::write(user_cert_dir.join("orangefs-cert.pem"), cert)?;
-    std::fs::write(cert_dir.join(format!("{username}.pem")), cert)?;
+    crate::config_out::write_atomic(&user_cert_dir.join("orangefs-cert.pem"), cert.as_bytes())?;
+    crate::config_out::write_atomic(&cert_dir.join(format!("{username}.pem")), cert.as_bytes())?;
     state.cert_exp = enrolled["cert_exp"].as_i64();
     state.next_renew = enrolled["renew_after"].as_i64();
     state.kid = enrolled["kid"].as_str().map(|s| s.to_string());
@@ -405,9 +421,11 @@ fn sign_in(idp: &Idp, headless: bool) -> Result<Tokens> {
 }
 
 fn open_system_browser(url: &str) {
+    // Windows: pass the URL as one argument to explorer.exe. Through
+    // `cmd /C start`, an '&' in an IdP-supplied endpoint would run a command.
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn();
+        let _ = std::process::Command::new("explorer.exe").arg(url).spawn();
     }
     #[cfg(target_os = "macos")]
     {
@@ -501,13 +519,43 @@ fn exchange_at(token_endpoint: &str, access: &str, audience: &str) -> Result<Str
         .to_string())
 }
 
-fn host_of(entity: &str) -> String {
-    entity
+/// File-name form of an entity identifier. Anything other than ASCII
+/// letters, digits, '.', '-' and '_' becomes '_', so a backslash or ".."
+/// in an entity can not leave the state directory.
+pub fn host_of(entity: &str) -> String {
+    let raw = entity
         .trim_start_matches("https://")
         .trim_start_matches("http://")
-        .trim_end_matches('/')
-        .replace('/', "_")
-        .replace(':', "_")
+        .trim_end_matches('/');
+    let mut s: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if s.is_empty() || s.starts_with('.') {
+        s.insert(0, '_');
+    }
+    s.replace("..", "__")
+}
+
+/// Accept a name used as one path component, or fail.
+pub fn safe_file_name(name: &str, what: &str) -> Result<String> {
+    let ok = !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_');
+    if ok {
+        Ok(name.to_string())
+    } else {
+        Err(anyhow!("{what} '{name}' is not a safe file name"))
+    }
 }
 
 fn b64_random() -> String {
@@ -518,10 +566,24 @@ fn urlencoding(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
-fn local_user_name() -> String {
-    std::env::var("USERNAME")
+/// The caller's account name as the client expands %USERNAME%. Windows
+/// account names can contain spaces and dots but never path separators;
+/// refuse anything that could leave the certificate directory.
+fn local_user_name() -> Result<String> {
+    let name = std::env::var("USERNAME")
         .or_else(|_| std::env::var("USER"))
-        .unwrap_or_else(|_| "user".into())
+        .unwrap_or_else(|_| "user".into());
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.len() > 256
+        || name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '"' | '*' | '?' | '<' | '>' | '|'))
+    {
+        anyhow::bail!("account name is not usable as a directory name");
+    }
+    Ok(name)
 }
 
 fn pin_from_url(url: &str) -> Option<String> {

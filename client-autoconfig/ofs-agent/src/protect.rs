@@ -6,6 +6,33 @@
 use anyhow::{anyhow, Result};
 use std::path::Path;
 
+/// Refuse to act on a path that is a symbolic link, junction or other
+/// reparse point. The agent runs as SYSTEM or root and writes under a
+/// shared state directory; a planted link would redirect those writes.
+/// A path that does not exist yet is accepted.
+pub fn refuse_link(path: &Path) -> Result<()> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(anyhow!("refusing to use {}: it is a link", path.display()));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(anyhow!(
+                "refusing to use {}: it is a reparse point",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn protect_key_file(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {

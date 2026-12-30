@@ -186,12 +186,12 @@ cat > "$ORANGEFS_AGENT_STATE/policy.json" <<EOF
 EOF
 "$HERE/target/debug/orangefs-client" join "http://127.0.0.1:$ENROLL_PORT?pin=$PIN" --headless >"$ROOT/join.json"
 res "join issued a lease username" ok "$(grep -q '"username"' "$ROOT/join.json" && echo ok || echo no)"
-USER=$(python3 -c 'import json; print(json.load(open("'"$ROOT"'/join.json"))["username"])')
+LEASE_USER=$(python3 -c 'import json; print(json.load(open("'"$ROOT"'/join.json"))["username"])')
 KID=$(python3 -c 'import json; print(json.load(open("'"$ROOT"'/join.json"))["kid"])')
 UIDN=$(python3 -c 'import json; print(json.load(open("'"$ROOT"'/join.json"))["uid"])')
 CERT=$(find "$ROOT/agent/certs" -name "orangefs-cert.pem" | head -1)
 KEY=$ROOT/agent/device.key
-res "LDAP exported lease uid $UIDN" "$UIDN" "$(ldapsearch -x -LLL -H ldap://127.0.0.1:$LPORT -D cn=admin,dc=ofs,dc=test -w admin -b ou=people,dc=ofs,dc=test "(uid=$USER)" uidNumber | awk '/^uidNumber:/{print $2}')"
+res "LDAP exported lease uid $UIDN" "$UIDN" "$(ldapsearch -x -LLL -H ldap://127.0.0.1:$LPORT -D cn=admin,dc=ofs,dc=test -w admin -b ou=people,dc=ofs,dc=test "(uid=$LEASE_USER)" uidNumber | awk '/^uidNumber:/{print $2}')"
 res "kid map contains issued kid" ok "$(grep -q "$KID" "$ROOT/subject-kids.json" && echo ok || echo no)"
 
 # world-writable root so the leased uid can write
