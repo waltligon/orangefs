@@ -130,9 +130,13 @@ kernel NFS client is answered with an RPC authentication error. AUTH_NULL
 calls are not checked this way, because clients use AUTH_NULL for some
 protocol calls; those calls are covered only by the connection check.
 
-The owner is read from the kernel TCP PCB list: `sysctl
-net.inet.tcp.pcblist_n` on macOS and `/proc/net/tcp` plus `/proc/net/tcp6` on
-Linux. If the owner cannot be determined, the connection is refused.
+On Linux the owner is read from `/proc/net/tcp` and `/proc/net/tcp6`.
+On macOS, `sysctl net.inet.tcp.pcblist_n` only lists sockets owned by the
+calling process when the daemon is not root, so it cannot see `mount_nfs` or
+another local process. The daemon instead reads `netstat -anv -p tcp`, which
+names the process that owns each TCP connection, and maps that process id to
+a uid with `ps`. A process id of 0 is treated as root. If the owner cannot be
+determined, the connection is refused.
 
 Limits:
 
@@ -145,6 +149,13 @@ Limits:
 - `caller_check = no` turns the check off. Use that only for testing.
 - If the daemon is started as root and `allow_uid` is not set, only root is
   allowed.
+- On macOS the owner lookup depends on `netstat -anv` naming the process.
+  If a future macOS release hides other processes from `netstat`, or if the
+  kernel NFS client socket is not attributed to a process, the connection is
+  refused rather than allowed. A sandboxed parent that blocks `netstat`
+  output has the same effect.
+- AUTH_SYS is not authenticated. The connection owner check is what stops
+  another local user from presenting the allowed uid.
 
 Test: `python3 macos-client/test/caller-check.py <ofs-mac-nfs>`.
 - LOOKUP `..` inside an OrangeFS export relies on parents learned while

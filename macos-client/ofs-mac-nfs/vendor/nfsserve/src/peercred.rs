@@ -57,82 +57,72 @@ fn linux_peer_uid(local: SocketAddr, peer: SocketAddr) -> Option<u32> {
 }
 
 #[cfg(target_os = "macos")]
-extern "C" {
-    fn sysctlbyname(
-        name: *const std::ffi::c_char,
-        oldp: *mut std::ffi::c_void,
-        oldlenp: *mut usize,
-        newp: *mut std::ffi::c_void,
-        newlen: usize,
-    ) -> std::ffi::c_int;
+fn endpoint_port(s: &str) -> Option<u16> {
+    s.rsplit_once('.')?.1.parse().ok()
 }
 
 #[cfg(target_os = "macos")]
-fn macos_pcblist() -> Option<Vec<u8>> {
-    let name = std::ffi::CString::new("net.inet.tcp.pcblist_n").ok()?;
-    let mut len: usize = 0;
-    if unsafe {
-        sysctlbyname(
-            name.as_ptr(),
-            std::ptr::null_mut(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    } != 0
-    {
+fn pid_from_netstat_line(line: &str) -> Option<u32> {
+    // netstat -anv prints process:pid after the TCP state columns.
+    // The process name can contain spaces, so take the last colon-separated pid.
+    let marker = ":";
+    let mut found = None;
+    for (i, _) in line.match_indices(marker) {
+        let rest = &line[i + 1..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            continue;
+        }
+        let after = &rest[digits.len()..];
+        if after.is_empty() || after.starts_with(char::is_whitespace) {
+            if let Ok(pid) = digits.parse::<u32>() {
+                found = Some(pid);
+            }
+        }
+    }
+    found
+}
+
+#[cfg(target_os = "macos")]
+fn uid_of_pid(pid: u32) -> Option<u32> {
+    if pid == 0 {
+        return Some(0);
+    }
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-o", "uid=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    if !out.status.success() {
         return None;
     }
-    len += len / 8 + 4096;
-    let mut buf = vec![0u8; len];
-    if unsafe {
-        sysctlbyname(
-            name.as_ptr(),
-            buf.as_mut_ptr() as *mut std::ffi::c_void,
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    } != 0
-    {
-        return None;
-    }
-    buf.truncate(len);
-    Some(buf)
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
 #[cfg(target_os = "macos")]
 fn macos_peer_uid(local: SocketAddr, peer: SocketAddr) -> Option<u32> {
-    const XSO_SOCKET: u32 = 0x001;
-    const XSO_INPCB: u32 = 0x010;
-    let buf = macos_pcblist()?;
-    let rd32 = |o: usize| -> Option<u32> {
-        buf.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-    };
-    let rd16be = |o: usize| -> Option<u16> {
-        buf.get(o..o + 2).map(|b| u16::from_be_bytes(b.try_into().unwrap()))
-    };
-    let mut off = 0usize;
-    let mut cur: Option<bool> = None;
-    while off + 8 <= buf.len() {
-        let len = rd32(off)? as usize;
-        let kind = rd32(off + 4)?;
-        if len < 8 {
-            break;
+    // sysctl net.inet.tcp.pcblist_n only lists sockets of the calling
+    // process for an unprivileged user, so it cannot see mount_nfs or
+    // another process. netstat -anv reports the owning process of other
+    // users' sockets, including root, without requiring root.
+    let out = std::process::Command::new("/usr/sbin/netstat")
+        .args(["-anv", "-p", "tcp"])
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 6 || !f[0].starts_with("tcp") || f[5] != "ESTABLISHED" {
+            continue;
         }
-        if kind == XSO_INPCB {
-            // xinpcb_n: inp_fport at 16, inp_lport at 18 (network order).
-            let fport = rd16be(off + 16)?;
-            let lport = rd16be(off + 18)?;
-            cur = Some(lport == peer.port() && fport == local.port());
-        } else if kind == XSO_SOCKET {
-            if cur == Some(true) {
-                // xsocket_n: so_uid at 64.
-                return rd32(off + 64);
-            }
-            cur = None;
+        let Some(lp) = endpoint_port(f[3]) else { continue };
+        let Some(fp) = endpoint_port(f[4]) else { continue };
+        if lp == peer.port() && fp == local.port() {
+            let pid = pid_from_netstat_line(line)?;
+            return uid_of_pid(pid);
         }
-        off += (len + 7) & !7;
     }
     None
 }
