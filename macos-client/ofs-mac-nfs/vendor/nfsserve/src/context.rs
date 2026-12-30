@@ -11,6 +11,8 @@ pub struct RPCContext {
     pub local_port: u16,
     pub client_addr: String,
     pub auth: crate::rpc::auth_unix,
+    /// Owner uid of the client socket, when the OS reported it.
+    pub peer_uid: Option<u32>,
     pub vfs: Arc<dyn NFSFileSystem + Send + Sync>,
     pub mount_signal: Option<mpsc::Sender<bool>>,
     pub export_name: Arc<String>,

@@ -54,6 +54,11 @@ pub struct Config {
     pub io_threads: usize,
     /// File holding the per-install handle key (created on first start).
     pub handle_key: Option<PathBuf>,
+    /// Local uid allowed to use the loopback listener, besides root.
+    /// Default: the uid running the daemon.
+    pub allow_uid: u32,
+    /// Refuse loopback clients owned by other local users (default true).
+    pub caller_check: bool,
     pub exports: Vec<ExportCfg>,
 }
 
@@ -74,6 +79,8 @@ impl Default for Config {
             kek_file: None,
             io_threads: 1,
             handle_key: None,
+            allow_uid: unsafe { libc::getuid() },
+            caller_check: true,
             exports: Vec::new(),
         }
     }
@@ -146,6 +153,8 @@ pub fn parse(text: &str) -> Result<Config, String> {
             "kek_ring" => cfg.kek_ring = Some(PathBuf::from(v)),
             "kek_file" => cfg.kek_file = Some(PathBuf::from(v)),
             "handle_key" => cfg.handle_key = Some(PathBuf::from(v)),
+            "allow_uid" => cfg.allow_uid = v.parse().map_err(|_| format!("line {}: invalid allow_uid", lineno + 1))?,
+            "caller_check" => cfg.caller_check = parse_bool(&v)?,
             "io_threads" => cfg.io_threads = v.parse().map_err(|_| format!("line {}: invalid io_threads", lineno + 1))?,
             "security" => {
                 if !matches!(v.as_str(), "none" | "key" | "pki") {

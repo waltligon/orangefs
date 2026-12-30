@@ -31,6 +31,24 @@ async fn handle_rpc(
             auth.deserialize(&mut Cursor::new(&call.cred.body))?;
             context.auth = auth;
         }
+        if crate::caller::enabled() {
+            let peer_ok = crate::caller::connection_allowed(context.peer_uid);
+            let auth_ok = if let auth_flavor::AUTH_UNIX = call.cred.flavor {
+                crate::caller::uid_allowed(context.auth.uid())
+            } else {
+                true
+            };
+            if !peer_ok || !auth_ok {
+                warn!(
+                    "denying RPC from {} (peer uid {:?}, AUTH_SYS uid {})",
+                    context.client_addr,
+                    context.peer_uid,
+                    context.auth.uid()
+                );
+                crate::rpc::auth_denied_reply_message(xid).serialize(output)?;
+                return Ok(true);
+            }
+        }
         if call.rpcvers != 2 {
             warn!("Invalid RPC version {} != 2", call.rpcvers);
             rpc_vers_mismatch(xid).serialize(output)?;

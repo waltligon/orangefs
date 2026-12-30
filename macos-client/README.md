@@ -112,8 +112,40 @@ authenticated version in place. Encrypted files are limited to 256 MiB.
   created mode 0600 on first start). Keep the file: a new key makes existing
   handles stale. fileids are derived from the export and object, so they stay
   the same across restarts.
-- Remaining gaps: the loopback listener does not check the caller's uid, so on
-  a Mac with several local accounts every account acts as the bridge owner;
-  and there is no age-based sweep of orphaned `.ofs-enc-stg-*` stage objects.
+- Remaining gap: there is no age-based sweep of orphaned `.ofs-enc-stg-*`
+  stage objects.
+
+## Loopback caller check
+
+The listener accepts a connection only when the operating system reports
+that the client end of that loopback TCP connection is owned by root or by
+`allow_uid`. `allow_uid` defaults to the uid that runs the daemon, which for
+the installed LaunchAgent is the user who installed it. Root is allowed
+because the macOS NFS client runs in the kernel, so connections made by
+`mount_nfs` are owned by root.
+
+On each RPC call that carries AUTH_SYS credentials, the credential uid must
+also be root or `allow_uid`. A request from another local account through the
+kernel NFS client is answered with an RPC authentication error. AUTH_NULL
+calls are not checked this way, because clients use AUTH_NULL for some
+protocol calls; those calls are covered only by the connection check.
+
+The owner is read from the kernel TCP PCB list: `sysctl
+net.inet.tcp.pcblist_n` on macOS and `/proc/net/tcp` plus `/proc/net/tcp6` on
+Linux. If the owner cannot be determined, the connection is refused.
+
+Limits:
+
+- The check trusts the kernel's socket ownership and the AUTH_SYS uid that
+  the kernel NFS client sends. It is not a cryptographic authentication.
+- Root can act as any user, and a process running as root can open its own
+  connection. Root is already able to read the user's files.
+- Another local user who can run code as root, or who can change
+  `allow_uid` in the user's config, is outside this check.
+- `caller_check = no` turns the check off. Use that only for testing.
+- If the daemon is started as root and `allow_uid` is not set, only root is
+  allowed.
+
+Test: `python3 macos-client/test/caller-check.py <ofs-mac-nfs>`.
 - LOOKUP `..` inside an OrangeFS export relies on parents learned while
   walking the tree; an unknown parent resolves to the directory itself.
