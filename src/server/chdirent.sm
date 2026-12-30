@@ -58,8 +58,15 @@ machine pvfs2_chdirent_sm
     state read_directory_entry
     {
         run chdirent_read_directory_entry;
-        success => change_directory_entry;
+        success => enc_boundary;
         default => read_directory_entry_failure;
+    }
+
+    state enc_boundary
+    {
+        jump pvfs2_enc_boundary_sm;
+        success => change_directory_entry;
+        default => setup_resp;
     }
 
     state read_directory_entry_failure

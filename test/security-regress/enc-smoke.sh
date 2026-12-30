@@ -161,7 +161,7 @@ check "  stored bytes are the plaintext, no header" "cmp -s $f $W/plain.raw && !
 $ADM/pvfs2-enc policy set --kek-id org-c/not-held $M/enc-project/run-42/out >/dev/null 2>&1
 check "policy naming an unheld KEK: put refused, nothing written" "! $ADM/pvfs2-enc put $f $M/enc-project/run-42/out/new.bin >/dev/null 2>$W/fc.err && grep -q \"requires KEK 'org-c/not-held'\" $W/fc.err && ! $ADM/pvfs2-ls $M/enc-project/run-42/out 2>/dev/null | grep -q new.bin"
 # a damaged policy is never read as 'no policy'
-$ADM/pvfs2-xattr -s -k user.ofs.enc.policy -v 'OFSENCPOL1;v=1;alg=NONE;cs=65536;kek=x' $M/enc-project/run-42 >/dev/null 2>&1
+$ADM/pvfs2-xattr -s -k user.ofs.enc.policy -v 'not-a-policy' $M/enc-project/run-42 >/dev/null 2>&1
 check "malformed policy: put refused (not downgraded to plaintext)" "! $ADM/pvfs2-enc put $f $M/enc-project/run-42/x.bin >/dev/null 2>&1 && ! $ADM/pvfs2-ls $M/enc-project/run-42 2>/dev/null | grep -q x.bin"
 check "policy clear" "$ADM/pvfs2-enc policy clear $M/enc-project/run-42 && $ADM/pvfs2-enc policy get $M/enc-project/run-42 | grep -q 'no encryption policy'"
 

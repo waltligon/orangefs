@@ -409,6 +409,15 @@ static int get_policy(PVFS_object_ref dir, PINT_enc_policy *pol)
     {
         return r;
     }
+    while (rl > 0 && val[rl - 1] == '\0')
+    {
+        rl--;
+    }
+    if (rl == strlen("OFSENCPOL1;v=1;alg=NONE") &&
+        memcmp(val, "OFSENCPOL1;v=1;alg=NONE", rl) == 0)
+    {
+        return 1; /* explicit opt-out: treat as no encryption policy */
+    }
     r = PINT_enc_policy_decode(val, rl, pol);
     if (r)
     {
@@ -760,11 +769,35 @@ static int do_policy(const char *sub, const char *kekfile,
         fprintf(stderr, "pvfs2-enc: %s is not a directory\n", path);
         return 1;
     }
+    if (!strcmp(sub, "optout"))
+    {
+        if (set_xattr(ref, OFS_ENC_POLICY_XATTR, "OFSENCPOL1;v=1;alg=NONE"))
+        {
+            return 1;
+        }
+        printf("OFSENCPOL1;v=1;alg=NONE\n");
+        return 0;
+    }
     if (!strcmp(sub, "get"))
     {
         r = get_policy(ref, &pol);
         if (r == 1)
         {
+            /* distinguish a missing policy from an explicit opt-out */
+            char raw[128];
+            size_t raw_len = 0;
+            if (get_xattr(ref, OFS_ENC_POLICY_XATTR, raw, sizeof(raw),
+                          &raw_len) == 0)
+            {
+                while (raw_len > 0 && raw[raw_len - 1] == '\0')
+                    raw_len--;
+            }
+            if (raw_len == strlen("OFSENCPOL1;v=1;alg=NONE") &&
+                memcmp(raw, "OFSENCPOL1;v=1;alg=NONE", raw_len) == 0)
+            {
+                printf("OFSENCPOL1;v=1;alg=NONE\n");
+                return 0;
+            }
             printf("no encryption policy\n");
             return 0;
         }
@@ -1132,7 +1165,7 @@ int main(int argc, char **argv)
     else if (!strcmp(cmd, "policy"))
     {
         if (argc < 3 || (strcmp(argv[2], "set") && strcmp(argv[2], "get") &&
-                         strcmp(argv[2], "clear")))
+                         strcmp(argv[2], "clear") && strcmp(argv[2], "optout")))
         {
             usage();
             return 2;
@@ -1164,6 +1197,7 @@ int main(int argc, char **argv)
         usage();
         return 2;
     }
+    PVFS_sys_enc_set_aware(1);
     ret = PVFS_util_init_defaults();
     if (ret < 0)
     {

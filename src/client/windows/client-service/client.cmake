@@ -186,7 +186,8 @@ ofs_pvfs_lib(ofs_misc DEFINES HAVE_OPENSSL_1_1 __PVFS2_CLIENT__ SOURCES
     src/common/misc/digest.c src/common/misc/dist-dir-utils.c
     src/common/misc/extent-utils.c src/common/misc/md5.c
     src/common/misc/msgpairarray.c src/common/misc/pint-cached-config.c
-    src/common/misc/pint-eattr.c src/common/misc/pint-hint.c
+    src/common/misc/pint-eattr.c src/common/misc/pint-enc-boundary.c
+    src/common/misc/pint-hint.c
     src/common/misc/pint-perf-counter.c src/common/misc/pint-util.c
     src/common/misc/pvfs2-debug.c src/common/misc/pvfs2-win-util.c
     src/common/misc/realpath.c src/common/misc/server-config-mgr.c

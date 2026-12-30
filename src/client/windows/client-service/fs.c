@@ -80,6 +80,10 @@ static int fs_sys_init(char *error_msg, size_t error_msg_len)
         return ret;
     }
     fs_sys_initialized = 1;
+    /* The WinFsp backend handles OFSENC1 objects, so declare encryption
+       awareness for every request, including plain creates and renames
+       made before the encryption store is first used. */
+    PVFS_sys_enc_set_aware(1);
 
     return 0;
 }

@@ -265,6 +265,11 @@ int ofs_enc_store_init(const ofs_enc_store_ops *ops,
 
     if (load_kek == NULL)
         return -PVFS_EINVAL;
+    /* The store encrypts, decrypts and stages OFSENC1 objects itself, so
+       this client is encryption-aware.  Without the declaration an
+       enforcing server refuses its creates, lock files, staged rewrites
+       and ciphertext reads inside encrypted directories. */
+    PVFS_sys_enc_set_aware(1);
     if (ops != NULL && ops->now_ms && ops->sleep_ms &&
         ops->mutex_lock && ops->mutex_unlock)
         g_ops = *ops;
@@ -1196,6 +1201,13 @@ static int copy_meta(PVFS_object_ref src, PVFS_object_ref dst,
                 continue;
             if (strcmp(name, OFS_ENC_XATTR_NAME) == 0 ||
                 strcmp(name, "user.ofs.enc.bind") == 0)
+                continue;
+            /* Server-owned metadata (distribution, datafile handles, ...)
+               is set when the staged object is created and cannot be
+               rewritten by a client.  Since the client now reports the
+               server's set-xattr status, copying it would fail every
+               rewrite.  POSIX ACLs (system.posix_acl_*) are copied. */
+            if (strncmp(name, "system.pvfs2.", 13) == 0)
                 continue;
             gr = get_xattr(src, cred, name, val, sizeof(val), &vlen);
             if (gr == 1)

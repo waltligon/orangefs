@@ -25,6 +25,7 @@
 #endif
 
 #include "pvfs2.h"
+#include "pint-enc-boundary.h"
 #include "gossip.h"
 #include "job.h"
 #include "acache.h"
@@ -331,6 +332,8 @@ do {                                                                         \
     int list_size = 0, total_size = 0, ret;                                  \
                                                                              \
     log_operation_timing(vfs_request);                                       \
+    vfs_request->out_downcall.status =                                       \
+        PVFS_enc_boundary_kernel_status(vfs_request->out_downcall.status);   \
     buffer_list[0] = &vfs_request->out_downcall;                             \
     size_list[0] = sizeof(pvfs2_downcall_t);                                 \
     total_size = sizeof(pvfs2_downcall_t);                                   \
@@ -4554,6 +4557,11 @@ static PVFS_error write_downcall(vfs_request_t *vfs_request)
     int size_list[MAX_LIST_SIZE];
     int list_size = 0;
     int total_size = 0;
+
+    /* The upstream kernel error table has no EXDEV entry.  Map the
+     * encryption-boundary error to PVFS_EPERM, which that table knows. */
+    vfs_request->out_downcall.status =
+        PVFS_enc_boundary_kernel_status(vfs_request->out_downcall.status);
 
     /* set up the downcall */
     buffer_list[0] = &vfs_request->out_downcall;

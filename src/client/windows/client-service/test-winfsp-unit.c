@@ -333,6 +333,10 @@ static void test_errors(void)
           OFS_STATUS_NOT_A_DIRECTORY);
     CHECK(ofs_pvfs_error_to_ntstatus(-PVFS_EISDIR) ==
           OFS_STATUS_FILE_IS_A_DIRECTORY);
+    CHECK(ofs_pvfs_error_to_ntstatus(-PVFS_EENCBOUND) ==
+          OFS_STATUS_NOT_SAME_DEVICE);
+    CHECK(ofs_pvfs_error_to_ntstatus(PVFS_EENCBOUND) ==
+          OFS_STATUS_NOT_SAME_DEVICE);
     CHECK(ofs_pvfs_error_to_ntstatus(-PVFS_ENOSPC) == OFS_STATUS_DISK_FULL);
     CHECK(ofs_pvfs_error_to_ntstatus(-PVFS_EROFS) ==
           OFS_STATUS_MEDIA_WRITE_PROTECTED);
