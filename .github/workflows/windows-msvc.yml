@@ -136,8 +136,12 @@ jobs:
                %CS%\%%f.c /Fowinfsp-%%f.obj || exit /b 1
           )
           cl /nologo /c /W3 /WX /DWIN32 /D_CRT_SECURE_NO_WARNINGS /D_CRT_NONSTDC_NO_DEPRECATE ^
-             /I"%OSSL_INC%" /I%R%\include\windows /I%R%\src\common\misc /I%R%\include /I%R% ^
-             /I%R%\src\common\security /I%R%\src\client\enc ^
+             /I"%OSSL_INC%" /I%R%\include\windows ^
+             /I%R%\src\common\misc /I%R%\src\common\gen-locks /I%R%\src\io\bmi ^
+             /I%R%\src\io\trove /I%R%\src\common\gossip /I%R%\src\common\id-generator ^
+             /I%R%\src\common\windows /I%R%\src\common\quicklist /I%R%\src\common\quickhash ^
+             /I%R%\src\io\description /I%R%\src\proto /I%R%\src\io\dev /I%R%\src\io\job ^
+             /I%R%\src\common\security /I%R%\include /I%R% /I%R%\src\client\enc /I%R%\src\client\sysint ^
              %R%\src\client\enc\ofs-enc-store.c /Foofs-enc-store.obj || exit /b 1
 
       - name: Link-check WinFsp imports against winfsp-x64.lib
