@@ -1,0 +1,25 @@
+[package]
+name = "ofs-test-idp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Local test OpenID provider with PKCE and RFC 8693 token exchange"
+
+[[bin]]
+name = "ofs-test-idp"
+path = "src/main.rs"
+
+[dependencies]
+ofs-profile.workspace = true
+anyhow.workspace = true
+axum = "0.8"
+base64.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap = { version = "4", features = ["derive"] }
+url.workspace = true

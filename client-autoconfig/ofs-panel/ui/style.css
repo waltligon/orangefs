@@ -1,0 +1,10 @@
+body { font-family: sans-serif; margin: 0; background: #f6f3ee; color: #1d1a16; }
+header { background: #c45c26; color: white; padding: 12px 16px; }
+h1 { margin: 0; font-size: 20px; }
+nav { display: flex; gap: 8px; padding: 8px 16px; }
+button { padding: 6px 10px; }
+.view { padding: 16px; }
+.hidden { display: none; }
+.alert { color: #8a1c1c; font-weight: 600; }
+input { width: 70%; padding: 6px; }
+pre { background: white; padding: 8px; overflow: auto; }

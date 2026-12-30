@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>OrangeFS</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header>
+    <h1>OrangeFS</h1>
+    <p id="org">Not joined</p>
+  </header>
+  <nav>
+    <button data-view="join">Join</button>
+    <button data-view="mounts">Mounts</button>
+    <button data-view="status">Status</button>
+    <button data-view="logs">Logs</button>
+  </nav>
+  <section id="join" class="view">
+    <label>File system URL <input id="url" placeholder="https://fs.example" /></label>
+    <button id="preview">Preview</button>
+    <button id="confirm">Join and sign in</button>
+    <button id="leave">Leave</button>
+    <pre id="preview-out"></pre>
+  </section>
+  <section id="mounts" class="view hidden">
+    <ul id="mount-list"></ul>
+  </section>
+  <section id="status" class="view hidden">
+    <pre id="status-out"></pre>
+    <p id="expiry"></p>
+    <p id="alert" class="alert hidden"></p>
+    <button id="renew">Renew now</button>
+  </section>
+  <section id="logs" class="view hidden">
+    <button id="diag">Preview diagnostic bundle</button>
+    <pre id="diag-out"></pre>
+  </section>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,57 @@
+# Manual-only build and test for client auto-configuration.
+# Automatic triggers are disabled so this workflow runs only when started
+# by hand.
+name: client-autoconfig
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential autoconf automake libssl-dev libldap2-dev slapd ldap-utils flex bison perl libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build pki-mode OrangeFS
+        run: |
+          ./prepare
+          ./configure --prefix=/opt/ofs-pki --enable-security=pki --enable-shared
+          make -j$(nproc)
+          sudo make install
+      - name: Build and test client-autoconfig
+        run: |
+          cd client-autoconfig
+          cargo test --workspace --exclude ofs-panel
+          cargo build -p ofs-panel
+          tests/pki-revoke-live.sh /opt/ofs-pki 3434 3435
+          tests/e2e-linux.sh
+          tests/contract-clients.sh
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Unit tests and panel build
+        shell: pwsh
+        run: client-autoconfig/scripts/test-windows.ps1
+
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Unit tests and panel build
+        run: client-autoconfig/scripts/test-macos.sh
