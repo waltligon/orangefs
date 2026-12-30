@@ -6,6 +6,23 @@ use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey, LineEndin
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
+fn dpapi_path(path: &Path) -> std::path::PathBuf {
+    path.with_extension("key.dpapi")
+}
+
+fn read_key_pem(path: &Path) -> Result<String> {
+    #[cfg(windows)]
+    {
+        let blob = dpapi_path(path);
+        if blob.exists() {
+            let raw = crate::protect::dpapi_unprotect(&std::fs::read(&blob)?)?;
+            return String::from_utf8(raw).map_err(|_| anyhow!("device key is not UTF-8"));
+        }
+    }
+    let _ = dpapi_path;
+    Ok(std::fs::read_to_string(path)?)
+}
+
 pub struct DeviceKey {
     pub signing: SigningKey,
 }
@@ -18,7 +35,7 @@ impl DeviceKey {
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        let pem = std::fs::read_to_string(path)?;
+        let pem = read_key_pem(path)?;
         let secret = p256::SecretKey::from_pkcs8_pem(&pem)
             .map_err(|e| anyhow!("device key: {e}"))?;
         Ok(Self {
@@ -30,13 +47,40 @@ impl DeviceKey {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let pem = self
+        let pem = self.pem()?;
+        #[cfg(windows)]
+        {
+            // Windows keeps only the DPAPI-wrapped key (SYSTEM scope when
+            // the agent runs as a service), ACL-restricted to SYSTEM and
+            // Administrators. No plaintext copy of the device key is kept.
+            let blob = dpapi_path(path);
+            let wrapped = crate::protect::dpapi_protect(pem.as_bytes())?;
+            crate::config_out::write_atomic(&blob, &wrapped)?;
+            crate::protect::restrict_service_only(&blob)?;
+            if path.exists() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            crate::config_out::write_atomic(path, pem.as_bytes())?;
+            crate::protect::protect_key_file(path)?;
+        }
+        Ok(())
+    }
+
+    /// PKCS#8 PEM of the private key, for the client service's key file.
+    pub fn pem(&self) -> Result<String> {
+        Ok(self
             .signing
             .to_pkcs8_pem(LineEnding::LF)
-            .map_err(|e| anyhow!("pkcs8: {e}"))?;
-        std::fs::write(path, pem.as_bytes())?;
-        crate::protect::protect_key_file(path)?;
-        Ok(())
+            .map_err(|e| anyhow!("pkcs8: {e}"))?
+            .to_string())
+    }
+
+    /// True when a saved key exists at `path` (plaintext or wrapped).
+    pub fn exists(path: &Path) -> bool {
+        path.exists() || dpapi_path(path).exists()
     }
 
     pub fn jwk(&self) -> Jwk {

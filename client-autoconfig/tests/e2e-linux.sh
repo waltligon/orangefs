@@ -190,7 +190,8 @@ LEASE_USER=$(python3 -c 'import json; print(json.load(open("'"$ROOT"'/join.json"
 KID=$(python3 -c 'import json; print(json.load(open("'"$ROOT"'/join.json"))["kid"])')
 UIDN=$(python3 -c 'import json; print(json.load(open("'"$ROOT"'/join.json"))["uid"])')
 CERT=$(find "$ROOT/agent/certs" -name "orangefs-cert.pem" | head -1)
-KEY=$ROOT/agent/device.key
+# The agent keeps each user's device key in its private users/<id> directory.
+KEY=$(find "$ROOT/agent/users" -name device.key | head -1)
 res "LDAP exported lease uid $UIDN" "$UIDN" "$(ldapsearch -x -LLL -H ldap://127.0.0.1:$LPORT -D cn=admin,dc=ofs,dc=test -w admin -b ou=people,dc=ofs,dc=test "(uid=$LEASE_USER)" uidNumber | awk '/^uidNumber:/{print $2}')"
 res "kid map contains issued kid" ok "$(grep -q "$KID" "$ROOT/subject-kids.json" && echo ok || echo no)"
 
@@ -240,12 +241,25 @@ res "renew issued a certificate" ok "$(grep -q '"kid"' "$ROOT/renew.json" && ech
 CERT=$(find "$ROOT/agent/certs" -name "orangefs-cert.pem" | head -1)
 io ok "I/O after renew"
 
+# --- a second local user on the same computer ---
+MANAGED="$ROOT/agent/managed.d/127.0.0.1_$ENROLL_PORT.cfg"
+USER=e2e-second "$HERE/target/debug/orangefs-client" join "http://127.0.0.1:$ENROLL_PORT?pin=$PIN" --headless >"$ROOT/join2.json"
+res "second local user joins the same organization" ok "$(grep -q '"username"' "$ROOT/join2.json" && echo ok || echo no)"
+res "second user has a separate state directory" ok "$( [ -f "$ROOT/agent/users/e2e-second/state.json" ] && echo ok || echo no)"
+USER=e2e-second "$HERE/target/debug/orangefs-client" leave >/dev/null
+res "managed file kept while the first user is still joined" ok "$(grep -q '^mount ' "$MANAGED" 2>/dev/null && echo ok || echo no)"
+res "second user's state removed by its leave" ok "$( [ ! -f "$ROOT/agent/users/e2e-second/state.json" ] && echo ok || echo no)"
+
 # Revoke: write kid the way the sidecar does, SIGHUP, access stops.
 echo "$KID" >> "$RF"
 kill -HUP "$(cat "$ROOT/server.pid")"
 sleep 1
 io deny "access stops after kid revocation"
 res "revoked pvfs2-ls exits non-zero" nonzero "$(as_user "$ADM/pvfs2-ls" "$ROOT/mnt" >/dev/null 2>&1 && echo 0 || echo nonzero)"
+
+# The last joined user leaves: the managed file goes away.
+"$HERE/target/debug/orangefs-client" leave >/dev/null
+res "managed file removed when no user is joined" ok "$( [ ! -f "$MANAGED" ] && echo ok || echo no)"
 
 echo "e2e-linux: $PASS passed, $FAIL failed"
 echo "NOTE: identity provider is a local test IdP; no lab TrustEdge is available here."

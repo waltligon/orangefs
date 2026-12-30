@@ -19,12 +19,52 @@ enum Cmd {
     /// Register the Windows service. Requires Administrator.
     InstallService,
     Rpc,
+    /// Re-establish ownership and ACLs on the state directory and remove any
+    /// links in it. Run by the installer as SYSTEM.
+    HardenState,
+    /// Uninstall: leave for every joined user (revoking each device at its
+    /// enrollment server) and remove agent-generated state.
+    LeaveAll,
+    /// Write the Windows managed config the agent would generate for a profile.
+    EmitWindowsConfig {
+        profile: PathBuf,
+        out: PathBuf,
+    },
 }
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
     match Cli::parse().cmd {
         Cmd::Rpc => ofs_agent::rpc::serve_stdio(),
+        Cmd::HardenState => {
+            let removed = ofs_agent::protect::harden_state_tree(&ofs_agent::join::state_dir())?;
+            for r in removed {
+                println!("removed link {r}");
+            }
+            Ok(())
+        }
+        Cmd::LeaveAll => {
+            for r in ofs_agent::join::leave_all()? {
+                println!("left {r}");
+            }
+            Ok(())
+        }
+        Cmd::EmitWindowsConfig { profile, out } => {
+            let raw = std::fs::read(&profile)?;
+            let parsed: ofs_profile::schema::ClientProfile = serde_json::from_slice(&raw)?;
+            let generated = ofs_agent::config_out::generate(
+                &parsed,
+                "https://fs.example",
+                "user",
+                std::path::Path::new(r"C:\ProgramData\OrangeFS\certs\fs.example"),
+                std::path::Path::new(r"C:\ProgramData\OrangeFS\users\user\device.key"),
+                std::path::Path::new(r"C:\ProgramData\OrangeFS\certs\fs.example\user.pem"),
+                std::path::Path::new(r"C:\ProgramData\OrangeFS\ca-bundle.pem"),
+                std::path::Path::new(r"C:\ProgramData\OrangeFS\managed.tab"),
+            );
+            std::fs::write(out, generated.windows)?;
+            Ok(())
+        }
         Cmd::Service => {
             #[cfg(windows)]
             {
@@ -110,8 +150,15 @@ fn run_windows_service() -> windows_service::Result<()> {
         wait_hint: Duration::default(),
         process_id: None,
     })?;
+    // Take ownership of C:\ProgramData\OrangeFS and replace its DACL before
+    // serving any request; see protect::harden_state_root.
+    if let Err(e) = ofs_agent::protect::harden_state_tree(&ofs_agent::join::state_dir()) {
+        tracing::error!("state directory hardening failed: {e}");
+    }
     std::thread::spawn(|| {
-        let _ = ofs_agent::ipc::serve_pipe();
+        if let Err(e) = ofs_agent::ipc::serve_pipe() {
+            tracing::error!("agent pipe stopped: {e}");
+        }
     });
     let _ = rx.recv();
     status_handle.set_service_status(ServiceStatus {

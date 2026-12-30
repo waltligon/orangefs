@@ -1,6 +1,6 @@
 use anyhow::Result;
 use ofs_profile::schema::ClientProfile;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub struct GeneratedConfig {
     pub windows: String,
@@ -52,15 +52,15 @@ pub fn generate(
         "security-timeout {}\n",
         profile.security.credential_ttl_secs
     ));
-    // cert-dir-prefix is expanded for %USERNAME%, then the client appends
-    // \orangefs-cert.pem. key-file is the key path after the same expansion.
+    // The Windows client expands %USERNAME% and then loads cert-dir-prefix
+    // as the certificate file itself. key-file is the matching key path.
     let win_cert_dir = format!(
         "{}\\%USERNAME%",
         cert_dir.display().to_string().trim_end_matches(['\\', '/'])
     );
     windows.push_str(&format!(
         "cert-dir-prefix {}\n",
-        quote_win(&win_cert_dir)
+        quote_win(&format!("{win_cert_dir}\\orangefs-cert.pem"))
     ));
     windows.push_str(&format!(
         "key-file {}\n",
@@ -225,22 +225,27 @@ pub fn generate_checked(
     ))
 }
 
+/// Write the managed files. Each file is written to a temporary name and
+/// renamed into place, so the client never parses a half-written file.
+/// Returns true when the Windows managed file changed; callers restart the
+/// shared client service only then.
 pub fn write_managed(
     state_dir: &Path,
     entity_host: &str,
     generated: &GeneratedConfig,
-) -> Result<(PathBuf, PathBuf)> {
+) -> Result<bool> {
     crate::protect::refuse_link(state_dir)?;
     let win_dir = state_dir.join("managed.d");
     std::fs::create_dir_all(&win_dir)?;
     crate::protect::refuse_link(&win_dir)?;
     let win = win_dir.join(format!("{entity_host}.cfg"));
+    let changed = std::fs::read(&win).ok().as_deref() != Some(generated.windows.as_bytes());
     write_atomic(&win, generated.windows.as_bytes())?;
     let mac = state_dir.join(format!("managed-{entity_host}.conf"));
     write_atomic(&mac, generated.mac.as_bytes())?;
     let tab = state_dir.join(format!("managed-{entity_host}.tab"));
     write_atomic(&tab, generated.mac_tab.as_bytes())?;
-    Ok((win, mac))
+    Ok(changed)
 }
 
 /// Replace `path` without following a link planted at that name.

@@ -1,4 +1,6 @@
-use crate::join::{join, leave, load_state, preview_join, renew, save_state, state_dir};
+use crate::join::{
+    join, leave, load_state, preview_join, renew, rewrite_mounts, save_state, user_dir,
+};
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -14,7 +16,7 @@ pub fn handle(req: &Value) -> Value {
 }
 
 fn dispatch(method: &str, params: &Value) -> Result<Value> {
-    let dir = state_dir();
+    let dir = user_dir();
     match method {
         "profiles.list" => {
             let st = load_state(&dir);
@@ -51,10 +53,13 @@ fn dispatch(method: &str, params: &Value) -> Result<Value> {
                 })
                 .unwrap_or_default();
             let headless = params.get("headless").and_then(|v| v.as_bool()).unwrap_or(false);
-            let st = join(&url, &mounts, headless)?;
+            let mut st = join(&url, &mounts, headless)?;
+            // The refresh token stays with the agent.
+            st.refresh_token = None;
             Ok(serde_json::to_value(st)?)
         }
         "mounts.set" => {
+            let _guard = crate::join::state_lock();
             let mut st = load_state(&dir);
             if let Some(id) = params.get("id").and_then(|v| v.as_str()) {
                 let enabled = params.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
@@ -65,6 +70,7 @@ fn dispatch(method: &str, params: &Value) -> Result<Value> {
                     st.mounts.retain(|m| m != id);
                 }
                 save_state(&dir, &st)?;
+                rewrite_mounts(&st.mounts)?;
             }
             Ok(json!({"mounts": st.mounts}))
         }
@@ -81,6 +87,35 @@ fn dispatch(method: &str, params: &Value) -> Result<Value> {
                 "org": st.organization,
                 "kid": st.kid
             }))
+        }
+        "join.pending" => Ok(json!({ "url": crate::join::pending_auth_url() })),
+        "admin.users" => {
+            if !crate::caller::current_caller().admin {
+                anyhow::bail!("administrator rights are required");
+            }
+            let users: Vec<Value> = crate::join::list_joined()
+                .into_iter()
+                .map(|(id, st)| {
+                    json!({
+                        "user": id,
+                        "account": st.local_user,
+                        "org": st.organization,
+                        "entity_id": st.entity_id,
+                        "mounts": st.mounts,
+                        "cert_exp": st.cert_exp,
+                        "revoked": st.revoked
+                    })
+                })
+                .collect();
+            Ok(json!(users))
+        }
+        "admin.leave" => {
+            let user = params
+                .get("user")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing user"))?;
+            crate::join::admin_leave(user)?;
+            Ok(json!({"left": user}))
         }
         "events.subscribe" => Ok(json!({"subscribed": true})),
         "diag.export" => {

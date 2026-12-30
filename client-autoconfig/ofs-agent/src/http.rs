@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Result};
 
 pub fn get(url: &str) -> Result<Vec<u8>> {
-    let resp = reqwest::blocking::Client::builder()
+    let resp = builder()
         .danger_accept_invalid_certs(allow_insecure())
         .build()?
         .get(url)
@@ -13,7 +13,7 @@ pub fn get(url: &str) -> Result<Vec<u8>> {
 }
 
 pub fn post_form(url: &str, form: &[(&str, &str)]) -> Result<serde_json::Value> {
-    let resp = reqwest::blocking::Client::builder()
+    let resp = builder()
         .danger_accept_invalid_certs(allow_insecure())
         .build()?
         .post(url)
@@ -33,7 +33,7 @@ pub fn post_json(
     dpop: &str,
     body: &serde_json::Value,
 ) -> Result<serde_json::Value> {
-    let resp = reqwest::blocking::Client::builder()
+    let resp = builder()
         .danger_accept_invalid_certs(allow_insecure())
         .build()?
         .post(url)
@@ -47,6 +47,14 @@ pub fn post_json(
         return Err(anyhow!("POST {url} -> {status}: {text}"));
     }
     Ok(serde_json::from_str(&text)?)
+}
+
+/// Every agent request has a deadline, so an unresponsive server cannot
+/// hold a pipe worker, the state lock, or an uninstall forever.
+fn builder() -> reqwest::blocking::ClientBuilder {
+    reqwest::blocking::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
 }
 
 fn allow_insecure() -> bool {

@@ -100,7 +100,51 @@ Windows:
 - Service name `OrangeFSAgent`, installed with `ofs-agent install-service`
   and started by the Service Control Manager through `ofs-agent service`
 - Named pipe `\\.\pipe\orangefs-agent`
-- Pipe ACL: SYSTEM, Administrators, Interactive users
+- Pipe ACL: SYSTEM and Administrators full; Interactive users read/write
+  without FILE_CREATE_PIPE_INSTANCE. The agent creates the first instance
+  (FILE_FLAG_FIRST_PIPE_INSTANCE), keeps it for its lifetime, and rejects
+  remote clients. Clients connect at SECURITY_IDENTIFICATION level.
+- Caller identity comes from the pipe client's token (TokenUser SID).
+  Per-user state lives in `users\<SID>`, readable only by SYSTEM and
+  Administrators.
+- Multiple users: `managed.d\<entity-host>.cfg` is shared. It holds the
+  union of the mounts every joined user selected. A user's leave or mount
+  change never removes another user's mounts, and a user cannot join a
+  different organization while another user on the computer is joined to
+  one. The client service restarts only when the managed file changes;
+  otherwise the agent signals the credential-reload event.
+- ACLs are set by SID with a protected DACL (SetNamedSecurityInfoW), not
+  icacls names. Links and junctions in agent-written paths are refused.
+- Each pipe connection is served on its own thread (up to 16 instances).
+  A caller has 10 s to send its request line; at most 2 requests per SID
+  run at once. Malformed requests get a JSON-RPC error and never stop the
+  agent. HTTP calls to IdPs and enrollment servers time out (10 s connect,
+  30 s total); an interactive sign-in waits at most 5 minutes.
+- Interactive sign-in: the agent (LocalSystem, session 0) cannot show a
+  browser. `join.confirm` waits for the callback while the panel polls
+  `join.pending` and opens the returned URL with explorer.exe. The URL
+  (which carries the OIDC state) is stored only in the caller's private
+  directory. The loopback callback answers 400 to requests whose state does
+  not match and keeps waiting.
+- Administrators: `admin.users` lists joined users and `admin.leave
+  {"user": "<id>"}` leaves for one of them (device revoked at the
+  enrollment server, that user's mounts dropped). The caller must be an
+  elevated member of Administrators (Unix: root).
+- Device key: Windows stores only a DPAPI blob (`device.key.dpapi`,
+  SYSTEM scope when the agent runs as the service) ACL'd to SYSTEM and
+  Administrators, and unwraps it at load. DPAPI keeps the key from being
+  usable if the file is copied to another computer; it does not protect it
+  from an administrator or SYSTEM on this computer. The client service's
+  copy (`certs\<host>\<user>\orangefs-cert-key.pem`) stays plaintext PEM
+  because the C client loads PEM; its protection is the SYSTEM and
+  Administrators ACL.
+- `ofs-agent harden-state` (installer, and at service start) removes links
+  and junctions anywhere in the state tree and replaces planted ACEs.
+  `ofs-agent leave-all` (uninstall) leaves for every joined user and
+  removes agent-generated files; `orangefs.cfg` and `policy.json` stay.
+- Profile fields written into client configuration are rejected if they
+  contain control characters or quotes; token fields must not contain
+  whitespace.
 - Policy from `HKLM\Software\Policies\OrangeFS\Client`
 - Device key: file ACL restricted to SYSTEM and Administrators, plus a
   DPAPI blob
@@ -133,3 +177,17 @@ client-autoconfig/scripts/lab-up.sh /tmp/ofs-lab
 
 prints a join URL for later Windows and Mac integration tests. The lab
 uses a local test IdP, not TrustEdge.
+
+## Per-mount changes without a restart (not implemented)
+
+Today any change to `managed.d` restarts the shared client service, which
+briefly drops every user's mounts. A small change in the client would avoid
+that: the service keeps a table of mounts keyed by drive letter or
+directory, and the agent signals a second named event
+(`Global\OrangeFSClientReloadMounts`, same SYSTEM/Administrators DACL as
+the credential event). On that event the service re-reads only the mount
+lines from `orangefs.cfg` plus `managed.d`, computes the difference, and
+calls the existing per-mount start/stop paths (FspFileSystemSetMountPoint /
+FspFileSystemRemoveMountPoint) for added and removed entries. Global
+keywords (user-mode, security-mode, cert-dir-prefix, key-file) still need a
+restart, so the agent would restart only when those lines change.

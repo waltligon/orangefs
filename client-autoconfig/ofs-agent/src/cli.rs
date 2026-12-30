@@ -46,7 +46,7 @@ fn main() -> Result<()> {
             println!("left");
         }
         Some(Cmd::Status) => {
-            let st = ofs_agent::join::load_state(&ofs_agent::join::state_dir());
+            let st = ofs_agent::join::load_state(&ofs_agent::join::user_dir());
             println!("{}", serde_json::to_string_pretty(&st)?);
         }
         Some(Cmd::Renew) => {

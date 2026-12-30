@@ -1,5 +1,4 @@
-use ofs_agent::config_out::{generate, generate_checked, write_managed, GeneratedConfig};
-use ofs_agent::join::{host_of, safe_file_name};
+use ofs_agent::config_out::generate;
 use ofs_profile::schema::ClientProfile;
 use std::path::Path;
 
@@ -25,7 +24,11 @@ fn windows_config_matches_security_branch_keywords() {
     assert!(g.windows.contains("security-mode=certificate"));
     assert!(!g.windows.contains("security-mode=cert\n"));
     assert!(g.windows.contains("%USERNAME%"));
+    assert!(g.windows.contains("orangefs-cert.pem"));
     assert!(g.windows.contains("orangefs-cert-key.pem"));
+    assert!(g.windows.contains(
+        r"cert-dir-prefix C:\ProgramData\OrangeFS\certs\fs.org-b.example\%USERNAME%\orangefs-cert.pem"
+    ));
     assert!(g.windows.contains("ca-file"));
     assert!(!g.windows.contains("BEGIN PRIVATE KEY"));
 }
@@ -43,7 +46,7 @@ fn windows_quotes_paths_that_contain_spaces() {
         Path::new(r"C:\Program Files\OrangeFS\ca-bundle.pem"),
         Path::new(r"C:\Program Files\OrangeFS\managed.tab"),
     );
-    assert!(g.windows.contains("cert-dir-prefix \"C:\\Program Files\\OrangeFS\\certs\\org\\%USERNAME%\""));
+    assert!(g.windows.contains("cert-dir-prefix \"C:\\Program Files\\OrangeFS\\certs\\org\\%USERNAME%\\orangefs-cert.pem\""));
     assert!(g.windows.contains("ca-file \"C:\\Program Files\\OrangeFS\\ca-bundle.pem\""));
 }
 
@@ -68,6 +71,9 @@ fn mac_config_uses_accepted_keys_and_a_tabfile_endpoint() {
     assert!(g.mac_tab.contains("tcp://meta1.fs.org-b.example:3334/scratch"));
     assert!(g.mac.contains("\"/Library/Application Support/OrangeFS/device.key\""));
 }
+
+use ofs_agent::config_out::{generate_checked, write_managed, GeneratedConfig};
+use ofs_agent::join::{host_of, safe_file_name};
 
 fn profile_with(edit: impl FnOnce(&mut serde_json::Value)) -> ClientProfile {
     let mut v: serde_json::Value =
@@ -135,7 +141,7 @@ fn managed_write_refuses_a_planted_link() {
     let g = checked(&profile_with(|_| {})).unwrap();
     assert!(write_managed(&base, "fs.org-b.example", &g).is_err());
     std::fs::remove_file(base.join("managed.d")).unwrap();
-    write_managed(&base, "fs.org-b.example", &g).unwrap();
-    assert!(base.join("managed.d/fs.org-b.example.cfg").is_file());
+    assert!(write_managed(&base, "fs.org-b.example", &g).unwrap());
+    assert!(!write_managed(&base, "fs.org-b.example", &g).unwrap(), "unchanged write must not ask for a restart");
     let _ = std::fs::remove_dir_all(&base);
 }
