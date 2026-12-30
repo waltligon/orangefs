@@ -1,0 +1,6 @@
+usr/sbin/ofs-keyd
+usr/sbin/pvfs2-keydb
+usr/bin/ofs-key-cli
+etc/orangefs/keyd/keyd.toml.sample
+etc/orangefs/keyd/identity.map.sample
+etc/orangefs/keyd/policy.txt.sample

@@ -1,0 +1,15 @@
+#!/bin/sh
+set -e
+if [ "$1" = "configure" ]; then
+    if ! getent group ofs-keyd >/dev/null; then
+        addgroup --system ofs-keyd
+    fi
+    if ! getent passwd ofs-keyd >/dev/null; then
+        adduser --system --ingroup ofs-keyd --home /var/lib/ofs-keyd \
+            --no-create-home --shell /usr/sbin/nologin \
+            --gecos "OrangeFS key service" ofs-keyd
+    fi
+    chown ofs-keyd:ofs-keyd /var/lib/ofs-keyd
+    chmod 0750 /var/lib/ofs-keyd
+fi
+#DEBHELPER#

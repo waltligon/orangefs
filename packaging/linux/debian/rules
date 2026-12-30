@@ -1,0 +1,55 @@
+#!/usr/bin/make -f
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all
+LIBDIR = /usr/lib/$(DEB_HOST_MULTIARCH)
+
+%:
+	dh $@
+
+override_dh_auto_configure:
+	./prepare
+	./configure --prefix=/usr --sysconfdir=/etc --libdir=$(LIBDIR) --mandir=/usr/share/man \
+	    --disable-karma --enable-shared --with-db-backend=lmdb --enable-security=key
+
+override_dh_auto_build:
+	$(MAKE) -j$$(nproc)
+	$(MAKE) -C key-service/keydb OFS=$(CURDIR) BACKEND=lmdb
+	if [ -x /prebuilt/ofs-keyd ]; then \
+	    mkdir -p key-service/target/release && cp /prebuilt/ofs-keyd /prebuilt/ofs-key-cli key-service/target/release/; \
+	else \
+	    cd key-service && cargo build --release --locked -p ofs-keyd -p ofs-key-cli; \
+	fi
+	if [ -x /prebuilt/ofs-s3-gw ]; then \
+	    mkdir -p s3-gateway/target/release && cp /prebuilt/ofs-s3-gw s3-gateway/target/release/; \
+	else \
+	    cd s3-gateway && OFS_PREFIX=$(CURDIR) cargo build --release --locked && cd ..; \
+	fi
+
+override_dh_auto_install:
+	$(MAKE) install DESTDIR=$(CURDIR)/debian/tmp
+	rm -rf $(CURDIR)/debian/tmp/usr/etc
+	install -D -m 755 key-service/target/release/ofs-keyd $(CURDIR)/debian/tmp/usr/sbin/ofs-keyd
+	install -D -m 755 key-service/target/release/ofs-key-cli $(CURDIR)/debian/tmp/usr/bin/ofs-key-cli
+	install -D -m 755 key-service/keydb/pvfs2-keydb $(CURDIR)/debian/tmp/usr/sbin/pvfs2-keydb
+	install -D -m 644 packaging/linux/keyd.toml.sample $(CURDIR)/debian/tmp/etc/orangefs/keyd/keyd.toml.sample
+	install -m 644 packaging/linux/identity.map.sample $(CURDIR)/debian/tmp/etc/orangefs/keyd/identity.map.sample
+	install -m 644 packaging/linux/policy.txt.sample $(CURDIR)/debian/tmp/etc/orangefs/keyd/policy.txt.sample
+	install -d $(CURDIR)/debian/tmp/usr/share/orangefs/kernel-module-src
+	cp -a src/kernel/linux-2.6/. $(CURDIR)/debian/tmp/usr/share/orangefs/kernel-module-src/
+	install -D -m 755 s3-gateway/target/release/ofs-s3-gw $(CURDIR)/debian/tmp/usr/sbin/ofs-s3-gw
+	python3 packaging/linux/remove-rpath.py $(CURDIR)/debian/tmp/usr/sbin/ofs-s3-gw
+	install -D -m 644 packaging/linux/s3-gateway.toml.sample $(CURDIR)/debian/tmp/etc/orangefs/s3-gateway/gateway.toml.sample
+	install -D -m 644 s3-gateway/README.md $(CURDIR)/debian/tmp/usr/share/doc/orangefs-s3-gateway/README.md
+	install -m 755 src/apps/kernel/linux/mount_pvfs2.sh $(CURDIR)/debian/tmp/usr/sbin/mount.pvfs2
+	install -m 755 src/apps/kernel/linux/umount_pvfs2.sh $(CURDIR)/debian/tmp/usr/sbin/umount.pvfs2
+
+override_dh_auto_clean:
+	-[ -f Makefile ] && $(MAKE) distclean || true
+	-$(MAKE) -C key-service/keydb clean
+	rm -rf key-service/target s3-gateway/target
+
+override_dh_installsystemd:
+	dh_installsystemd --no-enable --no-start --name=ofs-keyd
+	dh_installsystemd --no-enable --no-start --name=ofs-s3-gw
+
+override_dh_dwz:
+	# skip dwz

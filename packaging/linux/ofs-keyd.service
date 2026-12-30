@@ -1,0 +1,26 @@
+[Unit]
+Description=OrangeFS key service (ofs-keyd)
+Documentation=file:///usr/share/doc/orangefs-keyd/key-service-design.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ofs-keyd
+Group=ofs-keyd
+ExecStart=/usr/sbin/ofs-keyd --config /etc/orangefs/keyd/keyd.toml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=2
+StateDirectory=ofs-keyd
+StateDirectoryMode=0750
+LogsDirectory=ofs-keyd
+LogsDirectoryMode=0750
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/ofs-keyd /var/log/ofs-keyd
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,15 @@
+#!/bin/sh
+set -e
+if [ "$1" = "configure" ]; then
+    if ! getent group ofs-s3-gw >/dev/null; then
+        addgroup --system ofs-s3-gw
+    fi
+    if ! getent passwd ofs-s3-gw >/dev/null; then
+        adduser --system --ingroup ofs-s3-gw --home /var/lib/ofs-s3-gw \
+            --no-create-home --shell /usr/sbin/nologin \
+            --gecos "OrangeFS S3 gateway" ofs-s3-gw
+    fi
+    chown ofs-s3-gw:ofs-s3-gw /var/lib/ofs-s3-gw
+    chmod 0750 /var/lib/ofs-s3-gw
+fi
+#DEBHELPER#

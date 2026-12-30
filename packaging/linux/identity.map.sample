@@ -1,0 +1,5 @@
+# Sample identity map for ofs-keyd: one entry per line
+#   <certificate CN> <uid> <gid>[,<gid>...]
+# Replace these example entries with the identities of your organization.
+# client-a 1001 2001
+# admin-a 1000 2000

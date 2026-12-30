@@ -1,0 +1,3 @@
+usr/sbin/ofs-s3-gw
+etc/orangefs/s3-gateway/gateway.toml.sample
+usr/share/doc/orangefs-s3-gateway/README.md

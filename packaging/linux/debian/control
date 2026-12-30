@@ -1,0 +1,70 @@
+Source: orangefs
+Section: net
+Priority: optional
+Maintainer: OrangeFS packaging <packaging@orangefs.invalid>
+Build-Depends: debhelper-compat (= 13), gcc, make, bison, flex, perl, pkg-config, libssl-dev, libattr1-dev, zlib1g-dev, liblmdb-dev
+Standards-Version: 4.6.2
+Homepage: https://www.orangefs.org/
+Rules-Requires-Root: no
+
+Package: orangefs
+Architecture: all
+Depends: orangefs-server (= ${binary:Version}), orangefs-client (= ${binary:Version}), ${misc:Depends}
+Recommends: orangefs-keyd (= ${binary:Version}), orangefs-s3-gateway (= ${binary:Version})
+Description: OrangeFS parallel file system (metapackage)
+ OrangeFS is a parallel file system for Linux. This metapackage installs the
+ OrangeFS server and client packages and recommends the OrangeFS key service
+ (orangefs-keyd), which manages keys for client-side encryption, and the
+ OrangeFS S3 gateway (orangefs-s3-gateway).
+
+Package: orangefs-server
+Architecture: any
+Depends: orangefs-libs (= ${binary:Version}), perl, ${shlibs:Depends}, ${misc:Depends}
+Description: OrangeFS server
+ The OrangeFS server daemon (pvfs2-server) and server administration tools.
+
+Package: orangefs-client
+Architecture: any
+Depends: orangefs-libs (= ${binary:Version}), ${shlibs:Depends}, ${misc:Depends}
+Description: OrangeFS client and administration tools
+ The OrangeFS userspace client (pvfs2-client and pvfs2-client-core) for the
+ kernel client, the mount helpers, and the OrangeFS administration tools
+ (pvfs2-ls, pvfs2-mkdir, pvfs2-enc and others). The kernel client itself is
+ the orangefs module shipped with the Linux kernel; the legacy module source
+ from this tree is included under /usr/share/orangefs/kernel-module-src for
+ reference.
+
+Package: orangefs-libs
+Architecture: any
+Multi-Arch: same
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Description: OrangeFS client libraries
+ Shared client libraries for OrangeFS (libpvfs2 and liborangefs).
+
+Package: orangefs-devel
+Architecture: any
+Multi-Arch: same
+Section: libdevel
+Depends: orangefs-libs (= ${binary:Version}), ${misc:Depends}
+Description: Development files for OrangeFS clients
+ Header files and unversioned library symlinks for building applications
+ against the OrangeFS client libraries.
+
+Package: orangefs-keyd
+Architecture: any
+Depends: adduser, ${shlibs:Depends}, ${misc:Depends}
+Description: OrangeFS key service for client-side encryption
+ ofs-keyd, the OrangeFS key service that wraps and unwraps data encryption
+ keys for OFSENC1 client-side encryption, and the ofs-key-cli administration
+ tool. The systemd unit is installed disabled; configure
+ /etc/orangefs/keyd/keyd.toml and the service certificates before enabling it.
+
+Package: orangefs-s3-gateway
+Architecture: any
+Depends: orangefs-libs (= ${binary:Version}), adduser, ${shlibs:Depends}, ${misc:Depends}
+Description: OrangeFS S3 gateway
+ ofs-s3-gw, the OrangeFS S3/HTTP gateway, which serves objects stored as
+ normal files in an OrangeFS file system with federated, short-lived
+ credentials. The systemd unit is installed disabled; configure
+ /etc/orangefs/s3-gateway/gateway.toml, /etc/pvfs2tab and the gateway key
+ files before enabling it.

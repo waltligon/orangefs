@@ -1,0 +1,4 @@
+usr/include/*.h
+usr/lib/*/libpvfs2.so
+usr/lib/*/liborangefs.so
+usr/bin/pvfs2-config

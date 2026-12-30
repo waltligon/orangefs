@@ -1,0 +1,48 @@
+# Sample configuration for the OrangeFS key service (ofs-keyd).
+# Copy to /etc/orangefs/keyd/keyd.toml and edit. This file holds no secrets:
+# certificates, private keys and the root key are separate files that you
+# create and protect yourself (private keys and the root key mode 0600,
+# owned by the ofs-keyd user).
+#
+# The service is installed disabled. After configuring it, initialize a new
+# store once with:
+#   sudo -u ofs-keyd ofs-keyd --config /etc/orangefs/keyd/keyd.toml --bootstrap
+# and then enable and start the service:
+#   systemctl enable --now ofs-keyd
+
+# Client port. Keep key-service ports in your site's assigned range.
+listen = "0.0.0.0:3763"
+
+# Server certificate and key presented to clients (TLS).
+cert = "/etc/orangefs/keyd/server.pem"
+key = "/etc/orangefs/keyd/server.key"
+# CA that signs client certificates.
+client_ca = "/etc/orangefs/keyd/ca.pem"
+
+# DEV-ONLY: file holding the 32-byte root key. Production deployments
+# should use an HSM/TPM unseal backend.
+root_key_file = "/etc/orangefs/keyd/root.key"
+
+# Identity map (certificate CN to uid and groups) and access policy.
+identity_map = "/etc/orangefs/keyd/identity.map"
+policy_file = "/etc/orangefs/keyd/policy.txt"
+
+audit_log = "/var/log/ofs-keyd/audit.log"
+
+# Rollback anchor. Keep it on different storage from the key store.
+rollback_anchor = "/var/lib/ofs-keyd/store.anchor"
+
+# Single-node deployment.
+quorum = 1
+replica_id = 0
+
+[storage]
+kind = "standalone"
+path = "/var/lib/ofs-keyd/store"
+
+# To store keys in OrangeFS itself instead, run pvfs2-keydb as the
+# ofs-keyd user and use:
+# [storage]
+# kind = "trove"
+# socket = "/run/ofs-keyd/keydb.sock"
+# fs_id = 0

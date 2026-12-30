@@ -1,0 +1,6 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: OrangeFS
+
+Files: *
+License: LGPL-2.1+
+ See /usr/share/common-licenses/LGPL-2.1

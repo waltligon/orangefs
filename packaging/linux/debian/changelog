@@ -1,0 +1,5 @@
+orangefs (2.11.0~rc1-1) unstable; urgency=medium
+
+  * OrangeFS 2.11.0 release candidate 1 packages.
+
+ -- OrangeFS packaging <packaging@orangefs.invalid>  Tue, 29 Dec 2026 20:00:00 -0800

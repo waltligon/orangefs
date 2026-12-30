@@ -1,0 +1,25 @@
+[Unit]
+Description=OrangeFS S3 gateway (ofs-s3-gw)
+Documentation=file:///usr/share/doc/orangefs-s3-gateway/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ofs-s3-gw
+Group=ofs-s3-gw
+Environment=PVFS2TAB_FILE=/etc/pvfs2tab
+Environment=RUST_LOG=info
+ExecStart=/usr/sbin/ofs-s3-gw --config /etc/orangefs/s3-gateway/gateway.toml
+Restart=on-failure
+RestartSec=2
+StateDirectory=ofs-s3-gw
+StateDirectoryMode=0750
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/ofs-s3-gw
+
+[Install]
+WantedBy=multi-user.target

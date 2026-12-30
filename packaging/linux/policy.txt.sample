@@ -1,0 +1,3 @@
+# Sample policy file for ofs-keyd: one entry per line
+#   <fs id> <kek name> readers=<gid>[,<gid>] writers=<gid>[,<gid>]
+# 7 org/data readers=2002 writers=2001

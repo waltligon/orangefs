@@ -1,0 +1,46 @@
+# Sample configuration for the OrangeFS S3 gateway (ofs-s3-gw).
+# Copy to /etc/orangefs/s3-gateway/gateway.toml and edit. This file holds no
+# secrets: the STS master key, TLS keys, issuer keys and encryption keys are
+# separate files that you create and protect yourself (mode 0600, owned by
+# the ofs-s3-gw user).
+#
+# The gateway finds the file system through the pvfs2tab file named by
+# PVFS2TAB_FILE (the systemd unit sets /etc/pvfs2tab).
+#
+# The service is installed disabled. After configuring it and creating the
+# key files, enable and start it:
+#   systemctl enable --now ofs-s3-gw
+
+listen = "127.0.0.1:3770"
+region = "us-east-1"
+
+# Native HTTPS (omit for plain HTTP on a trusted local network only).
+# [tls]
+# cert_file = "/etc/orangefs/s3-gateway/tls.pem"
+# key_file = "/etc/orangefs/s3-gateway/tls.key"
+
+[orangefs]
+# Directory inside the file system that holds the buckets.
+root = "/s3"
+# Host client key used to sign per-user OrangeFS credentials (key security).
+client_key = "/etc/orangefs/s3-gateway/clientkey.pem"
+# issuer_host = "gw-node-1"      # keystore alias "C:<issuer_host>" (default: hostname)
+credential_ttl_secs = 3600
+blocking_threads = 8
+io_chunk_bytes = 4194304
+
+[sts]
+master_key_file = "/etc/orangefs/s3-gateway/master.key"   # >= 32 random bytes, hex
+jwt_issuer = "https://trust.example.org"
+jwt_audience = "ofs-s3-gateway"
+jwt_public_key = "/etc/orangefs/s3-gateway/issuer.pub.pem"
+jwt_algorithms = ["EdDSA"]
+revoked_subjects_file = "/var/lib/ofs-s3-gw/revoked-subjects"
+default_session_secs = 3600
+max_session_secs = 3600
+
+# Federated subject to OrangeFS identity (uid/gid 0 are refused).
+# [[identity]]
+# subject = "agent-a@org-one.example"
+# uid = 2001
+# gid = 2001
