@@ -20,4 +20,6 @@ pub mod fs_util;
 
 pub mod tcp;
 mod transaction_tracker;
+mod peercred;
+pub mod caller;
 pub mod vfs;

@@ -511,3 +511,17 @@ pub fn make_success_reply(xid: u32) -> rpc_msg {
         body: rpc_body::REPLY(reply),
     }
 }
+
+impl auth_unix {
+    pub fn uid(&self) -> u32 {
+        self.uid
+    }
+}
+
+pub fn auth_denied_reply_message(xid: u32) -> rpc_msg {
+    let reply = reply_body::MSG_DENIED(rejected_reply::AUTH_ERROR(auth_stat::AUTH_REJECTEDCRED));
+    rpc_msg {
+        xid,
+        body: rpc_body::REPLY(reply),
+    }
+}

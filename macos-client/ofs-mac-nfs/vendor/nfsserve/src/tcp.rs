@@ -203,7 +203,20 @@ impl<T: NFSFileSystem + Send + Sync + 'static> NFSTcp for NFSTcpListener<T> {
                 drop(socket);
                 continue;
             }
+            let peer_uid = crate::peercred::peer_uid(
+                socket.local_addr().unwrap_or(peer),
+                peer,
+            );
+            if !crate::caller::connection_allowed(peer_uid) {
+                tracing::warn!(
+                    "rejecting loopback NFS client {} owned by uid {:?}",
+                    peer, peer_uid
+                );
+                drop(socket);
+                continue;
+            }
             let context = RPCContext {
+                peer_uid,
                 local_port: self.port,
                 client_addr: socket.peer_addr().unwrap().to_string(),
                 auth: crate::rpc::auth_unix::default(),

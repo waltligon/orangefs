@@ -102,6 +102,12 @@ async fn main() {
         }
     };
     let names = fs.export_names();
+    if cfg.caller_check {
+        nfsserve::caller::set_allowed_uid(cfg.allow_uid);
+        tracing::info!("loopback caller check: allowing uid {} and root", cfg.allow_uid);
+    } else {
+        tracing::warn!("loopback caller check disabled");
+    }
     let listener = match ofs_mac_nfs::bind(cfg.listen, fs).await {
         Ok(l) => l,
         Err(e) => {
