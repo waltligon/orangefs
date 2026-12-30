@@ -116,6 +116,13 @@ machine pvfs2_unstuff_sm
     state get_capability_cleanup
     {
         run get_capability_cleanup;
+        success => enc_boundary;
+        default => final_response;
+    }
+
+    state enc_boundary
+    {
+        jump pvfs2_enc_boundary_sm;
         default => final_response;
     }
  

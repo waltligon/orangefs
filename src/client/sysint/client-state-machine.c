@@ -528,6 +528,13 @@ PVFS_error PINT_client_state_machine_post(
                            sizeof(pvfs_sys_op),
                            &pvfs_sys_op);
 
+    if (PVFS_sys_enc_get_aware())
+    {
+        uint32_t aware = 1;
+        PVFS_hint_add(&sm_p->hints, PVFS_HINT_ENC_AWARE_NAME,
+                      sizeof(aware), &aware);
+    }
+
     PINT_EVENT_START(PINT_client_sys_event_id,
                      pint_client_pid,
                      NULL,

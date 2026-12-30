@@ -28,8 +28,15 @@ machine pvfs2_small_io_sm
     state prelude
     {
 	jump pvfs2_prelude_sm;
-	success => start_job;
+	success => enc_boundary;
 	default => send_response;
+    }
+
+    state enc_boundary
+    {
+        jump pvfs2_enc_boundary_sm;
+        success => start_job;
+        default => send_response;
     }
 
     state start_job 

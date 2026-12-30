@@ -336,7 +336,8 @@ static void *aiocommon_progress(void *ptr)
             /* map the PVFS sysint error to a POSIX errno */
             if (IS_PVFS_NON_ERRNO_ERROR(-(err_code_array[i])))
             {
-               aiocb_array[i]->a_cb->__error_code = EIO;
+               aiocb_array[i]->a_cb->__error_code =
+                   ((-(err_code_array[i])) == PVFS_EENCBOUND) ? EXDEV : EIO;
             }
 
             else if (IS_PVFS_ERROR(-(err_code_array[i])))
