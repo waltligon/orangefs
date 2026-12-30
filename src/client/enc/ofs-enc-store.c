@@ -992,7 +992,8 @@ static void sweep_orphans(PVFS_fs_id fs_id, const char *fs_path,
     for (;;)
     {
         PVFS_sysresp_readdir resp;
-        int i, ret;
+        uint32_t i;
+        int ret;
 
         memset(&resp, 0, sizeof(resp));
         ret = PVFS_sys_readdir(pref, token, 64, cred, &resp, NULL);
