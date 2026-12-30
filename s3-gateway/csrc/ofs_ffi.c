@@ -61,6 +61,9 @@ typedef struct ofs_dirent {
 static int to_errno(int ret)
 {
     if (ret >= 0) return ret;
+    /* A server encryption-boundary refusal is the POSIX EXDEV case.  The
+       generic mapping would otherwise turn it into an unrelated errno. */
+    if (-ret == PVFS_EENCBOUND) return -EXDEV;
     int e = PVFS_get_errno_mapping(-ret);
     if (e <= 0 || e > 4095) e = EIO;
     return -e;
@@ -95,6 +98,10 @@ int ofs_init(int32_t *fs_id_out)
 {
     int ret = PVFS_util_init_defaults();
     if (ret < 0) return to_errno(ret);
+    /* The gateway encrypts and decrypts OFSENC1 objects itself, so it is
+       an encryption-aware client.  Without this, an enforcing server
+       refuses its creates and ciphertext reads in encrypted directories. */
+    PVFS_sys_enc_set_aware(1);
     ret = PVFS_util_get_default_fsid(fs_id_out);
     return to_errno(ret);
 }

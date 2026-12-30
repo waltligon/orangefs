@@ -84,6 +84,7 @@ fn berr(e: BError) -> S3Error {
         BError::InvalidPart(m) => s3_error!(InvalidPart, "{}", m),
         BError::InvalidPartOrder => s3_error!(InvalidPartOrder),
         BError::Conflict(m) => s3_error!(InvalidRequest, "{}", m),
+        BError::Boundary(m) => s3_error!(InvalidRequest, "{}", m),
         BError::Io(e) => s3_error!(InternalError, "OrangeFS error: {}", e),
         BError::Internal(m) => s3_error!(InternalError, "{}", m),
     }

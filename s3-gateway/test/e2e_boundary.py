@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Encryption-boundary regression checks for ofs-s3-gw.
+
+Env: GW_URL, OFS_BIN, OFS_MNT, WORK, BOUNDARY=on|off.
+OFS_BIN must contain encryption-aware pvfs2-xattr and pvfs2-cp when the
+server enforces boundaries.  Run by a local live script; not wired into CI.
+"""
+import os
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import e2e_s3 as t
+import e2e_hardening as hz
+
+BIN = os.environ["OFS_BIN"]
+MNT = os.environ["OFS_MNT"]
+WORK = os.environ["WORK"]
+ON = os.environ.get("BOUNDARY", "on") == "on"
+B = "bnd-bucket"
+POL = "OFSENCPOL1;v=1;alg=A256GCM;cs=65536;kek=kek-a"
+NONE = "OFSENCPOL1;v=1;alg=NONE"
+
+
+def ofs(*args, check_rc=True):
+    p = subprocess.run([os.path.join(BIN, args[0])] + list(args[1:]), capture_output=True, text=True)
+    if check_rc and p.returncode != 0:
+        raise RuntimeError(f"{args}: rc={p.returncode} {p.stderr}")
+    return p
+
+
+def raw(path):
+    out = os.path.join(WORK, "bnd-raw.bin")
+    if os.path.exists(out):
+        os.remove(out)
+    ofs("pvfs2-cp", MNT + path, out)
+    with open(out, "rb") as f:
+        return f.read()
+
+
+def xget(key, path):
+    r = ofs("pvfs2-xattr", "-t", "-k", key, MNT + path, check_rc=False)
+    return r.stdout + r.stderr
+
+
+def names(path):
+    return ofs("pvfs2-ls", MNT + path, check_rc=False).stdout.split()
+
+
+def hidden_left(path):
+    return [n for n in names(path) if n.startswith(".ofs-s3-")]
+
+
+def main():
+    h = hz.s3(hz.assume(hz.make_jwt(kid="k2")))
+    h.create_bucket(Bucket=B)
+    h.put_object(Bucket=B, Key="secure/", Body=b"")
+    h.put_object(Bucket=B, Key="secure/open/", Body=b"")
+    ofs("pvfs2-xattr", "-s", "-k", "user.ofs.enc.policy", "-v", POL, f"{MNT}/s3/{B}/secure")
+    ofs("pvfs2-xattr", "-s", "-k", "user.ofs.enc.policy", "-v", NONE, f"{MNT}/s3/{B}/secure/open")
+
+    data = os.urandom(200_000)
+    r = h.put_object(Bucket=B, Key="secure/a.bin", Body=data)
+    got = h.get_object(Bucket=B, Key="secure/a.bin")["Body"].read()
+    stored = raw(f"/s3/{B}/secure/a.bin")
+    hdr = xget("user.ofs.enc.hdr", f"/s3/{B}/secure/a.bin")
+    t.check("B1 PUT into an encrypted prefix from plaintext bucket staging returns the plaintext",
+            got == data and r.get("ServerSideEncryption") == "AES256", str(r.get("ServerSideEncryption")))
+    t.check("B2 stored bytes are ciphertext under the directory KEK",
+            stored != data and data[:64] not in stored and "kek=kek-a" in hdr, hdr[:180])
+
+    data2 = os.urandom(180_000)
+    h.put_object(Bucket=B, Key="secure/a.bin", Body=data2)
+    t.check("B3 overwrite of an encrypted object returns the new plaintext",
+            h.get_object(Bucket=B, Key="secure/a.bin")["Body"].read() == data2)
+
+    big = os.urandom(6 << 20)
+    up = h.create_multipart_upload(Bucket=B, Key="secure/deep/new/m.bin")["UploadId"]
+    parts = []
+    step = 5 << 20
+    for i, off in enumerate(range(0, len(big), step), start=1):
+        p = h.upload_part(Bucket=B, Key="secure/deep/new/m.bin", UploadId=up, PartNumber=i, Body=big[off:off + step])
+        parts.append({"PartNumber": i, "ETag": p["ETag"]})
+    h.complete_multipart_upload(Bucket=B, Key="secure/deep/new/m.bin", UploadId=up, MultipartUpload={"Parts": parts})
+    got = h.get_object(Bucket=B, Key="secure/deep/new/m.bin")["Body"].read()
+    stored = raw(f"/s3/{B}/secure/deep/new/m.bin")
+    inh = xget("user.ofs.enc.policy", f"/s3/{B}/secure/deep/new")
+    t.check("B4 multipart complete into a new nested encrypted prefix returns the plaintext",
+            got == big and stored != big and big[:64] not in stored, inh[:160])
+
+    plain = os.urandom(120_000)
+    r = h.put_object(Bucket=B, Key="secure/open/p.bin", Body=plain)
+    stored = raw(f"/s3/{B}/secure/open/p.bin")
+    t.check("B5 opt-out directory under an encrypted directory stores plaintext",
+            stored == plain and r.get("ServerSideEncryption") != "AES256"
+            and h.get_object(Bucket=B, Key="secure/open/p.bin")["Body"].read() == plain,
+            str(r.get("ServerSideEncryption")))
+
+    child = xget("user.ofs.enc.policy", f"/s3/{B}/secure/open")
+    t.check("B6 opt-out marker is present on the nested directory", "alg=NONE" in child, child[:160])
+
+    root = os.urandom(50_000)
+    h.put_object(Bucket=B, Key="root.bin", Body=root)
+    t.check("B7 plaintext bucket root object is unchanged",
+            raw(f"/s3/{B}/root.bin") == root and h.get_object(Bucket=B, Key="root.bin")["Body"].read() == root)
+
+    listed = [o["Key"] for o in h.list_objects_v2(Bucket=B).get("Contents", [])]
+    t.check("B8 listings do not expose hidden staging names",
+            not any(".ofs-s3-" in k for k in listed), str(listed))
+    leftovers = hidden_left(f"/s3/{B}/secure") + hidden_left(f"/s3/{B}/secure/deep/new") + hidden_left(f"/s3/{B}")
+    leftovers = [n for n in leftovers if n != ".ofs-s3-multipart"]
+    staged_files = []
+    for d in (f"/s3/{B}/secure", f"/s3/{B}/secure/deep/new"):
+        for n in hidden_left(d):
+            staged_files += [n + "/" + x for x in names(f"{d}/{n}")]
+    t.check("B9 no staged object left behind in destination staging directories",
+            staged_files == [], str(staged_files))
+
+    # CopyObject, if the gateway implements it, must not cross the boundary
+    # by renaming a plaintext object into the encrypted prefix.
+    try:
+        h.copy_object(Bucket=B, Key="secure/copied.bin", CopySource=f"{B}/root.bin")
+        copied = h.get_object(Bucket=B, Key="secure/copied.bin")["Body"].read()
+        t.check("B10 CopyObject into the encrypted prefix returns the source plaintext", copied == root)
+    except Exception as e:
+        code = getattr(e, "response", {}).get("Error", {}).get("Code", type(e).__name__)
+        t.check("B10 CopyObject into the encrypted prefix is unsupported or succeeds", code in ("NotImplemented", "InvalidRequest"), str(code))
+
+    npass = sum(1 for _, ok in t.results if ok)
+    print(f"RESULT {npass}/{len(t.results)} passed (boundary {os.environ.get('BOUNDARY', 'on')})")
+    return 0 if npass == len(t.results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

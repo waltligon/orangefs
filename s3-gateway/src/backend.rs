@@ -14,6 +14,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
+/// A directory policy xattr: an encryption policy or the explicit opt-out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DirPol {
+    Enc(enc::DirPolicy),
+    OptOut,
+}
+
 /// Per-bucket staging root for in-flight PUTs and multipart uploads
 /// (one private u<uid> subdirectory per identity).
 pub const STAGING: &str = ".ofs-s3-multipart";
@@ -39,6 +46,8 @@ pub enum BError {
     InvalidPart(String),
     InvalidPartOrder,
     Conflict(String),
+    /// The server refused an operation across an encryption boundary.
+    Boundary(String),
     Io(Errno),
     Internal(String),
 }
@@ -46,6 +55,7 @@ pub type BResult<T> = Result<T, BError>;
 
 fn map_errno(e: Errno) -> BError {
     match e.0 {
+        libc::EXDEV => BError::Boundary("operation crosses an encryption policy boundary".into()),
         libc::EACCES | libc::EPERM => BError::AccessDenied(e.to_string()),
         libc::ENOENT | libc::ENOTDIR => BError::NoSuchKey,
         _ => BError::Io(e),
@@ -306,12 +316,15 @@ impl Inner {
         Ok(Some(cur))
     }
 
-    /// Directory encryption policy of one directory (fail closed if invalid).
-    fn dir_policy(&self, c: &Cred, h: u64) -> BResult<Option<enc::DirPolicy>> {
+    /// Encryption policy of one directory (fail closed if invalid).
+    /// Ok(None): no policy xattr.  Ok(Some(DirPol::OptOut)): explicit
+    /// OFSENCPOL1;v=1;alg=NONE, which stops inheritance from ancestors.
+    fn dir_policy(&self, c: &Cred, h: u64) -> BResult<Option<DirPol>> {
         match ffi::getxattr(c, self.fs, h, X_ENC_POLICY).map_err(map_errno)? {
             None => Ok(None),
+            Some(v) if enc::is_opt_out(&v) => Ok(Some(DirPol::OptOut)),
             Some(v) => enc::parse_dir_policy(&v)
-                .map(Some)
+                .map(|p| Some(DirPol::Enc(p)))
                 .map_err(|e| BError::AccessDenied(format!("invalid {X_ENC_POLICY} on a directory: {e}"))),
         }
     }
@@ -361,24 +374,47 @@ impl Inner {
         Ok(found)
     }
 
-    /// Nearest-ancestor policy and stripe for an object key (bucket dir included).
+    /// Effective policy and nearest stripe for an object key (bucket dir included).
+    ///
+    /// The policy is the nearest ancestor policy, except that an explicit
+    /// opt-out (alg=NONE) makes the directory and everything below it
+    /// plaintext.  When the immediate parent directory carries any policy
+    /// xattr, that value alone decides: an enforcing server stamps every new
+    /// directory with its parent's policy, including the opt-out marker, so
+    /// a stamped parent is authoritative.  An unstamped parent (created
+    /// while enforcement was off) keeps the older nearest-ancestor walk.
     fn policy_for(&self, c: &Cred, bucket: &str, key: &str) -> BResult<enc::EncTarget> {
         let b = self.bucket(c, bucket)?;
         let (segs, _) = key_segments(key)?;
-        let mut t = enc::EncTarget { policy: self.dir_policy(c, b)?, stripe: self.dir_stripe(c, b) };
+        let mut chain: Vec<Option<DirPol>> = vec![self.dir_policy(c, b)?];
+        let mut t = enc::EncTarget { policy: None, stripe: self.dir_stripe(c, b) };
         let mut cur = b;
         for s in &segs[..segs.len().saturating_sub(1)] {
             match self.child(c, cur, s)? {
                 Some((h, st)) if st.kind == T_DIR => {
                     cur = h;
-                    if let Some(p) = self.dir_policy(c, h)? {
-                        t.policy = Some(p);
-                    }
+                    chain.push(self.dir_policy(c, h)?);
                     if let Some(s) = self.dir_stripe(c, h) {
                         t.stripe = Some(s);
                     }
                 }
                 _ => break,
+            }
+        }
+        let decide = |p: &Option<DirPol>| -> Option<enc::DirPolicy> {
+            match p {
+                Some(DirPol::Enc(p)) => Some(p.clone()),
+                _ => None,
+            }
+        };
+        let immediate = chain.last().cloned().flatten();
+        if immediate.is_some() {
+            t.policy = decide(&immediate);
+        } else {
+            for p in &chain {
+                if p.is_some() {
+                    t.policy = decide(p);
+                }
             }
         }
         Ok(t)
@@ -473,6 +509,86 @@ impl Inner {
             }
             Err(e) => Err(map_errno(e)),
         }
+    }
+
+
+    /// Boundary key of a directory: its own policy xattr.  An enforcing
+    /// server stamps every new directory with its parent's policy, so a
+    /// directory's own xattr is what the server compares on rename.  A
+    /// missing xattr and the opt-out marker are both plaintext.
+    fn boundary_key(&self, c: &Cred, h: u64) -> BResult<String> {
+        Ok(match self.dir_policy(c, h)? {
+            Some(DirPol::Enc(p)) => p.kek,
+            _ => "none".to_string(),
+        })
+    }
+
+    /// Destination parent of bucket/key and the boundary key that parent
+    /// will have.  Missing prefix directories are not created; a directory
+    /// created later inherits the nearest existing ancestor's policy.
+    fn dest_boundary(&self, c: &Cred, b: u64, key: &str) -> BResult<(Option<u64>, String)> {
+        let (segs, _) = key_segments(key)?;
+        let dirs = &segs[..segs.len().saturating_sub(1)];
+        let mut cur = b;
+        let mut key_now = self.boundary_key(c, b)?;
+        for s in dirs {
+            match self.child(c, cur, s)? {
+                Some((h, st)) if st.kind == T_DIR => {
+                    cur = h;
+                    key_now = self.boundary_key(c, h)?;
+                }
+                Some((_, st)) if st.kind == T_SYMLINK => {
+                    return Err(BError::SymlinkRejected(format!("path segment {s:?} is a symbolic link")))
+                }
+                _ => return Ok((None, key_now)),
+            }
+        }
+        Ok((Some(cur), key_now))
+    }
+
+    /// Private hidden directory inside the destination parent, used to
+    /// stage an object whose bucket staging directory is in a different
+    /// encryption boundary.  The object is created here, so its bind is
+    /// the destination policy and the final rename stays inside that
+    /// boundary.  Mode 0700 keeps the in-progress bytes private, as the
+    /// bucket staging directory does.
+    fn dest_stage_dir(&self, c: &Cred, parent: u64) -> BResult<u64> {
+        let name = format!("{RESERVED_PREFIX}stage-u{}", c.uid);
+        match self.child(c, parent, &name)? {
+            Some((h, st)) if st.kind == T_DIR => return Ok(h),
+            Some(_) => return Err(BError::Conflict(format!("{name:?} exists and is not a directory"))),
+            None => {}
+        }
+        let h = match ffi::mkdir(c, self.fs, parent, &name, 0o700) {
+            Ok(h) => h,
+            Err(Errno(libc::EEXIST)) => match self.child(c, parent, &name)? {
+                Some((h, st)) if st.kind == T_DIR => return Ok(h),
+                _ => return Err(BError::Conflict(format!("{name:?} raced with a non-directory"))),
+            },
+            Err(e) => return Err(map_errno(e)),
+        };
+        self.inherit_policy(c, parent, h)?;
+        Ok(h)
+    }
+
+    /// Where a new staged object for bucket/key should be created.
+    /// Normally the bucket staging directory.  When that directory's
+    /// boundary differs from the destination directory's boundary, the
+    /// object is created in a hidden subdirectory of the destination
+    /// instead, because the encryption header and chunk tags are bound to
+    /// the object's handle and cannot be copied onto a new object.
+    fn stage_location(&self, c: &Cred, b: u64, key: &str, staging: u64) -> BResult<u64> {
+        let stage_key = self.boundary_key(c, staging)?;
+        let (parent, dest_key) = self.dest_boundary(c, b, key)?;
+        if stage_key == dest_key {
+            return Ok(staging);
+        }
+        let parent = match parent {
+            Some(p) => p,
+            None => self.walk_dirs(c, b, &key_segments(key)?.0[..key_segments(key)?.0.len().saturating_sub(1)], true)?
+                .ok_or(BError::NoSuchKey)?,
+        };
+        self.dest_stage_dir(c, parent)
     }
 
     /// Per-user staging directory: <bucket>/.ofs-s3-multipart/u<uid>/ (0700).
@@ -777,6 +893,7 @@ impl StorageBackend for PosixBackend {
             let b = i.bucket(c, &bucket)?;
             let stripe = i.stripe_for(c, b, &key)?;
             let st = i.staging(c, b)?;
+            let st = i.stage_location(c, b, &key, st)?;
             let name = format!("put-{}", rand_hex(12));
             let h = ffi::create_striped(c, i.fs, st, &name, 0o644, stripe).map_err(map_errno)?;
             Ok(WriteHandle { dir: st, name, handle: h, enc: None })
@@ -950,7 +1067,7 @@ impl StorageBackend for PosixBackend {
         }
         let (b2, k2, u2, p2) = (bucket.to_owned(), key.to_owned(), upload_id.to_owned(), parts.to_vec());
         // 1) validate parts, create the assembly file
-        let (up, srcs, dst, rec) = self
+        let (up, srcs, dst, rec, asm_dir, asm_name) = self
             .run(id, move |i, c| {
                 let up = i.upload_dir(c, &b2, &k2, &u2)?;
                 let mut srcs = Vec::new();
@@ -968,11 +1085,24 @@ impl StorageBackend for PosixBackend {
                 if i.child(c, up, "assembled")?.is_some() {
                     ffi::remove(c, i.fs, up, "assembled").map_err(map_errno)?;
                 }
-                let stripe = i.stripe_for(c, i.bucket(c, &b2)?, &k2)?;
-                let dst = ffi::create_striped(c, i.fs, up, "assembled", 0o644, stripe).map_err(map_errno)?;
+                let bkt = i.bucket(c, &b2)?;
+                let stripe = i.stripe_for(c, bkt, &k2)?;
+                let staging = i.staging(c, bkt)?;
+                let chosen = i.stage_location(c, bkt, &k2, staging)?;
+                let (asm_dir, asm_name) = if chosen == staging {
+                    (up, "assembled".to_string())
+                } else {
+                    (chosen, format!("{RESERVED_PREFIX}asm-{}", rand_hex(12)))
+                };
+                if asm_dir == up {
+                    if i.child(c, up, "assembled")?.is_some() {
+                        ffi::remove(c, i.fs, up, "assembled").map_err(map_errno)?;
+                    }
+                }
+                let dst = ffi::create_striped(c, i.fs, asm_dir, &asm_name, 0o644, stripe).map_err(map_errno)?;
                 let rec: UploadRecord = serde_json::from_slice(&ffi::getxattr(c, i.fs, up, X_MPU).map_err(map_errno)?.unwrap_or_default())
                     .map_err(|_| BError::NoSuchUpload)?;
-                Ok((up, srcs, dst, rec))
+                Ok((up, srcs, dst, rec, asm_dir, asm_name))
             })
             .await?;
         // 2) Phase 1 assembly: chunked server-side copy through the gateway
@@ -1075,7 +1205,7 @@ impl StorageBackend for PosixBackend {
                 ffi::setxattr(c, i.fs, dst, X_ENC, hdr).map_err(map_errno)?;
             }
             i.set_meta(c, dst, &e3, &rec.meta)?;
-            i.install(c, up, "assembled", &b3, &k3)?;
+            i.install(c, asm_dir, &asm_name, &b3, &k3)?;
             for e in ffi::readdir_all(c, i.fs, up).map_err(map_errno)? {
                 let _ = ffi::remove(c, i.fs, up, &e.name);
             }

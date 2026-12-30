@@ -497,6 +497,18 @@ pub struct EncTarget {
     pub stripe: Option<u64>,
 }
 
+/// Explicit plaintext opt-out marker a directory can carry.
+pub const POLICY_NONE: &str = "OFSENCPOL1;v=1;alg=NONE";
+
+/// True if a user.ofs.enc.policy value is the explicit opt-out marker.
+pub fn is_opt_out(v: &[u8]) -> bool {
+    let mut len = v.len();
+    while len > 0 && v[len - 1] == 0 {
+        len -= 1;
+    }
+    &v[..len] == POLICY_NONE.as_bytes()
+}
+
 /// Parsed user.ofs.enc.policy (PINT_enc_policy, version 1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirPolicy {

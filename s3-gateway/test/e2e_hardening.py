@@ -345,9 +345,26 @@ def interop(h):
     dh = os.urandom(100_000)
     h.put_object(Bucket=B, Key=hk, Body=dh, ServerSideEncryption="AES256")
     hv = re.search(HDR_RE, xget("user.ofs.enc.hdr", f"{R}/{hk}")).group(0)
-    ofs("pvfs2-xattr", "-s", "-k", "user.ofs.enc.hdr", "-v", hv.replace(";kek=kek-a;", ";kek=kek-b;"), MNT + f"{R}/{hk}")
-    check("H8k tampered header (kek id edited; wrap AAD covers every field): both sides refuse",
-          rust_get(h, B, hk) is None and cget(f"{R}/{hk}") is None)
+    # An enforcing server refuses to replace a header with one naming a
+    # different KEK id (EPERM), so the edit cannot be planted.  That refusal
+    # is checked instead: the stored header must be unchanged and the object
+    # must still read back.  When the edit is stored (enforcement off), both
+    # sides must refuse the tampered object, as before.
+    try:
+        ofs("pvfs2-xattr", "-s", "-k", "user.ofs.enc.hdr", "-v", hv.replace(";kek=kek-a;", ";kek=kek-b;"), MNT + f"{R}/{hk}")
+        planted = True
+    except RuntimeError as e:
+        if "Operation not permitted" not in str(e):
+            raise
+        planted = False
+    if planted:
+        check("H8k tampered header (kek id edited; wrap AAD covers every field): both sides refuse",
+              rust_get(h, B, hk) is None and cget(f"{R}/{hk}") is None)
+    else:
+        hv_after = re.search(HDR_RE, xget("user.ofs.enc.hdr", f"{R}/{hk}"))
+        check("H8k tampered header (kek id edited): server refused the rewrite, header unchanged, object still reads",
+              hv_after is not None and hv_after.group(0) == hv
+              and rust_get(h, B, hk) == dh and cget(f"{R}/{hk}") == dh)
     # wrong KEK: same id, different key bytes
     wrong = os.path.join(WORK, "kek-wrong.hex")
     with open(wrong, "w") as f:
@@ -376,11 +393,24 @@ def interop(h):
           rust_get(h, B, "tamper/o1.bin") is None and rust_get(h, B, "tamper/o2.bin") is None
           and cget(f"{R}/tamper/o1.bin") is None and cget(f"{R}/tamper/o2.bin") is None)
     for bad in ("OFSENCPOL1;v=1;alg=A256GCM;cs=auto;kek=kek-a", "OFSENCPOL1;v=1;alg=A256GCM;kek=kek-a"):
-        ofs("pvfs2-xattr", "-s", "-k", "user.ofs.enc.policy", "-v", bad, MNT + f"{R}/badpol")
-        rcb, _ = cput(wlocal("c-in.bin", b"s" * 5000), f"{R}/badpol/c.bin", "--kek-ring", RING)
-        check(f"H8o non-canonical policy {bad.split(';')[3]!r} fails closed on both sides (nothing written)",
-              code(lambda: h.put_object(Bucket=B, Key="badpol/r.bin", Body=b"s" * 5000)) == "AccessDenied" and rcb != 0
-              and "r.bin" not in ofs("pvfs2-ls", MNT + f"{R}/badpol", check_rc=False).stdout)
+        # An enforcing server refuses to store a non-canonical policy
+        # (EINVAL).  Then the directory must not carry it.  When the bad
+        # policy is stored (enforcement off), both sides must fail closed.
+        try:
+            ofs("pvfs2-xattr", "-s", "-k", "user.ofs.enc.policy", "-v", bad, MNT + f"{R}/badpol")
+            stored_bad = True
+        except RuntimeError as e:
+            if "Invalid argument" not in str(e):
+                raise
+            stored_bad = False
+        if stored_bad:
+            rcb, _ = cput(wlocal("c-in.bin", b"s" * 5000), f"{R}/badpol/c.bin", "--kek-ring", RING)
+            check(f"H8o non-canonical policy {bad.split(';')[3]!r} fails closed on both sides (nothing written)",
+                  code(lambda: h.put_object(Bucket=B, Key="badpol/r.bin", Body=b"s" * 5000)) == "AccessDenied" and rcb != 0
+                  and "r.bin" not in ofs("pvfs2-ls", MNT + f"{R}/badpol", check_rc=False).stdout)
+        else:
+            check(f"H8o non-canonical policy {bad.split(';')[3]!r} refused by the server and not stored",
+                  bad not in xget("user.ofs.enc.policy", f"{R}/badpol"))
 
 
 def main():

@@ -33,16 +33,22 @@ trap cleanup EXIT
 
 rm -rf $W; mkdir -p $W; chmod 700 $W
 # --- keys: server key, host client key (compiled-in path of this build) ---
-openssl genrsa -out $W/serverkey.pem 2048 2>/dev/null
+openssl genpkey -algorithm ED25519 -out $W/serverkey.pem 2>/dev/null
 mkdir -p $INST/etc
-[ -f $INST/etc/pvfs2-clientkey.pem ] || openssl genrsa -out $INST/etc/pvfs2-clientkey.pem 2048 2>/dev/null
+[ -f $INST/etc/pvfs2-clientkey.pem ] || openssl genpkey -algorithm ED25519 -out $INST/etc/pvfs2-clientkey.pem 2>/dev/null
 chmod 600 $W/serverkey.pem $INST/etc/pvfs2-clientkey.pem
-{ echo "S:localhost"; openssl rsa -in $W/serverkey.pem -pubout 2>/dev/null
-  echo "C:$(hostname)"; openssl rsa -in $INST/etc/pvfs2-clientkey.pem -pubout 2>/dev/null; } > $W/keystore
+{ echo "S:localhost"; openssl pkey -in $W/serverkey.pem -pubout 2>/dev/null
+  echo "C:$(hostname)"; openssl pkey -in $INST/etc/pvfs2-clientkey.pem -pubout 2>/dev/null; } > $W/keystore
 # --- OrangeFS server ---
 perl $INST/bin/pvfs2-genconfig --quiet --protocol tcp --tcpport $PORT \
   --ioservers localhost --metaservers localhost --storage $W/data --metadata $W/meta \
   --logfile $W/server.log --keystore $W/keystore --serverkey $W/serverkey.pem $W/fs.conf < /dev/null || exit 2
+# BOUNDARY=on starts the server with EncBoundaryEnforce yes (default: as generated).
+if [ "${BOUNDARY:-off}" = on ]; then
+  sed -i "s/EncBoundaryEnforce no/EncBoundaryEnforce yes/" $W/fs.conf
+  grep -q "EncBoundaryEnforce yes" $W/fs.conf || printf '\tEncBoundaryEnforce yes\n' >> $W/fs.conf
+fi
+grep -i EncBoundaryEnforce $W/fs.conf
 echo "tcp://localhost:$PORT/orangefs $MNT pvfs2 defaults 0 0" > $W/pvfs2tab
 $INST/sbin/pvfs2-server $W/fs.conf -f -a localhost > $W/mkfs.out 2>&1
 $INST/sbin/pvfs2-server $W/fs.conf -a localhost -p $W/server.pid > $W/server.out 2>&1
@@ -198,13 +204,19 @@ cc -O1 -I$INST/include -o $W/ofs-poke $HERE/test/ofs-poke.c -L$INST/lib -lpvfs2 
 # --- suites ---
 rc=0
 if [ -z "${SKIP_BASE:-}" ]; then
-  OFS_BIN=$INST/bin OFS_MNT=$MNT WORK=$W GW_URL=http://127.0.0.1:$GWPORT GW2_URL=http://127.0.0.1:$GWPORT2 $PY $HERE/test/e2e_s3.py
+  OFS_BIN=${OFS_BIN:-$INST/bin} OFS_MNT=$MNT WORK=$W GW_URL=http://127.0.0.1:$GWPORT GW2_URL=http://127.0.0.1:$GWPORT2 $PY $HERE/test/e2e_s3.py
   rc=$?
 fi
-OFS_BIN=$INST/bin OFS_MNT=$MNT WORK=$W GW_URL=http://127.0.0.1:$GWPORT GW3_URL=https://127.0.0.1:$GWPORT3 \
+OFS_BIN=${OFS_BIN:-$INST/bin} OFS_MNT=$MNT WORK=$W GW_URL=http://127.0.0.1:$GWPORT GW3_URL=https://127.0.0.1:$GWPORT3 \
   MOCK_URL=https://127.0.0.1:$MOCKPORT $PY $HERE/test/e2e_hardening.py
 rc2=$?
 [ $rc -eq 0 ] && rc=$rc2
+# Optional encryption-boundary regression checks (test/e2e_boundary.py).
+if [ -n "${RUN_BOUNDARY:-}" ]; then
+  BOUNDARY=${BOUNDARY:-off} OFS_BIN=${OFS_BIN:-$INST/bin} OFS_MNT=$MNT WORK=$W GW_URL=http://127.0.0.1:$GWPORT GW3_URL=https://127.0.0.1:$GWPORT3 MOCK_URL=https://127.0.0.1:$MOCKPORT $PY $HERE/test/e2e_boundary.py
+  rc3=$?
+  [ $rc -eq 0 ] && rc=$rc3
+fi
 echo "gateway internal errors/panics: $(cat $W/gw.log $W/gw2.log $W/gw3.log | grep -cE 'InternalError|panicked')"
 echo "server log errors:  $(grep -ciE 'error|failed verification' $W/server.log)"
 exit $rc
