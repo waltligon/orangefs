@@ -65,13 +65,9 @@ pub fn decode_restore(svc: &Service, blob: &[u8]) -> Result<Vec<(u32, String, u3
         let val = &plain[i..i + vlen];
         i += vlen;
         let (fs, kek, ver) = crate::state::parse_record_key(key)?;
-        let mut pt = unseal_record(&svc.root, KIND_KEK, fs, &kek, ver, val).map_err(|_| "record unseal")?;
-        let ok = pt.len() == 32;
-        pt.zeroize();
-        if !ok {
-            plain.zeroize();
-            return Err("record length".into());
-        }
+        let mut kek_bytes = crate::wrap_keys::unseal_kek_record(&svc.root, &svc.wrap_keys, fs, &kek, ver, val)
+            .map_err(|_| "record unseal")?;
+        kek_bytes.zeroize();
         pending.push((fs, kek, ver, val.to_vec()));
     }
     plain.zeroize();

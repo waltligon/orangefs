@@ -385,7 +385,7 @@ async fn rewrap(svc: &Service, ctx: &ReqCtx<'_>, payload: &[u8]) -> Reply {
     Reply::ok(out)
 }
 
-pub fn rotate_prepare(svc: &Service, id: &Identity, payload: &[u8]) -> Result<(u32, String, u32, u32, Vec<u8>), Status> {
+pub fn rotate_prepare(svc: &Service, id: &Identity, payload: &[u8]) -> Result<(u32, String, u32, u32, Vec<u8>, Vec<u8>), Status> {
     let mut c = Cursor::new(payload);
     let fs = c.u32().map_err(|_| Status::BadRequest)?;
     let kek_id = c.kek_id().map_err(|_| Status::BadRequest)?.to_string();
@@ -395,17 +395,23 @@ pub fn rotate_prepare(svc: &Service, id: &Identity, payload: &[u8]) -> Result<(u
     let current = svc.current_kek(fs, &kek_id).map(|k| k.version).unwrap_or(0);
     let next = current + 1;
     let mut kek = [0u8; 32];
+    let mut vwk = [0u8; 32];
     rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut kek);
-    let sealed = seal_record(&svc.root, KIND_KEK, fs, &kek_id, next, &kek).map_err(|_| Status::Crypto)?;
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut vwk);
+    let sealed = crate::wrap_keys::wrap_kek_v1(&vwk, fs, &kek_id, next, &kek).map_err(|_| Status::Crypto)?;
+    let sealed_vwk = crate::wrap_keys::seal_vwk(&svc.root, fs, &kek_id, next, &vwk).map_err(|_| Status::Crypto)?;
     kek.zeroize();
-    // Propose-time seal check.
-    let mut pt = unseal_record(&svc.root, KIND_KEK, fs, &kek_id, next, &sealed).map_err(|_| Status::Crypto)?;
-    let ok = pt.len() == 32;
+    // Propose-time seal check: verify both VWK and wrapped KEK round-trip.
+    let mut check_vwk = crate::wrap_keys::unseal_vwk(&svc.root, fs, &kek_id, next, &sealed_vwk).map_err(|_| Status::Crypto)?;
+    let mut pt = unseal_record(&check_vwk, KIND_KEK, fs, &kek_id, next, &sealed[4..]).map_err(|_| Status::Crypto)?;
+    let ok = pt.len() == 32 && check_vwk == vwk;
     pt.zeroize();
+    check_vwk.zeroize();
+    vwk.zeroize();
     if !ok {
         return Err(Status::Crypto);
     }
-    Ok((fs, kek_id, current, next, sealed))
+    Ok((fs, kek_id, current, next, sealed, sealed_vwk))
 }
 
 async fn export(svc: &Service, ctx: &ReqCtx<'_>) -> Reply {

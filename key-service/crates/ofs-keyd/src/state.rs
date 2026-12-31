@@ -165,6 +165,7 @@ pub struct Service {
     pub store: Arc<dyn Store>,
     pub unseal: Arc<dyn Unseal>,
     pub root: [u8; 32],
+    pub wrap_keys: Arc<crate::wrap_keys::WrapKeyStore>,
     pub keys: Arc<ArcSwap<KeyTable>>,
     pub authz: Arc<dyn Authorizer>,
     pub ids: Arc<IdentityMap>,
@@ -264,15 +265,15 @@ impl Service {
         let mut table = KeyTable::default();
         for (key, sealed) in rows {
             let (fs_id, kek_id, version) = parse_record_key(&key)?;
-            let mut pt = unseal_record(&self.root, KIND_KEK, fs_id, &kek_id, version, &sealed)
-                .map_err(|_| format!("tampered or unreadable KEK record {kek_id} v{version}"))?;
-            if pt.len() != 32 {
-                pt.zeroize();
-                return Err("KEK record length".into());
-            }
-            let mut kek = [0u8; 32];
-            kek.copy_from_slice(&pt);
-            pt.zeroize();
+            let kek = crate::wrap_keys::unseal_kek_record(
+                &self.root,
+                &self.wrap_keys,
+                fs_id,
+                &kek_id,
+                version,
+                &sealed,
+            )
+            .map_err(|e| format!("tampered or unreadable KEK record {kek_id} v{version}: {e}"))?;
             table.list_mut(fs_id, &kek_id).insert(KekVersion { version, kek });
         }
         self.keys.store(Arc::new(table));

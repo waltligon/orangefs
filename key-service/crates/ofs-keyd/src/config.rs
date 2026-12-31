@@ -66,6 +66,32 @@ pub struct Config {
     /// Defaults to "<store path>.anchor" for the standalone store and
     /// "<audit_log>.anchor" otherwise.  Set to "" to disable.
     pub rollback_anchor: Option<PathBuf>,
+    /// Root-key unseal backend: "file" (DEV-ONLY default), "separate_media",
+    /// "tpm2" (fail-closed), or "tpm2_or_file" (tries TPM 2.0, falls back to file with warning).
+    #[serde(default)]
+    pub unseal_backend: Option<String>,
+    /// Rollback anchor backend: "file" (default), "separate_media" (verifies st_dev != store),
+    /// "tpm2" (TPM 2.0 NV monotonic counter, fail-closed), "tpm2_or_file", or "disabled".
+    #[serde(default)]
+    pub anchor_backend: Option<String>,
+    /// Path to the separate per-version wrapping-key store (VWK).
+    /// Defaults to "<store path>.wrapkeys" (outside the store directory).
+    #[serde(default)]
+    pub wrap_keys_path: Option<PathBuf>,
+    /// TPM 2.0 TCTI string (e.g. "device:/dev/tpmrm0" or "swtpm:host=127.0.0.1,port=2321").
+    #[serde(default)]
+    pub tpm_tcti: Option<String>,
+    /// Paths to TPM 2.0 sealed root key blobs (.pub and .priv) for unseal_backend = "tpm2".
+    #[serde(default)]
+    pub tpm_seal_pub: Option<PathBuf>,
+    #[serde(default)]
+    pub tpm_seal_priv: Option<PathBuf>,
+    /// Optional PCR selection for TPM 2.0 root-key sealing (e.g. "sha256:0,7").
+    #[serde(default)]
+    pub tpm_pcr_list: Option<String>,
+    /// TPM 2.0 NV index for the monotonic-counter rollback anchor (default "0x01500001").
+    #[serde(default)]
+    pub tpm_nv_index: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
