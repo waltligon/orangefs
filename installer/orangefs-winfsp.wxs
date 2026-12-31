@@ -18,9 +18,11 @@
              Description="OrangeFS WinFsp multi-mount client"
              Comments="Installs orangefs-client-winfsp and registers the OrangeFS service" />
 
-    <!-- RemoveExistingProducts runs inside the transaction, after
-         InstallInitialize, so the deferred BackupCfg action below can copy a
-         hand-written orangefs.cfg before the old product removes it. -->
+    <!-- RemoveExistingProducts runs inside the transaction, immediately
+         after InstallInitialize. Windows Installer allows no action between
+         the two (error 2613), so the BackupCfg action below is immediate and
+         runs before InstallInitialize, copying a hand-written orangefs.cfg
+         before the old product removes it. -->
     <MajorUpgrade Schedule="afterInstallInitialize"
                   DowngradeErrorMessage="A newer OrangeFS WinFsp Client is already installed." />
     <MediaTemplate EmbedCab="yes" />
@@ -171,11 +173,14 @@
     <!-- Backup and restore use INSTALLDIR, which only administrators can
          write. A copy kept under ProgramData could be planted by any user
          and then installed over orangefs.cfg by a SYSTEM action. -->
+    <!-- Immediate, so it can run before InstallInitialize (deferred actions
+         only run inside the install script). It runs elevated, as the
+         per-machine install does, and after CostFinalize, so INSTALLDIR is
+         resolved. -->
     <CustomAction Id="BackupCfg"
                   Directory="TARGETDIR"
                   ExeCommand="cmd.exe /D /C if exist &quot;[INSTALLDIR]orangefs.cfg&quot; copy /Y &quot;[INSTALLDIR]orangefs.cfg&quot; &quot;[INSTALLDIR]orangefs.cfg.upgrade&quot;"
-                  Execute="deferred"
-                  Impersonate="no"
+                  Execute="immediate"
                   Return="ignore" />
     <CustomAction Id="RestoreCfg"
                   Directory="TARGETDIR"
@@ -241,7 +246,7 @@
                   Impersonate="no"
                   Return="ignore" />
     <InstallExecuteSequence>
-      <Custom Action="BackupCfg" Before="RemoveExistingProducts">
+      <Custom Action="BackupCfg" Before="InstallInitialize">
         <![CDATA[WIX_UPGRADE_DETECTED]]>
       </Custom>
       <Custom Action="HardenStateDir" After="InstallFiles">
