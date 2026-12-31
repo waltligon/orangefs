@@ -111,7 +111,7 @@ static ofs_mount_table_t g_mounts;    /* process-wide table of mounts */
 static HANDLE g_stop_event = NULL;
 static HANDLE g_reload_event = NULL;
 
-#define OFS_RELOAD_MOUNTS_EVENT L"Global\OrangeFSClientReloadMounts"
+#define OFS_RELOAD_MOUNTS_EVENT L"Global\\OrangeFSClientReloadMounts"
 /* Restrict signaling to SYSTEM (SY) and Builtin Administrators (BA) only. */
 #define OFS_RELOAD_EVENT_SDDL   L"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
 
