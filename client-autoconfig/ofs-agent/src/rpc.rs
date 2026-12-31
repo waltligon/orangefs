@@ -61,6 +61,7 @@ fn dispatch(method: &str, params: &Value) -> Result<Value> {
         "mounts.set" => {
             let _guard = crate::join::state_lock();
             let mut st = load_state(&dir);
+            let mut delta = crate::config_out::ManagedDiff::default();
             if let Some(id) = params.get("id").and_then(|v| v.as_str()) {
                 let enabled = params.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
                 if enabled && !st.mounts.iter().any(|m| m == id) {
@@ -70,9 +71,35 @@ fn dispatch(method: &str, params: &Value) -> Result<Value> {
                     st.mounts.retain(|m| m != id);
                 }
                 save_state(&dir, &st)?;
-                rewrite_mounts(&st.mounts)?;
+                delta = rewrite_mounts(&st.mounts)?;
             }
-            Ok(json!({"mounts": st.mounts}))
+            Ok(json!({"mounts": st.mounts, "delta": delta}))
+        }
+        "mounts.add" => {
+            let _guard = crate::join::state_lock();
+            let id = params
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing mount id"))?;
+            let mut st = load_state(&dir);
+            if !st.mounts.iter().any(|m| m == id) {
+                st.mounts.push(id.to_string());
+            }
+            save_state(&dir, &st)?;
+            let delta = rewrite_mounts(&st.mounts)?;
+            Ok(json!({"mounts": st.mounts, "delta": delta}))
+        }
+        "mounts.remove" => {
+            let _guard = crate::join::state_lock();
+            let id = params
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing mount id"))?;
+            let mut st = load_state(&dir);
+            st.mounts.retain(|m| m != id);
+            save_state(&dir, &st)?;
+            let delta = rewrite_mounts(&st.mounts)?;
+            Ok(json!({"mounts": st.mounts, "delta": delta}))
         }
         "status.get" => {
             let st = load_state(&dir);
