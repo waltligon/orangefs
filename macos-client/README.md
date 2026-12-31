@@ -149,3 +149,34 @@ Limits:
 Test: `python3 macos-client/test/caller-check.py <ofs-mac-nfs>`.
 - LOOKUP `..` inside an OrangeFS export relies on parents learned while
   walking the tree; an unknown parent resolves to the directory itself.
+
+### Authenticated caller identification (Unix domain socket + mount capability token + resvport)
+
+To address the macOS loopback visibility and AUTH_SYS forgery limits:
+
+1. **Per-user Unix domain socket (`unix_socket` / `--unix-socket`)**: binds a
+   mode-`0600` Unix domain socket and verifies every connecting client directly
+   with kernel peer credentials (`getpeereid()` on macOS, `SO_PEERCRED` on
+   Linux). Non-root clients cannot forge `AUTH_SYS uid=0`: the server enforces
+   `AUTH_SYS uid == peer_uid` on every RPC call.
+2. **Per-session 128-bit mount capability token (`mount_token_file` /
+   `--mount-token-file`) + CSPRNG filehandle generation**: generates a random
+   128-bit hex token written to a mode-`0600` file, requires `MOUNTPROC3_MNT`
+   to present `/<token>/<export>` (constant-time match), hides exports from
+   `MOUNTPROC3_EXPORT`, and derives the 64-bit filehandle generation from
+   `/dev/urandom` so handles cannot be guessed. `ofs-mount.sh` reads the token
+   automatically and passes `resvport` when run as root.
+3. **Fail-closed loopback check on macOS**: `macos_peer_uid` first queries
+   `sysctl net.inet.tcp.pcblist_n` (sees all users' sockets when run as root),
+   then `lsof` for same-user sockets. An unseen socket is accepted as
+   `kernel_task` (uid 0) **only** if it uses a privileged reserved source port
+   (`peer.port() < 1024`, which only root/kernel can bind) or if a secret
+   `mount_token_file` is active. Without a mount token, unseen unprivileged-port
+   sockets (`>= 1024`) are rejected (fail closed).
+
+**Remaining inherent protocol limit**: macOS's built-in kernel NFSv3 client
+(`mount_nfs`) only speaks INET/INET6 TCP/UDP, not Unix domain sockets. When
+running unprivileged with `mount_nfs -o noresvport`, isolation from other local
+users on the same Mac therefore relies on the mode-`0600` 128-bit
+`mount_token_file` plus CSPRNG filehandle generation (or running the mount
+helper as root with `resvport`, where the kernel enforces source port `< 1024`).

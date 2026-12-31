@@ -144,3 +144,18 @@ pub async fn bind(addr: SocketAddr, fs: MultiExport) -> std::io::Result<nfsserve
     }
     nfsserve::tcp::NFSTcpListener::bind(&addr.to_string(), fs).await
 }
+
+pub async fn bind_arc(
+    addr: std::net::SocketAddr,
+    fs: std::sync::Arc<export::MultiExport>,
+) -> std::io::Result<nfsserve::tcp::NFSTcpListener<export::MultiExport>> {
+    nfsserve::tcp::NFSTcpListener::bind_arc(&addr.to_string(), fs).await
+}
+
+#[cfg(unix)]
+pub fn bind_unix(
+    path: impl AsRef<std::path::Path>,
+    fs: std::sync::Arc<export::MultiExport>,
+) -> std::io::Result<nfsserve::tcp::NFSUnixListener<export::MultiExport>> {
+    nfsserve::tcp::NFSUnixListener::bind(path, fs)
+}

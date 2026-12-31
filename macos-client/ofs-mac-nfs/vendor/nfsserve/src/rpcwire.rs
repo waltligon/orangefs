@@ -34,7 +34,7 @@ async fn handle_rpc(
         if crate::caller::enabled() {
             let peer_ok = crate::caller::connection_allowed(context.peer_uid);
             let auth_ok = if let auth_flavor::AUTH_UNIX = call.cred.flavor {
-                crate::caller::uid_allowed(context.auth.uid())
+                crate::caller::auth_uid_allowed(context.peer_uid, context.auth.uid())
             } else {
                 true
             };
@@ -123,7 +123,7 @@ async fn read_fragment(socket: &mut DuplexStream, append_to: &mut Vec<u8>) -> Re
     Ok(is_last)
 }
 
-pub async fn write_fragment(socket: &mut tokio::net::TcpStream, buf: &[u8]) -> Result<(), anyhow::Error> {
+pub async fn write_fragment<S: AsyncWriteExt + Unpin>(socket: &mut S, buf: &[u8]) -> Result<(), anyhow::Error> {
     // TODO: split into many fragments
     assert!(buf.len() < (1 << 31));
     // set the last flag

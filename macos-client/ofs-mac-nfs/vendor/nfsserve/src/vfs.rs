@@ -52,7 +52,20 @@ static GENERATION_NUMBER_INIT: Once = Once::new();
 fn get_generation_number() -> u64 {
     unsafe {
         GENERATION_NUMBER_INIT.call_once(|| {
-            GENERATION_NUMBER = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+            let mut buf = [0u8; 8];
+            let got_rand = std::fs::File::open("/dev/urandom")
+                .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut buf))
+                .is_ok();
+            let v = if got_rand {
+                u64::from_le_bytes(buf)
+            } else {
+                let t = SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(1);
+                t ^ ((std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            };
+            GENERATION_NUMBER = if v == 0 { 1 } else { v };
         });
         GENERATION_NUMBER
     }

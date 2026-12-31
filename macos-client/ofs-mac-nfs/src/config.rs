@@ -59,6 +59,13 @@ pub struct Config {
     pub allow_uid: u32,
     /// Refuse loopback clients owned by other local users (default true).
     pub caller_check: bool,
+    /// Optional per-user Unix domain socket path (mode 0600, kernel-verified
+    /// getpeereid / SO_PEERCRED).
+    pub unix_socket: Option<PathBuf>,
+    /// Optional path where a per-session 128-bit random mount capability token
+    /// is written (mode 0600).  When set, MOUNTPROC3_MNT requires /<token>/<export>
+    /// and MOUNTPROC3_EXPORT hides exports.
+    pub mount_token_file: Option<PathBuf>,
     pub exports: Vec<ExportCfg>,
 }
 
@@ -81,6 +88,8 @@ impl Default for Config {
             handle_key: None,
             allow_uid: unsafe { libc::getuid() },
             caller_check: true,
+            unix_socket: None,
+            mount_token_file: None,
             exports: Vec::new(),
         }
     }
@@ -155,6 +164,8 @@ pub fn parse(text: &str) -> Result<Config, String> {
             "handle_key" => cfg.handle_key = Some(PathBuf::from(v)),
             "allow_uid" => cfg.allow_uid = v.parse().map_err(|_| format!("line {}: invalid allow_uid", lineno + 1))?,
             "caller_check" => cfg.caller_check = parse_bool(&v)?,
+            "unix_socket" => cfg.unix_socket = Some(PathBuf::from(v)),
+            "mount_token_file" => cfg.mount_token_file = Some(PathBuf::from(v)),
             "io_threads" => cfg.io_threads = v.parse().map_err(|_| format!("line {}: invalid io_threads", lineno + 1))?,
             "security" => {
                 if !matches!(v.as_str(), "none" | "key" | "pki") {

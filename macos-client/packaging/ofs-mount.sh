@@ -82,8 +82,20 @@ do_mount() {
     fi
     # nolocks: the daemon does not implement NLM. noresvport: unprivileged
     # source ports on loopback. locallocks: flock/fcntl stay on this Mac.
-    mount_nfs -o nolocks,locallocks,vers=3,tcp,port="$port",mountport="$port",noresvport,nosuid \
-        "127.0.0.1:/$fs" "$mp" || die "mount of $fs failed"
+    local tok_file tok export_path resv_opt
+    tok_file="$(conf_value mount_token_file || true)"
+    export_path="/$fs"
+    if [ -n "$tok_file" ] && [ -r "$tok_file" ]; then
+        tok="$(head -n 1 "$tok_file" | tr -d '[:space:]')"
+        [ -n "$tok" ] && export_path="/$tok/$fs"
+    fi
+    if [ "$(id -u)" -eq 0 ]; then
+        resv_opt="resvport"
+    else
+        resv_opt="noresvport"
+    fi
+    mount_nfs -o "nolocks,locallocks,vers=3,tcp,port=$port,mountport=$port,$resv_opt,nosuid" \
+        "127.0.0.1:$export_path" "$mp" || die "mount of $fs failed"
     echo "mounted $fs at $mp (127.0.0.1:$port)"
 }
 
