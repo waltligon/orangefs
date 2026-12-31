@@ -508,8 +508,9 @@ impl s3s::access::S3Access for GatewayAccess {
         // CopyObject reads one object and writes another: a restricted
         // session needs read on the source (named in x-amz-copy-source)
         // and write on the destination (the request path).  UploadPartCopy
-        // is not implemented by the gateway and stays unknown (denied).
-        let need = if op == "CopyObject" {
+        // is the same read of a source plus a write of a part, so it
+        // follows the same rule.
+        let need = if op == "CopyObject" || op == "UploadPartCopy" {
             match (cx.s3_path(), copy_source_of(cx.headers())) {
                 (s3s::path::S3Path::Object { bucket, key }, Some((sb, sk))) => Need::Copy {
                     src_bucket: sb,

@@ -247,6 +247,69 @@ def main():
     t.check(f"B27 delegated copy into the opt-out directory without write scope -> AccessDenied (boundary {bnd})",
             c == "AccessDenied" and get("secure/open/d-ro.bin") is None, str(c))
 
+
+    # UploadPartCopy across encryption boundaries, full credentials and a
+    # delegated session with read+write on the whole bucket.
+    def upc_ranges(c, dst, src, data):
+        try:
+            up = c.create_multipart_upload(Bucket=B, Key=dst)["UploadId"]
+            half = len(data) // 2
+            parts = []
+            for n, rng in ((1, f"bytes=0-{half - 1}"), (2, f"bytes={half}-{len(data) - 1}")):
+                r = c.upload_part_copy(Bucket=B, Key=dst, UploadId=up, PartNumber=n, CopySource=f"{B}/{src}", CopySourceRange=rng)
+                parts.append({"PartNumber": n, "ETag": r["CopyPartResult"]["ETag"]})
+            c.complete_multipart_upload(Bucket=B, Key=dst, UploadId=up, MultipartUpload={"Parts": parts})
+            return None
+        except Exception as e:  # noqa: BLE001
+            return getattr(e, "response", {}).get("Error", {}).get("Code", type(e).__name__)
+
+    def rw_ref(c, src, refdst, want):
+        try:
+            d = c.get_object(Bucket=B, Key=src)["Body"].read()
+        except Exception as e:  # noqa: BLE001
+            return getattr(e, "response", {}).get("Error", {}).get("Code", type(e).__name__)
+        return dput(c, refdst, d)
+
+    bc = [
+        ("B28", "full", h, "secure/upc-plain-enc.bin", "root.bin", root),
+        ("B29", "full", h, "upc-enc-plain.bin", "secure/a.bin", data2),
+        ("B30", "full", h, "secure-b/upc-a-b.bin", "secure/a.bin", data2),
+        ("B31", "full", h, "secure/open/upc-enc-open.bin", "secure/a.bin", data2),
+        ("B32", "delegated", full, "secure/d-upc-plain-enc.bin", "root.bin", root),
+        ("B33", "delegated", full, "d-upc-enc-plain.bin", "secure/a.bin", data2),
+        ("B34", "delegated", full, "secure-b/d-upc-a-b.bin", "secure/a.bin", data2),
+        ("B35", "delegated", full, "secure/open/d-upc-enc-open.bin", "secure/a.bin", data2),
+    ]
+    for i, (tag, who, c, dst, src, want) in enumerate(bc):
+        ref = dst.rsplit("/", 1)[0] + f"/upc-ref-{i}.bin" if "/" in dst else f"upc-ref-{i}.bin"
+        rr = rw_ref(c, src, ref, want)
+        cu = upc_ranges(c, dst, src, want)
+        t.check(f"{tag} {who} UploadPartCopy {src} -> {dst} matches read+write by that session (boundary {bnd})",
+                (cu is None) == (rr is None) and (cu is not None or get(dst) == want), f"upc={cu} readwrite={rr}")
+    t.check(f"B36 UploadPartCopy into the encrypted prefix is stored encrypted (boundary {bnd})",
+            is_cipher(f"/s3/{B}/secure/upc-plain-enc.bin", root) and is_cipher(f"/s3/{B}/secure/d-upc-plain-enc.bin", root), "")
+    t.check(f"B37 UploadPartCopy out to the plaintext root is stored as plaintext (boundary {bnd})",
+            is_plain(f"/s3/{B}/upc-enc-plain.bin", data2) and is_plain(f"/s3/{B}/d-upc-enc-plain.bin", data2), "")
+    try:
+        up = narrow.create_multipart_upload(Bucket=B, Key="secure/deep/d-upc-deny.bin")["UploadId"]
+        narrow.upload_part_copy(Bucket=B, Key="secure/deep/d-upc-deny.bin", UploadId=up, PartNumber=1, CopySource=f"{B}/root.bin")
+        c = None
+    except Exception as e:  # noqa: BLE001
+        c = getattr(e, "response", {}).get("Error", {}).get("Code", type(e).__name__)
+    t.check(f"B38 delegated UploadPartCopy without read on the source -> AccessDenied (boundary {bnd})", c == "AccessDenied", str(c))
+    try:
+        up = nowrite.create_multipart_upload(Bucket=B, Key="secure/d-upc-ro.bin")["UploadId"]
+        c = "created"
+    except Exception as e:  # noqa: BLE001
+        c = getattr(e, "response", {}).get("Error", {}).get("Code", type(e).__name__)
+    if c != "created":
+        try:
+            nowrite.upload_part_copy(Bucket=B, Key="secure/d-upc-ro.bin", UploadId="0" * 32, PartNumber=1, CopySource=f"{B}/secure/a.bin")
+            c = None
+        except Exception as e:  # noqa: BLE001
+            c = getattr(e, "response", {}).get("Error", {}).get("Code", type(e).__name__)
+    t.check(f"B39 delegated UploadPartCopy without write on the destination -> AccessDenied (boundary {bnd})", c == "AccessDenied", str(c))
+
     npass = sum(1 for _, ok in t.results if ok)
     print(f"RESULT {npass}/{len(t.results)} passed (boundary {os.environ.get('BOUNDARY', 'on')})")
     return 0 if npass == len(t.results) else 1

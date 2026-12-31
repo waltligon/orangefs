@@ -81,6 +81,15 @@ A web identity token may carry RFC 8693 `act` (nested chains up to 4) and scopes
 `ofs_scope` (array) or `scope` (space-separated): `<verb>:<bucket>[/<key-or-prefix>[*]]`,
 verbs `read` (GetObject/HeadObject), `write` (PutObject + multipart), `delete`
 (DeleteObject), `list` (ListObjectsV2; the request prefix must fall inside the scope).
+* CopyObject and UploadPartCopy read one object and write another. A restricted
+  session may use them only when a `read` scope covers the source (bucket and key from
+  `x-amz-copy-source`, decoded the same way the operation decodes it) and a `write`
+  scope covers the destination (the request path). This includes copies across
+  buckets. If either scope is missing, or the copy source is missing, malformed or an
+  access point ARN, the request is denied with `AccessDenied`. A source or destination
+  key with an empty, `.` or `..` segment is also denied, so `../` or encoded slashes
+  (`%2F`, `%2E%2E`) cannot be used to step outside a prefix scope. Sessions without
+  scopes are not restricted by these rules.
 * A token with `act` but no scopes is refused. Account operations (ListBuckets,
   CreateBucket, DeleteBucket) and operations the policy layer does not know are denied
   for restricted sessions.
@@ -250,6 +259,16 @@ s3 = boto3.client("s3", endpoint_url=GW, aws_access_key_id=c["AccessKeyId"],
 
 ## Known limits (Phase 1)
 
+* CopyObject and UploadPartCopy are implemented. Both read the source plaintext
+  (decrypting an encrypted source) and write it through the same paths as PutObject
+  and UploadPart, so the destination is stored under its own encryption policy, and
+  the server's encryption-boundary rules apply as they do to a read followed by a
+  write. UploadPartCopy accepts `x-amz-copy-source-range` in the form
+  `bytes=first-last`: a malformed or inverted range is `InvalidArgument`, a range
+  outside the source is `InvalidRange`. Copied parts follow the same part rules as
+  UploadPart (part numbers 1..10000; no minimum part size is enforced). CopyObject
+  ignores `x-amz-copy-source-range` and copies the whole source. For scoped delegated
+  sessions see "Delegated (agentic) sessions" above.
 * S3 over a POSIX namespace. A key cannot be both an object and a prefix (`a` and
   `a/b`). Empty directories appear as CommonPrefixes. Directory markers are
   not listed as keys.
@@ -259,7 +278,7 @@ s3 = boto3.client("s3", endpoint_url=GW, aws_access_key_id=c["AccessKeyId"],
   the fallback is a remove-then-rename (a short window with no object).
 * Each directory is read fully (readdirplus) and sorted in memory. ListObjectsV2
   does not return ETags.
-* Not implemented yet: CopyObject, DeleteObjects, ListObjects v1, ListParts,
+* Not implemented yet: DeleteObjects, ListObjects v1, ListParts,
   ListMultipartUploads, conditional writes (If-Match/If-None-Match), versioning,
   bucket policies/ACLs, POST policy uploads, cert-mode (per-user X.509) OrangeFS
   credentials, multiple issuers, and master-key rotation (key id).
