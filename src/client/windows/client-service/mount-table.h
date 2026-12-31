@@ -81,4 +81,22 @@ void ofs_mount_table_teardown(ofs_mount_table_t *table,
 uint32_t ofs_mount_volume_serial(const ofs_mount_config_t *cfg,
                                  int32_t fs_id);
 
+
+/* Add a single mount to an existing table without moving other entries
+   (reusing a STOPPED/FAILED slot if available, so existing orangefs_mount_t*
+   UserContext pointers remain stable). Returns 0 or -1. */
+int ofs_mount_table_add(ofs_mount_table_t *table,
+                        const ofs_mount_config_t *cfg,
+                        orangefs_mount_t **out_mount);
+
+/* Stop and remove a single mount by mount point without disturbing other
+   entries. Returns 0 if found and stopped, or -1 if not found. */
+int ofs_mount_table_remove_point(ofs_mount_table_t *table,
+                                 const char *mount_point,
+                                 ofs_mount_stop_fn stop, void *arg);
+
+/* Snapshot all currently active (RUNNING or RESOLVED) mounts into out. */
+void ofs_mount_table_snapshot_active(const ofs_mount_table_t *table,
+                                     ofs_mount_list_t *out);
+
 #endif

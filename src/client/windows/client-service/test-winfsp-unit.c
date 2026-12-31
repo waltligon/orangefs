@@ -566,6 +566,85 @@ static void test_mount_table(void)
     CHECK(ofs_mount_table_init(&t, &l) != 0);
 }
 
+
+static void test_mount_hot_reload(void)
+{
+    ofs_mount_list_t cur, des, snap;
+    ofs_mount_diff_t diff;
+    ofs_mount_table_t t;
+    orangefs_mount_t *m_o, *m_p, *m_q, *m_r;
+    char err[256];
+    int tag = 42;
+
+    g_group = "mount-hot-reload";
+
+    ofs_mount_list_init(&cur);
+    CHECK(add(&cur, "mount O: tcp://srv:3334/fs1 root=/a label=Alpha", err) == 0);
+    CHECK(add(&cur, "mount P: tcp://srv:3334/fs1 root=/b label=Beta", err) == 0);
+    CHECK(add(&cur, "mount R: tcp://srv:3334/fs1 root=/r1 label=Gamma", err) == 0);
+
+    ofs_mount_list_init(&des);
+    CHECK(add(&des, "mount o: tcp://srv:3334/fs1 root=/a label=Alpha", err) == 0);
+    CHECK(add(&des, "mount R: tcp://srv:3334/fs1 root=/r2 label=Gamma", err) == 0);
+    CHECK(add(&des, "mount Q: tcp://srv:3334/fs2 root=/q label=Delta", err) == 0);
+
+    CHECK(ofs_mount_config_equal(&cur.mounts[0], &des.mounts[0]) == 1);
+    CHECK(ofs_mount_config_equal(&cur.mounts[2], &des.mounts[1]) == 0);
+
+    CHECK(ofs_mount_diff_compute(&cur, &des, &diff) == 0);
+    CHECK(diff.added.count == 1);
+    CHECK(strcmp(diff.added.mounts[0].mount_point, "Q:") == 0);
+    CHECK(diff.removed.count == 1);
+    CHECK(strcmp(diff.removed.mounts[0].mount_point, "P:") == 0);
+    CHECK(diff.modified_old.count == 1);
+    CHECK(diff.modified_new.count == 1);
+    CHECK(strcmp(diff.modified_old.mounts[0].root, "/r1") == 0);
+    CHECK(strcmp(diff.modified_new.mounts[0].root, "/r2") == 0);
+
+    CHECK(ofs_mount_table_init(&t, &cur) == 0);
+    ofs_mount_table_set_resolved(&t.mounts[0], 1, 100);
+    t.mounts[0].state = OFS_MOUNT_STATE_RUNNING;
+    ofs_mount_table_set_resolved(&t.mounts[1], 1, 200);
+    t.mounts[1].state = OFS_MOUNT_STATE_RUNNING;
+    ofs_mount_table_set_resolved(&t.mounts[2], 1, 300);
+    t.mounts[2].state = OFS_MOUNT_STATE_RUNNING;
+    m_o = ofs_mount_table_find_point(&t, "O:");
+    m_p = ofs_mount_table_find_point(&t, "P:");
+    CHECK(m_o == &t.mounts[0] && m_p == &t.mounts[1]);
+
+    g_stop_calls = 0;
+    CHECK(ofs_mount_table_remove_point(&t, "P:", stop_cb, &tag) == 0);
+    CHECK(g_stop_calls == 1 && g_stop_order[0] == 1);
+    CHECK(ofs_mount_table_find_point(&t, "P:") == NULL);
+    CHECK(ofs_mount_table_find_point(&t, "O:") == m_o);
+    CHECK(m_o->state == OFS_MOUNT_STATE_RUNNING);
+
+    m_q = NULL;
+    CHECK(ofs_mount_table_add(&t, &diff.added.mounts[0], &m_q) == 0);
+    CHECK(m_q == &t.mounts[1]);
+    ofs_mount_table_set_resolved(m_q, 2, 400);
+    m_q->state = OFS_MOUNT_STATE_RUNNING;
+
+    CHECK(ofs_mount_table_remove_point(&t, "R:", stop_cb, &tag) == 0);
+    m_r = NULL;
+    CHECK(ofs_mount_table_add(&t, &diff.modified_new.mounts[0], &m_r) == 0);
+    CHECK(m_r == &t.mounts[2]);
+    ofs_mount_table_set_resolved(m_r, 1, 500);
+    m_r->state = OFS_MOUNT_STATE_RUNNING;
+
+    ofs_mount_table_snapshot_active(&t, &snap);
+    CHECK(snap.count == 3);
+    CHECK(ofs_mount_diff_compute(&snap, &des, &diff) == 0);
+    CHECK(diff.added.count == 0 && diff.removed.count == 0 &&
+          diff.modified_old.count == 0 && diff.modified_new.count == 0);
+    CHECK(ofs_mount_table_find_point(&t, "O:") == m_o);
+
+    CHECK(ofs_mount_table_add(&t, &des.mounts[0], NULL) != 0);
+    CHECK(ofs_mount_table_remove_point(&t, "Z:", stop_cb, &tag) != 0);
+
+    ofs_mount_table_teardown(&t, stop_cb, &tag);
+}
+
 int main(void)
 {
     test_config_legacy();
@@ -580,6 +659,7 @@ int main(void)
     test_sdk_constants();
 #endif
     test_mount_table();
+    test_mount_hot_reload();
 
     printf("test-winfsp-unit: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

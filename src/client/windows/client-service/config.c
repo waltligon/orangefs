@@ -96,6 +96,7 @@ CONFIG_KEYWORD_DEF config_keyword_defs[] =
 };
 
 static int g_include_depth;
+static int g_mounts_only;
 static int parse_config_stream(PORANGEFS_OPTIONS options, FILE *config_file,
                                char *error_msg, unsigned int error_msg_len);
 
@@ -1129,6 +1130,16 @@ static int parse_config_stream(PORANGEFS_OPTIONS options, FILE *config_file,
                         ret = -1;
                         return -1;
                     }
+                    /* In mounts-only reload mode, skip non-mount keywords
+                       so global state (user_list, private_key, etc.) is untouched. */
+                    if (g_mounts_only &&
+                        stricmp(keyword_def->keyword, "mount") != 0 &&
+                        stricmp(keyword_def->keyword, "include-dir") != 0)
+                    {
+                        free_args(arglist);
+                        ret = 0;
+                        break;
+                    }
                     /* call callback */
                     ret = keyword_def->keyword_cb(options, keyword, arglist, error_msg);
                     break;
@@ -1212,4 +1223,40 @@ int add_users(PORANGEFS_OPTIONS options,
     }
 
     return ret;
+}
+
+int get_config_mounts(ofs_mount_list_t *mounts,
+                      char *error_msg,
+                      unsigned int error_msg_len)
+{
+    FILE *config_file;
+    ORANGEFS_OPTIONS tmp_opts;
+    int ret = 0;
+
+    if (mounts == NULL)
+        return -1;
+    ofs_mount_list_init(mounts);
+
+    config_file = open_config_file(error_msg, error_msg_len);
+    if (config_file == NULL)
+        return -1;
+
+    ZeroMemory(&tmp_opts, sizeof(tmp_opts));
+    ofs_mount_list_init(&tmp_opts.mounts);
+
+    g_mounts_only = 1;
+    ret = parse_config_stream(&tmp_opts, config_file, error_msg, error_msg_len);
+    g_mounts_only = 0;
+
+    close_config_file(config_file);
+
+    if (ret != 0)
+        return ret;
+
+    if (ofs_mount_list_validate(&tmp_opts.mounts, error_msg,
+                                error_msg_len) != 0)
+        return -1;
+
+    *mounts = tmp_opts.mounts;
+    return 0;
 }

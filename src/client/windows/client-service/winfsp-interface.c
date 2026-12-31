@@ -34,6 +34,7 @@
 #include "gossip.h"
 
 #include "client-service.h"
+#include "config.h"
 #include "fs.h"
 #include "cred.h"
 #include "cert.h"
@@ -108,6 +109,12 @@ typedef struct {
 
 static ofs_mount_table_t g_mounts;    /* process-wide table of mounts */
 static HANDLE g_stop_event = NULL;
+static HANDLE g_reload_event = NULL;
+
+#define OFS_RELOAD_MOUNTS_EVENT L"Global\\OrangeFSClientReloadMounts"
+/* Restrict signaling to SYSTEM (SY) and Builtin Administrators (BA) only. */
+#define OFS_RELOAD_EVENT_SDDL   L"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+
 static volatile LONG g_running = 0;
 
 /* ---------------------------------------------------------------- */
@@ -1498,6 +1505,127 @@ static void stop_mount(orangefs_mount_t *m, void *arg)
     client_debug("winfsp: unmounted %s\n", m->cfg.mount_point);
 }
 
+
+static HANDLE create_reload_event(void)
+{
+    SECURITY_ATTRIBUTES sa;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    HANDLE h;
+
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            OFS_RELOAD_EVENT_SDDL, SDDL_REVISION_1, &sd, NULL))
+    {
+        client_debug("winfsp: reload event SDDL failed (%lu)\n",
+                     (unsigned long) GetLastError());
+        return NULL;
+    }
+
+    ZeroMemory(&sa, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = sd;
+    sa.bInheritHandle = FALSE;
+
+    h = CreateEventW(&sa, FALSE, FALSE, OFS_RELOAD_MOUNTS_EVENT);
+    if (h == NULL)
+    {
+        client_debug("winfsp: could not create %S (%lu); hot mount reload disabled\n",
+                     OFS_RELOAD_MOUNTS_EVENT, (unsigned long) GetLastError());
+    }
+    LocalFree(sd);
+    return h;
+}
+
+static void start_one_mount(orangefs_mount_t *m, PORANGEFS_OPTIONS options)
+{
+    char err[512];
+    NTSTATUS status;
+
+    err[0] = '\0';
+    if (resolve_mount(m, err, sizeof(err)) != 0)
+    {
+        m->state = OFS_MOUNT_STATE_FAILED;
+        report_error(err, 0);
+        return;
+    }
+    status = start_mount(m, options);
+    if (!NT_SUCCESS(status))
+    {
+        m->state = OFS_MOUNT_STATE_FAILED;
+        m->last_error = (int) status;
+        _snprintf(err, sizeof(err), "mount %s: WinFsp start failed "
+                  "(0x%08lx)", m->cfg.mount_point, (unsigned long) status);
+        report_error(err, 0);
+        return;
+    }
+    client_debug("winfsp: mounted %s (fs_id %d, root %s)\n",
+                 m->cfg.mount_point, m->fs_id, m->cfg.root);
+}
+
+static void reload_mounts(PORANGEFS_OPTIONS options)
+{
+    ofs_mount_list_t desired, current;
+    ofs_mount_diff_t diff;
+    char err[512];
+    int i;
+
+    err[0] = '\0';
+    if (get_config_mounts(&desired, err, sizeof(err)) != 0)
+    {
+        report_error(err[0] ? err : "winfsp: reload_mounts config read failed", 0);
+        return;
+    }
+
+    if (desired.count == 0 && options->mount_point[0] != '\0')
+    {
+        char *args[2];
+        args[0] = options->mount_point;
+        args[1] = NULL;
+        if (ofs_mount_add_args(&desired, args, 1, err, sizeof(err)) != 0)
+        {
+            report_error(err, 0);
+            return;
+        }
+    }
+
+    ofs_mount_table_snapshot_active(&g_mounts, &current);
+    if (ofs_mount_diff_compute(&current, &desired, &diff) != 0)
+        return;
+
+    for (i = 0; i < diff.removed.count; i++)
+    {
+        ofs_mount_table_remove_point(&g_mounts,
+                                     diff.removed.mounts[i].mount_point,
+                                     stop_mount, NULL);
+    }
+
+    for (i = 0; i < diff.modified_old.count; i++)
+    {
+        orangefs_mount_t *m = NULL;
+        ofs_mount_table_remove_point(&g_mounts,
+                                     diff.modified_old.mounts[i].mount_point,
+                                     stop_mount, NULL);
+        if (ofs_mount_table_add(&g_mounts, &diff.modified_new.mounts[i],
+                                &m) == 0 && m != NULL)
+        {
+            start_one_mount(m, options);
+        }
+    }
+
+    for (i = 0; i < diff.added.count; i++)
+    {
+        orangefs_mount_t *m = NULL;
+        if (ofs_mount_table_add(&g_mounts, &diff.added.mounts[i],
+                                &m) == 0 && m != NULL)
+        {
+            start_one_mount(m, options);
+        }
+    }
+
+    client_debug("winfsp: reload complete (added=%d removed=%d modified=%d running=%d)\n",
+                 diff.added.count, diff.removed.count,
+                 diff.modified_new.count, (int) g_running);
+}
+
 int winfsp_run(PORANGEFS_OPTIONS options)
 {
     ofs_mount_list_t single;
@@ -1575,8 +1703,36 @@ int winfsp_run(PORANGEFS_OPTIONS options)
         return -1;
     }
 
-    /* dispatchers run on their own threads until stop is requested */
-    WaitForSingleObject(g_stop_event, INFINITE);
+    g_reload_event = create_reload_event();
+
+    /* dispatchers run on their own threads until stop is requested;
+       reload_event hot-adds/removes only changed mounts in-place */
+    for (;;)
+    {
+        HANDLE wait_handles[2];
+        DWORD nwait = 1;
+        DWORD wr;
+
+        wait_handles[0] = g_stop_event;
+        if (g_reload_event != NULL)
+        {
+            wait_handles[1] = g_reload_event;
+            nwait = 2;
+        }
+        wr = WaitForMultipleObjects(nwait, wait_handles, FALSE, INFINITE);
+        if (wr == WAIT_OBJECT_0 + 1 && g_reload_event != NULL)
+        {
+            reload_mounts(options);
+            continue;
+        }
+        break;
+    }
+
+    if (g_reload_event != NULL)
+    {
+        CloseHandle(g_reload_event);
+        g_reload_event = NULL;
+    }
 
     ofs_mount_table_teardown(&g_mounts, stop_mount, NULL);
     return 0;
