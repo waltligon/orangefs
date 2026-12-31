@@ -234,6 +234,26 @@ mount_nfs -o nolocks,locallocks,vers=3,tcp,port="$PORT",mountport="$PORT",noresv
     "127.0.0.1:/fs1" "$MNT"
 PREFIX="${OFS_PREFIX:-$(cd "$(dirname "$BIN")/../../../opt-orangefs" && pwd)}"
 ENC="${OFS_ENC_BIN:-$PREFIX/bin/pvfs2-enc}"
+# Raw pvfs2-cp of an encrypted object. When the server enforces the
+# encryption boundary, an unaware copy is refused with the encryption
+# policy boundary error (PVFS_EENCBOUND, mapped to EXDEV). Returns 0 if
+# the copy succeeded, 2 if the boundary refused it, and 1 otherwise.
+raw_cp() {
+    local src="$1" dst="$2" err rc
+    err="$WORKDIR/raw-cp.err"
+    rm -f "$dst" "$err"
+    PVFS2TAB_FILE="$TAB" PVFS2KEY_FILE="$KEY" "$PREFIX/bin/pvfs2-cp" "$src" "$dst" 2>"$err"
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+        return 0
+    fi
+    if grep -q "Encryption policy boundary" "$err" || grep -qi "cross-device link" "$err"; then
+        return 2
+    fi
+    cat "$err" >&2 || true
+    return 1
+}
+
 if [ -x "$ENC" ]; then
     rm -rf "$MNT/mix"
     mkdir -p "$MNT/mix/enc-a" "$MNT/mix/enc-b" "$MNT/mix/plain"
@@ -241,10 +261,10 @@ if [ -x "$ENC" ]; then
     PVFS2TAB_FILE="$TAB" PVFS2KEY_FILE="$KEY" "$ENC" policy set --kek-id proj-b --kek-ring "$WORKDIR/kek.ring" "$FS/mix/enc-b" >/dev/null
     printf 'PLAINTEXT-MARKER-mac\n' > "$MNT/mix/plain/note.txt"
     printf 'PLAINTEXT-MARKER-mac\n' > "$MNT/mix/enc-a/secret.txt"
-    PVFS2TAB_FILE="$TAB" PVFS2KEY_FILE="$KEY" "$PREFIX/bin/pvfs2-cp" "$FS/mix/enc-a/secret.txt" "$WORKDIR/raw-before-append.bin"
+    raw_cp "$FS/mix/enc-a/secret.txt" "$WORKDIR/raw-before-append.bin"; raw_before_rc=$?
     HDR1="$(PVFS2TAB_FILE="$TAB" PVFS2KEY_FILE="$KEY" "$PREFIX/bin/pvfs2-xattr" -t -k user.ofs.enc.hdr "$FS/mix/enc-a/secret.txt" 2>/dev/null | tr '\n' ' ')"
     printf 'X' >> "$MNT/mix/enc-a/secret.txt"
-    PVFS2TAB_FILE="$TAB" PVFS2KEY_FILE="$KEY" "$PREFIX/bin/pvfs2-cp" "$FS/mix/enc-a/secret.txt" "$WORKDIR/raw-after-append.bin"
+    raw_cp "$FS/mix/enc-a/secret.txt" "$WORKDIR/raw-after-append.bin"; raw_after_rc=$?
     HDR2="$(PVFS2TAB_FILE="$TAB" PVFS2KEY_FILE="$KEY" "$PREFIX/bin/pvfs2-xattr" -t -k user.ofs.enc.hdr "$FS/mix/enc-a/secret.txt" 2>/dev/null | tr '\n' ' ')"
     python3 - "$MNT/mix/enc-a/secret.txt" <<'PY'
 import os, sys
@@ -254,7 +274,9 @@ with open(p, "r+b") as f:
 PY
     HDR3="$(PVFS2TAB_FILE="$TAB" PVFS2KEY_FILE="$KEY" "$PREFIX/bin/pvfs2-xattr" -t -k user.ofs.enc.hdr "$FS/mix/enc-a/secret.txt" 2>/dev/null | tr '\n' ' ')"
     if [ -n "$HDR1" ] && [ "$HDR1" != "$HDR2" ] && [ "$HDR2" != "$HDR3" ] \
-        && ! cmp -s "$WORKDIR/raw-before-append.bin" "$WORKDIR/raw-after-append.bin"; then
+        && { { [ "$raw_before_rc" -eq 2 ] && [ "$raw_after_rc" -eq 2 ]; } \
+             || { [ "$raw_before_rc" -eq 0 ] && [ "$raw_after_rc" -eq 0 ] \
+                  && ! cmp -s "$WORKDIR/raw-before-append.bin" "$WORKDIR/raw-after-append.bin"; }; }; then
         pass "encrypted append and truncate rotate the OFSENC1 header and ciphertext"
     else
         fail "OFSENC1 rewrite did not rotate key material"
@@ -305,8 +327,8 @@ PY
         fail "cross-policy rename mutated the tree"
     fi
     mv "$MNT/mix/plain/note.txt" "$MNT/mix/enc-a/moved-in.txt" || fail "mv into encrypted folder exited nonzero"
-    if PVFS2TAB_FILE="$TAB" PVFS2KEY_FILE="$KEY" "$PREFIX/bin/pvfs2-cp" "$FS/mix/enc-a/moved-in.txt" "$WORKDIR/raw-moved.bin" \
-        && ! grep -q PLAINTEXT-MARKER-mac "$WORKDIR/raw-moved.bin" \
+    raw_cp "$FS/mix/enc-a/moved-in.txt" "$WORKDIR/raw-moved.bin"; raw_moved_rc=$?
+    if { [ "$raw_moved_rc" -eq 2 ] || { [ "$raw_moved_rc" -eq 0 ] && ! grep -q PLAINTEXT-MARKER-mac "$WORKDIR/raw-moved.bin"; }; } \
         && [ "$(cat "$MNT/mix/enc-a/moved-in.txt")" = "PLAINTEXT-MARKER-mac" ]; then
         pass "mv copy into encrypted folder follows destination policy"
     else
@@ -399,8 +421,10 @@ do {
         fail "pvfs2-enc cross-check"
     fi
     RAW="$WORKDIR/raw-secret.bin"
-    if PVFS2TAB_FILE="$TAB" PVFS2KEY_FILE="$KEY" "$PREFIX/bin/pvfs2-cp" "$FS/mix/enc-a/secret.txt" "$RAW" \
-        && ! grep -q PLAINTEXT-MARKER-mac "$RAW"; then
+    raw_cp "$FS/mix/enc-a/secret.txt" "$RAW"; raw_store_rc=$?
+    if [ "$raw_store_rc" -eq 2 ]; then
+        pass "raw storage of encrypted file refused by the encryption boundary"
+    elif [ "$raw_store_rc" -eq 0 ] && ! grep -q PLAINTEXT-MARKER-mac "$RAW"; then
         pass "raw storage of encrypted file is ciphertext"
     else
         fail "raw storage of encrypted file"

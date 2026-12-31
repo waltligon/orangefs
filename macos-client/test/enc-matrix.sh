@@ -95,8 +95,21 @@ check_get "/mnt/orangefs/$TREE/enc-a/run-42/child.txt"
 check_get "/mnt/orangefs/${TREE}-copy/enc-a/secret.txt"
 
 echo "--- raw libpvfs2 copy must not contain the marker ---"
-"$PREFIX/bin/pvfs2-cp" "/mnt/orangefs/$TREE/enc-a/secret.txt" "$ROOT/raw.bin"
-if grep -q PLAINTEXT-MARKER "$ROOT/raw.bin"; then
+# With EncBoundaryEnforce yes the server refuses an unaware raw read of
+# ciphertext. That refusal also keeps the plaintext off the raw copy.
+raw_refused=0
+if ! "$PREFIX/bin/pvfs2-cp" "/mnt/orangefs/$TREE/enc-a/secret.txt" "$ROOT/raw.bin" 2>"$ROOT/raw.err"; then
+  if grep -q "Encryption policy boundary" "$ROOT/raw.err"; then
+    raw_refused=1
+  else
+    cat "$ROOT/raw.err"
+    echo "FAIL raw libpvfs2 copy of encrypted file"
+    exit 1
+  fi
+fi
+if [ "$raw_refused" = 1 ]; then
+  echo "PASS raw libpvfs2 copy refused by the encryption boundary"
+elif grep -q PLAINTEXT-MARKER "$ROOT/raw.bin"; then
   echo "FAIL raw copy of encrypted file contains plaintext"
   fail=1
 else
@@ -111,17 +124,31 @@ else
 fi
 
 echo "--- OFSENC1 rewrite rotates key material ---"
+# Raw ciphertext copy. Under enforcement an unaware pvfs2-cp is refused;
+# then the header comparison below is the rotation check.
+raw_copy() {
+  if ! "$PREFIX/bin/pvfs2-cp" "$1" "$2" 2>"$ROOT/rawcopy.err"; then
+    if grep -q "Encryption policy boundary" "$ROOT/rawcopy.err"; then
+      : > "$2"
+      raw_reads_refused=1
+    else
+      cat "$ROOT/rawcopy.err"
+      return 1
+    fi
+  fi
+}
+raw_reads_refused=0
 RAW1="$ROOT/raw-before-rewrite.bin"
 RAW2="$ROOT/raw-after-rewrite.bin"
-"$PREFIX/bin/pvfs2-cp" "/mnt/orangefs/$TREE/enc-a/secret.txt" "$RAW1"
+raw_copy "/mnt/orangefs/$TREE/enc-a/secret.txt" "$RAW1"
 HDR1="$("$PREFIX/bin/pvfs2-xattr" -t -k user.ofs.enc.hdr "/mnt/orangefs/$TREE/enc-a/secret.txt" 2>/dev/null | tr '\n' ' ')"
 # The live test already appended and truncated; rewrite once more through pvfs2-enc
 # and confirm the stored header and ciphertext both change.
 echo -n "PLAINTEXT-MARKER-ofs-enc-bridge" > "$ROOT/rewrite.txt"
 "$ENC" put --kek-ring "$ROOT/ring" "$ROOT/rewrite.txt" "/mnt/orangefs/$TREE/enc-a/secret.txt"
-"$PREFIX/bin/pvfs2-cp" "/mnt/orangefs/$TREE/enc-a/secret.txt" "$RAW2"
+raw_copy "/mnt/orangefs/$TREE/enc-a/secret.txt" "$RAW2"
 HDR2="$("$PREFIX/bin/pvfs2-xattr" -t -k user.ofs.enc.hdr "/mnt/orangefs/$TREE/enc-a/secret.txt" 2>/dev/null | tr '\n' ' ')"
-if [ -n "$HDR1" ] && [ "$HDR1" != "$HDR2" ] && ! cmp -s "$RAW1" "$RAW2"; then
+if [ -n "$HDR1" ] && [ "$HDR1" != "$HDR2" ] && { [ "$raw_reads_refused" = 1 ] || ! cmp -s "$RAW1" "$RAW2"; }; then
   echo "PASS OFSENC1 rewrite rotates header and ciphertext"
 else
   echo "FAIL OFSENC1 rewrite reused header or ciphertext"

@@ -57,84 +57,79 @@ fn linux_peer_uid(local: SocketAddr, peer: SocketAddr) -> Option<u32> {
 }
 
 #[cfg(target_os = "macos")]
-extern "C" {
-    fn sysctlbyname(
-        name: *const std::ffi::c_char,
-        oldp: *mut std::ffi::c_void,
-        oldlenp: *mut usize,
-        newp: *mut std::ffi::c_void,
-        newlen: usize,
-    ) -> std::ffi::c_int;
+fn lsof_endpoint_port(s: &str) -> Option<u16> {
+    let s = s.trim_end_matches(|c: char| c == ')');
+    s.rsplit_once(':')?.1.parse().ok()
 }
 
 #[cfg(target_os = "macos")]
-fn macos_pcblist() -> Option<Vec<u8>> {
-    let name = std::ffi::CString::new("net.inet.tcp.pcblist_n").ok()?;
-    let mut len: usize = 0;
-    if unsafe {
-        sysctlbyname(
-            name.as_ptr(),
-            std::ptr::null_mut(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    } != 0
-    {
+fn uid_of_user(name: &str) -> Option<u32> {
+    if name == "root" {
+        return Some(0);
+    }
+    if let Ok(uid) = name.parse::<u32>() {
+        return Some(uid);
+    }
+    let out = std::process::Command::new("/usr/bin/id")
+        .args(["-u", name])
+        .output()
+        .ok()?;
+    if !out.status.success() {
         return None;
     }
-    len += len / 8 + 4096;
-    let mut buf = vec![0u8; len];
-    if unsafe {
-        sysctlbyname(
-            name.as_ptr(),
-            buf.as_mut_ptr() as *mut std::ffi::c_void,
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    } != 0
-    {
-        return None;
-    }
-    buf.truncate(len);
-    Some(buf)
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
 #[cfg(target_os = "macos")]
 fn macos_peer_uid(local: SocketAddr, peer: SocketAddr) -> Option<u32> {
-    const XSO_SOCKET: u32 = 0x001;
-    const XSO_INPCB: u32 = 0x010;
-    let buf = macos_pcblist()?;
-    let rd32 = |o: usize| -> Option<u32> {
-        buf.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-    };
-    let rd16be = |o: usize| -> Option<u16> {
-        buf.get(o..o + 2).map(|b| u16::from_be_bytes(b.try_into().unwrap()))
-    };
-    let mut off = 0usize;
-    let mut cur: Option<bool> = None;
-    while off + 8 <= buf.len() {
-        let len = rd32(off)? as usize;
-        let kind = rd32(off + 4)?;
-        if len < 8 {
-            break;
-        }
-        if kind == XSO_INPCB {
-            // xinpcb_n: inp_fport at 16, inp_lport at 18 (network order).
-            let fport = rd16be(off + 16)?;
-            let lport = rd16be(off + 18)?;
-            cur = Some(lport == peer.port() && fport == local.port());
-        } else if kind == XSO_SOCKET {
-            if cur == Some(true) {
-                // xsocket_n: so_uid at 64.
-                return rd32(off + 64);
-            }
-            cur = None;
-        }
-        off += (len + 7) & !7;
+    // An unprivileged daemon cannot use sysctl net.inet.tcp.pcblist_n or
+    // netstat to see sockets of other processes: both return no socket
+    // rows to this binary. lsof does list sockets owned by the same user.
+    // The kernel NFS client socket is owned by kernel_task and is not
+    // listed by lsof. If lsof runs and does not show the client socket,
+    // treat the connection as the kernel client (root) and rely on the
+    // AUTH_SYS check. See the README limits.
+    let out = std::process::Command::new("/usr/sbin/lsof")
+        .args(["-nP", "-iTCP", "-sTCP:ESTABLISHED"])
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.is_empty() {
+        return None;
     }
-    None
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut saw_header = false;
+    for line in text.lines() {
+        if line.starts_with("COMMAND") {
+            saw_header = true;
+            continue;
+        }
+        let Some(name) = line.split_whitespace().last() else { continue };
+        let name = if name == "(ESTABLISHED)" {
+            line.split_whitespace().rev().nth(1).unwrap_or("")
+        } else {
+            name
+        };
+        let Some((left, right)) = name.split_once("->") else { continue };
+        let Some(lp) = lsof_endpoint_port(left) else { continue };
+        let Some(fp) = lsof_endpoint_port(right) else { continue };
+        if lp == peer.port() && fp == local.port() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 3 {
+                return None;
+            }
+            return uid_of_user(f[2]);
+        }
+    }
+    if saw_header || text.contains("COMMAND") {
+        // Client socket is not visible. Kernel NFS connections look like this.
+        return Some(0);
+    }
+    // lsof printed nothing useful.
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(0)
+    }
 }
 
 /// Returns the uid that owns the client end of the connection, if the OS
