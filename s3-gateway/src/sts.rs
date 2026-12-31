@@ -450,6 +450,20 @@ pub fn request_need(op: &str, path: &s3s::path::S3Path, query: Option<&str>) -> 
     policy::need_for(op, bucket, key, prefix.as_deref())
 }
 
+
+/// Source bucket and key of a copy, from the raw `x-amz-copy-source`
+/// header, decoded exactly as the CopyObject handler decodes it (s3s
+/// percent-decodes the whole value, so `%2F` is a key separator and
+/// `%2E%2E` is `..`).  None when the header is missing, malformed, or an
+/// access point / Outposts ARN, which the handler does not support.
+pub fn copy_source_of(headers: &http::HeaderMap) -> Option<(String, String)> {
+    let raw = headers.get("x-amz-copy-source")?.to_str().ok()?;
+    match s3s::dto::CopySource::parse(raw).ok()? {
+        s3s::dto::CopySource::Bucket { bucket, key, .. } => Some((bucket.to_string(), key.to_string())),
+        _ => None,
+    }
+}
+
 #[async_trait::async_trait]
 impl s3s::access::S3Access for GatewayAccess {
     async fn check(&self, cx: &mut s3s::access::S3AccessContext<'_>) -> s3s::S3Result<()> {
@@ -491,7 +505,23 @@ impl s3s::access::S3Access for GatewayAccess {
         };
         let Some(pol) = pol else { return Ok(()) };
         let op = cx.s3_op().name();
-        let need = request_need(op, cx.s3_path(), cx.uri().query());
+        // CopyObject reads one object and writes another: a restricted
+        // session needs read on the source (named in x-amz-copy-source)
+        // and write on the destination (the request path).  UploadPartCopy
+        // is not implemented by the gateway and stays unknown (denied).
+        let need = if op == "CopyObject" {
+            match (cx.s3_path(), copy_source_of(cx.headers())) {
+                (s3s::path::S3Path::Object { bucket, key }, Some((sb, sk))) => Need::Copy {
+                    src_bucket: sb,
+                    src_key: sk,
+                    dst_bucket: bucket.to_string(),
+                    dst_key: key.to_string(),
+                },
+                _ => Need::Unknown,
+            }
+        } else {
+            request_need(op, cx.s3_path(), cx.uri().query())
+        };
         let (bucket, key) = match cx.s3_path() {
             s3s::path::S3Path::Root => ("", ""),
             s3s::path::S3Path::Bucket { bucket } => (&**bucket, ""),

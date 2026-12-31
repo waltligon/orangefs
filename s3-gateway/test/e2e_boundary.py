@@ -169,6 +169,84 @@ def main():
     code = copy_code("secure/missing-copy.bin", "does-not-exist.bin")
     t.check("B15 CopyObject of a missing source fails with NoSuchKey", code in ("NoSuchKey", "404"), str(code))
 
+
+    # Delegated sessions: a scoped copy follows the same boundary rules as
+    # the same session's read of the source plus write of the destination.
+    bnd = os.environ.get("BOUNDARY", "on")
+
+    def delegated(scopes):
+        return hz.s3(hz.assume(hz.make_jwt(kid="k2", extra={"act": {"sub": "agent:copier"}, "ofs_scope": scopes})))
+
+    def dcopy(c, dst, src):
+        try:
+            c.copy_object(Bucket=B, Key=dst, CopySource=f"{B}/{src}")
+            return None
+        except Exception as e:  # noqa: BLE001
+            return getattr(e, "response", {}).get("Error", {}).get("Code", type(e).__name__)
+
+    def dput(c, key, data):
+        try:
+            c.put_object(Bucket=B, Key=key, Body=data)
+            return None
+        except Exception as e:  # noqa: BLE001
+            return getattr(e, "response", {}).get("Error", {}).get("Code", type(e).__name__)
+
+    def dget(c, key):
+        try:
+            c.get_object(Bucket=B, Key=key)["Body"].read()
+            return None
+        except Exception as e:  # noqa: BLE001
+            return getattr(e, "response", {}).get("Error", {}).get("Code", type(e).__name__)
+
+    ofs("pvfs2-xattr", "-s", "-k", "user.ofs.enc.policy", "-v",
+        "OFSENCPOL1;v=1;alg=A256GCM;cs=65536;kek=kek-b", f"{MNT}/s3/{B}/secure-b", check_rc=False)
+    h.put_object(Bucket=B, Key="secure-b/", Body=b"")
+    ofs("pvfs2-xattr", "-s", "-k", "user.ofs.enc.policy", "-v",
+        "OFSENCPOL1;v=1;alg=A256GCM;cs=65536;kek=kek-b", f"{MNT}/s3/{B}/secure-b")
+    kb = os.urandom(90_000)
+    h.put_object(Bucket=B, Key="secure-b/b.bin", Body=kb)
+
+    full = delegated(["read:bnd-bucket/*", "write:bnd-bucket/*"])
+    cases = [
+        ("B16 delegated copy plaintext -> encrypted prefix", "secure/d-plain-enc.bin", "root.bin", root),
+        ("B17 delegated copy encrypted -> plaintext root", "d-enc-plain.bin", "secure/a.bin", data2),
+        ("B18 delegated copy encrypted -> same key domain", "secure/deep/d-enc-enc.bin", "secure/a.bin", data2),
+        ("B19 delegated copy encrypted -> opt-out directory", "secure/open/d-enc-open.bin", "secure/a.bin", data2),
+        ("B20 delegated copy encrypted kek-a -> encrypted kek-b (other key domain)", "secure-b/d-a-b.bin", "secure/a.bin", data2),
+        ("B21 delegated copy encrypted kek-b -> encrypted kek-a (other key domain)", "secure/d-b-a.bin", "secure-b/b.bin", kb),
+    ]
+    for i, (name, dst, src, want) in enumerate(cases):
+        # reference: the same identity reading the source and writing the destination itself
+        rc_get = dget(full, src)
+        rc_put = dput(full, f"ref/{i}.bin" if not dst.startswith("secure") else dst.rsplit("/", 1)[0] + f"/ref-{i}.bin", want)
+        c = dcopy(full, dst, src)
+        same = (c is None) == (rc_get is None and rc_put is None)
+        content_ok = c is not None or get(dst) == want
+        t.check(f"{name} matches read+write by that session (boundary {bnd})",
+                same and content_ok, f"copy={c} get={rc_get} put={rc_put} content_ok={content_ok}")
+
+    # stored form follows the destination policy, as for full credentials
+    t.check(f"B22 delegated copy into the encrypted prefix is stored encrypted (boundary {bnd})",
+            is_cipher(f"/s3/{B}/secure/d-plain-enc.bin", root), "")
+    t.check(f"B23 delegated copy out to the plaintext root is stored as the destination policy says (boundary {bnd})",
+            get("d-enc-plain.bin") == data2 and is_plain(f"/s3/{B}/d-enc-plain.bin", data2),
+            "")
+
+    narrow = delegated(["read:bnd-bucket/secure/*", "write:bnd-bucket/secure/deep/*"])
+    c = dcopy(narrow, "d-narrow-out.bin", "secure/a.bin")
+    t.check(f"B24 delegated copy of an encrypted object to the plaintext root without write there -> AccessDenied (boundary {bnd})",
+            c == "AccessDenied" and get("d-narrow-out.bin") is None, str(c))
+    c = dcopy(narrow, "secure/deep/d-narrow.bin", "root.bin")
+    t.check(f"B25 delegated copy of a plaintext object into the encrypted prefix without read on the source -> AccessDenied (boundary {bnd})",
+            c == "AccessDenied" and get("secure/deep/d-narrow.bin") is None, str(c))
+    c = dcopy(narrow, "secure/deep/d-narrow-ok.bin", "secure/a.bin")
+    t.check(f"B26 delegated copy inside the encrypted prefix with read+write in scope succeeds (boundary {bnd})",
+            c is None and get("secure/deep/d-narrow-ok.bin") == data2, str(c))
+    nowrite = delegated(["read:bnd-bucket/*"])
+    c = dcopy(nowrite, "secure/open/d-ro.bin", "secure/a.bin")
+    t.check(f"B27 delegated copy into the opt-out directory without write scope -> AccessDenied (boundary {bnd})",
+            c == "AccessDenied" and get("secure/open/d-ro.bin") is None, str(c))
+
     npass = sum(1 for _, ok in t.results if ok)
     print(f"RESULT {npass}/{len(t.results)} passed (boundary {os.environ.get('BOUNDARY', 'on')})")
     return 0 if npass == len(t.results) else 1

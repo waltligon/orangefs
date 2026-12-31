@@ -715,6 +715,182 @@ def main():
     h.put_object(Bucket="h-stripe", Key="s4mplain/plain.bin", Body=b"p" * 5000)
     check("H7k without a policy or SSE header the striped sibling stays plaintext", raw("/s3/h-stripe/s4mplain/plain.bin") == b"p" * 5000)
 
+
+    # ------------------------------------------------------------ H9 delegated CopyObject
+    print("== H9. CopyObject for scoped delegated sessions")
+    from concurrent.futures import ThreadPoolExecutor
+    human9 = assume(make_jwt(kid="k2"))
+    h9 = s3(human9)
+    for b in ("h-copy", "h-copy-src", "h-copy-dst", "h-copy-other"):
+        h9.create_bucket(Bucket=b)
+    src_data = os.urandom(150_000)
+    h9.put_object(Bucket="h-copy", Key="inputs/data.bin", Body=src_data, Metadata={"origin": "inputs"})
+    h9.put_object(Bucket="h-copy", Key="other/private.txt", Body=b"not for the agent")
+    h9.put_object(Bucket="h-copy", Key="outputs/run-42/seed.txt", Body=b"seed")
+    h9.put_object(Bucket="h-copy-src", Key="a/file.bin", Body=b"cross bucket source")
+    h9.put_object(Bucket="h-copy-other", Key="a/file.bin", Body=b"other bucket")
+
+    def delegated(scopes):
+        return s3(assume(make_jwt(kid="k2", extra={"act": {"sub": AGENT}, "ofs_scope": scopes})))
+
+    def cp(c, dst_bucket, dst_key, source, **kw):
+        return code(lambda: c.copy_object(Bucket=dst_bucket, Key=dst_key, CopySource=source, **kw))
+
+    def body(bucket, key):
+        try:
+            return h9.get_object(Bucket=bucket, Key=key)["Body"].read()
+        except ClientError:
+            return None
+
+    ag = delegated(["read:h-copy/inputs/*", "write:h-copy/outputs/run-42/*", "read:h-copy-src/a/*",
+                    "write:h-copy-dst/in/*"])
+    r = cp(ag, "h-copy", "outputs/run-42/copy.bin", "h-copy/inputs/data.bin")
+    check("H9a delegated copy with read on source and write on destination succeeds",
+          r is None and body("h-copy", "outputs/run-42/copy.bin") == src_data, str(r))
+    r = cp(ag, "h-copy", "outputs/run-42/copy-replace.bin", "h-copy/inputs/data.bin",
+           MetadataDirective="REPLACE", Metadata={"origin": "replaced"}, ContentType="application/x-test")
+    md = h9.head_object(Bucket="h-copy", Key="outputs/run-42/copy-replace.bin") if r is None else {}
+    check("H9b delegated copy with MetadataDirective REPLACE succeeds and replaces metadata",
+          r is None and md.get("Metadata") == {"origin": "replaced"} and md.get("ContentType") == "application/x-test"
+          and body("h-copy", "outputs/run-42/copy-replace.bin") == src_data, f"{r} {md.get('Metadata')}")
+    md = h9.head_object(Bucket="h-copy", Key="outputs/run-42/copy.bin")
+    check("H9c delegated copy with MetadataDirective COPY (default) keeps source metadata",
+          md.get("Metadata") == {"origin": "inputs"}, str(md.get("Metadata")))
+    r = cp(ag, "h-copy-dst", "in/file.bin", "h-copy-src/a/file.bin")
+    check("H9d delegated cross-bucket copy succeeds when both buckets' scopes allow",
+          r is None and body("h-copy-dst", "in/file.bin") == b"cross bucket source", str(r))
+    r = cp(ag, "h-copy", "outputs/run-42/enc-src.bin", {"Bucket": "h-copy", "Key": "inputs/data.bin"})
+    check("H9e delegated copy with a dict CopySource succeeds", r is None and body("h-copy", "outputs/run-42/enc-src.bin") == src_data, str(r))
+
+    r = cp(ag, "h-copy", "outputs/run-42/leak.txt", "h-copy/other/private.txt")
+    check("H9f delegated copy without read on the source -> AccessDenied",
+          r == "AccessDenied" and body("h-copy", "outputs/run-42/leak.txt") is None, str(r))
+    r = cp(ag, "h-copy", "inputs/back.bin", "h-copy/inputs/data.bin")
+    check("H9g delegated copy without write on the destination -> AccessDenied",
+          r == "AccessDenied" and body("h-copy", "inputs/back.bin") is None, str(r))
+    r = cp(ag, "h-copy", "outputs/run-43/x.bin", "h-copy/inputs/data.bin")
+    check("H9h delegated copy to a sibling prefix outside the write scope -> AccessDenied", r == "AccessDenied", str(r))
+    r = cp(ag, "h-copy-other", "in/file.bin", "h-copy-src/a/file.bin")
+    check("H9i delegated cross-bucket copy into a bucket without a write scope -> AccessDenied", r == "AccessDenied", str(r))
+    r = cp(ag, "h-copy-dst", "in/other.bin", "h-copy-other/a/file.bin")
+    check("H9j delegated cross-bucket copy from a bucket without a read scope -> AccessDenied",
+          r == "AccessDenied" and body("h-copy-dst", "in/other.bin") is None, str(r))
+    r = cp(ag, "h-copy-src", "a/file.bin", "h-copy-dst/in/file.bin")
+    check("H9k delegated cross-bucket copy in the reverse direction -> AccessDenied", r == "AccessDenied", str(r))
+    wo = delegated(["write:h-copy/outputs/run-42/*"])
+    r = cp(wo, "h-copy", "outputs/run-42/w-only.bin", "h-copy/inputs/data.bin")
+    check("H9l delegated copy with only write on the destination -> AccessDenied", r == "AccessDenied", str(r))
+    ro = delegated(["read:h-copy/inputs/*", "read:h-copy/outputs/run-42/*"])
+    r = cp(ro, "h-copy", "outputs/run-42/r-only.bin", "h-copy/inputs/data.bin")
+    check("H9m delegated copy with read but no write on the destination -> AccessDenied", r == "AccessDenied", str(r))
+
+    # raw signed requests so the copy source can carry encodings boto3 would escape
+    from botocore.auth import SigV4Auth
+    from botocore.awsrequest import AWSRequest
+    from botocore.credentials import Credentials as BotoCreds
+    ag_creds = assume(make_jwt(kid="k2", extra={"act": {"sub": AGENT}, "ofs_scope":
+                      ["read:h-copy/inputs/*", "write:h-copy/outputs/run-42/*"]}))
+
+    def raw_copy(creds, dst_key, copy_source, dst_bucket="h-copy", extra=None):
+        url = f"{GW3}/{dst_bucket}/{urllib.parse.quote(dst_key, safe='/%')}"
+        req = AWSRequest(method="PUT", url=url, data=b"", headers={"x-amz-copy-source": copy_source,
+                         "x-amz-security-token": creds["SessionToken"],
+                         "x-amz-content-sha256": hashlib.sha256(b"").hexdigest(), **(extra or {})})
+        SigV4Auth(BotoCreds(creds["AccessKeyId"], creds["SecretAccessKey"], creds["SessionToken"]), "s3", "us-east-1").add_auth(req)
+        p = req.prepare()
+        try:
+            with urllib.request.urlopen(urllib.request.Request(p.url, data=b"", method="PUT", headers=dict(p.headers)),
+                                        context=SSL_CTX, timeout=30) as resp:
+                txt = resp.read().decode()
+                return "Error" if "<Error" in txt else None
+        except urllib.error.HTTPError as e:
+            txt = e.read().decode()
+            m = re.search(r"<Code>([^<]+)</Code>", txt)
+            mm = re.search(r"<Message>([^<]+)</Message>", txt)
+            raw_copy.last = (mm.group(1) if mm else "")
+            return m.group(1) if m else str(e.code)
+
+    import urllib.parse
+    r = raw_copy(ag_creds, "outputs/run-42/raw-ok.bin", "/h-copy/inputs%2Fdata.bin")
+    check("H9n raw delegated copy with an encoded slash in the source, inside the read scope, succeeds",
+          r is None and body("h-copy", "outputs/run-42/raw-ok.bin") == src_data, str(r))
+    escapes = {
+        "H9o source ../ escape (inputs/../other/private.txt)": "/h-copy/inputs/../other/private.txt",
+        "H9p source ../ escape with encoded dots (inputs/%2E%2E/other/private.txt)": "/h-copy/inputs/%2E%2E/other/private.txt",
+        "H9q source ../ escape with encoded slashes (inputs%2F..%2Fother%2Fprivate.txt)": "/h-copy/inputs%2F..%2Fother%2Fprivate.txt",
+        "H9r source ../ escape fully encoded": "/h-copy/inputs%2F%2E%2E%2Fother%2Fprivate.txt",
+        "H9s source with an encoded leading ../": "h-copy/%2E%2E/h-copy/other/private.txt",
+        "H9t source ./ segment": "/h-copy/inputs/./data.bin",
+        "H9u source empty segment (encoded slash doubled)": "/h-copy/inputs%2F%2Fdata.bin",
+    }
+    for name, srcv in escapes.items():
+        dst = "outputs/run-42/escape-" + name.split()[0].lower() + ".bin"
+        r = raw_copy(ag_creds, dst, srcv)
+        check(f"{name} -> AccessDenied", r == "AccessDenied" and body("h-copy", dst) is None, f"{r} src={srcv}")
+    r = raw_copy(ag_creds, "outputs/run-42/no-src.bin", "")
+    check("H9v delegated copy with an empty copy source -> AccessDenied", r == "AccessDenied", str(r))
+    r = cp(ag, "h-copy", "outputs/run-42/../inputs/dd.bin", "h-copy/inputs/data.bin")
+    check("H9w delegated copy with ../ in the destination -> AccessDenied",
+          r == "AccessDenied" and body("h-copy", "inputs/dd.bin") is None, str(r))
+
+    r = cp(ag, "h-copy", "outputs/run-42/missing.bin", "h-copy/inputs/missing.bin")
+    check("H9x delegated copy of a missing source inside the scope -> NoSuchKey", r == "NoSuchKey", str(r))
+    up = ag.create_multipart_upload(Bucket="h-copy", Key="outputs/run-42/upc.bin")["UploadId"]
+    r = code(lambda: ag.upload_part_copy(Bucket="h-copy", Key="outputs/run-42/upc.bin", UploadId=up, PartNumber=1,
+                                        CopySource="h-copy/inputs/data.bin"))
+    code(lambda: ag.abort_multipart_upload(Bucket="h-copy", Key="outputs/run-42/upc.bin", UploadId=up))
+    check("H9y delegated UploadPartCopy stays refused (not implemented by the gateway)", r in ("AccessDenied", "NotImplemented"), str(r))
+    r = raw_copy(ag_creds, "outputs/run-42/range.bin", "/h-copy/inputs/data.bin", extra={"x-amz-copy-source-range": "bytes=0-99"})
+    check("H9z delegated copy with x-amz-copy-source-range follows the same rule (allowed here)",
+          r is None and body("h-copy", "outputs/run-42/range.bin") in (src_data, src_data[:100]), str(r))
+    r = raw_copy(ag_creds, "outputs/run-42/range-deny.bin", "/h-copy/other/private.txt", extra={"x-amz-copy-source-range": "bytes=0-3"})
+    check("H9z2 delegated range copy without read on the source -> AccessDenied", r == "AccessDenied", str(r))
+
+    # full credentials: unchanged, including paths the backend rejects as invalid keys
+    r = cp(h9, "h-copy", "full/copy.bin", "h-copy/other/private.txt")
+    check("H9z3 full-credential copy across prefixes still succeeds", r is None and body("h-copy", "full/copy.bin") == b"not for the agent", str(r))
+    full_creds = human9
+    r = raw_copy(full_creds, "full/dotdot.bin", "/h-copy/inputs/../other/private.txt")
+    check("H9z4 full-credential copy with ../ in the source is still rejected as an invalid key (InvalidArgument)",
+          r == "InvalidArgument", str(r))
+
+    # concurrent delegated copies while the source is deleted and re-created
+    race_src = os.urandom(400_000)
+    h9.put_object(Bucket="h-copy", Key="inputs/race.bin", Body=race_src)
+    stop = {"v": False}
+    bad = []
+
+    def deleter():
+        while not stop["v"]:
+            h9.delete_object(Bucket="h-copy", Key="inputs/race.bin")
+            h9.put_object(Bucket="h-copy", Key="inputs/race.bin", Body=race_src)
+
+    def copier(i):
+        out = []
+        for j in range(15):
+            k = f"outputs/run-42/race-{i}-{j}.bin"
+            c = cp(ag, "h-copy", k, "h-copy/inputs/race.bin")
+            if c is None:
+                out.append((k, body("h-copy", k) == race_src))
+            else:
+                out.append((k, c in ("NoSuchKey", "InternalError")))
+                if c not in ("NoSuchKey", "InternalError"):
+                    out.append((k + ":" + str(c), False))
+        return out
+
+    with ThreadPoolExecutor(6) as ex:
+        fd = ex.submit(deleter)
+        res = [x for part in ex.map(copier, range(4)) for x in part]
+        stop["v"] = True
+        fd.result()
+    bad = [k for k, ok in res if not ok]
+    alive = gw3_log()
+    check("H9z5 concurrent delegated copies while the source is deleted/re-created: every copy is complete or cleanly refused",
+          not bad, str(bad[:5]))
+    check("H9z6 gateway still serving after concurrent copy + delete",
+          h9.head_object(Bucket="h-copy", Key="inputs/data.bin")["ContentLength"] == len(src_data))
+    h9.put_object(Bucket="h-copy", Key="inputs/race.bin", Body=race_src)
+
     interop(h)
 
     npass = sum(1 for _, ok in results if ok)
