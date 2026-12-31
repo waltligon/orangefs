@@ -72,6 +72,8 @@ orangefs_mount_t *ofs_mount_table_find_point(ofs_mount_table_t *table,
         return NULL;
     for (i = 0; i < table->count; i++)
     {
+        if (table->mounts[i].state == OFS_MOUNT_STATE_STOPPED)
+            continue;
         if (ci_equal(table->mounts[i].cfg.mount_point, norm))
             return &table->mounts[i];
     }
@@ -158,4 +160,89 @@ uint32_t ofs_mount_volume_serial(const ofs_mount_config_t *cfg,
         h *= 16777619u;
     }
     return h;
+}
+
+int ofs_mount_table_add(ofs_mount_table_t *table,
+                        const ofs_mount_config_t *cfg,
+                        orangefs_mount_t **out_mount)
+{
+    int i, slot = -1;
+    orangefs_mount_t *m;
+
+    if (table == NULL || cfg == NULL)
+        return -1;
+    if (ofs_mount_table_find_point(table, cfg->mount_point) != NULL)
+        return -1;
+
+    for (i = 0; i < table->count; i++)
+    {
+        if (table->mounts[i].state == OFS_MOUNT_STATE_STOPPED ||
+            table->mounts[i].state == OFS_MOUNT_STATE_FAILED)
+        {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0)
+    {
+        if (table->count >= OFS_MAX_MOUNTS)
+            return -1;
+        slot = table->count++;
+    }
+
+    m = &table->mounts[slot];
+    memset(m, 0, sizeof(*m));
+    m->index = slot;
+    m->cfg = *cfg;
+    m->state = OFS_MOUNT_STATE_CONFIGURED;
+    m->fs_id = 0;
+    if (out_mount != NULL)
+        *out_mount = m;
+    return 0;
+}
+
+int ofs_mount_table_remove_point(ofs_mount_table_t *table,
+                                 const char *mount_point,
+                                 ofs_mount_stop_fn stop, void *arg)
+{
+    orangefs_mount_t *m;
+
+    m = ofs_mount_table_find_point(table, mount_point);
+    if (m == NULL)
+        return -1;
+
+    if (stop != NULL && (m->state == OFS_MOUNT_STATE_RUNNING ||
+                         m->state == OFS_MOUNT_STATE_RESOLVED))
+        stop(m, arg);
+
+    m->state = OFS_MOUNT_STATE_STOPPED;
+    m->file_system = NULL;
+    m->backend = NULL;
+    m->fs_id = 0;
+    m->root_handle = 0;
+    return 0;
+}
+
+void ofs_mount_table_snapshot_active(const ofs_mount_table_t *table,
+                                     ofs_mount_list_t *out)
+{
+    int i;
+
+    if (out == NULL)
+        return;
+    ofs_mount_list_init(out);
+    if (table == NULL)
+        return;
+
+    for (i = 0; i < table->count; i++)
+    {
+        const orangefs_mount_t *m = &table->mounts[i];
+
+        if ((m->state == OFS_MOUNT_STATE_RUNNING ||
+             m->state == OFS_MOUNT_STATE_RESOLVED) &&
+            out->count < OFS_MAX_MOUNTS)
+        {
+            out->mounts[out->count++] = m->cfg;
+        }
+    }
 }

@@ -40,4 +40,11 @@ int add_users(PORANGEFS_OPTIONS options,
               char *error_msg,
               unsigned int error_msg_len);
 
+
+/* Re-read only the mount specifications (following include-dir) from
+   orangefs.cfg without mutating live options or user_list. */
+int get_config_mounts(ofs_mount_list_t *mounts,
+                      char *error_msg,
+                      unsigned int error_msg_len);
+
 #endif

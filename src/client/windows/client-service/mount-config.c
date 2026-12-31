@@ -601,3 +601,70 @@ const ofs_mount_config_t *ofs_mount_list_find(const ofs_mount_list_t *list,
     }
     return NULL;
 }
+
+int ofs_mount_config_equal(const ofs_mount_config_t *a,
+                           const ofs_mount_config_t *b)
+{
+    if (a == NULL || b == NULL)
+        return 0;
+    if (!ci_equal(a->mount_point, b->mount_point))
+        return 0;
+    if (a->is_drive != b->is_drive ||
+        a->fs_kind != b->fs_kind ||
+        a->security_mode != b->security_mode ||
+        a->read_only != b->read_only)
+        return 0;
+    if (strcmp(a->fs_name, b->fs_name) != 0 ||
+        strcmp(a->server, b->server) != 0 ||
+        strcmp(a->root, b->root) != 0 ||
+        strcmp(a->volume_label, b->volume_label) != 0 ||
+        strcmp(a->key_file, b->key_file) != 0 ||
+        strcmp(a->signing_alg, b->signing_alg) != 0)
+        return 0;
+    return 1;
+}
+
+int ofs_mount_diff_compute(const ofs_mount_list_t *current,
+                           const ofs_mount_list_t *desired,
+                           ofs_mount_diff_t *diff)
+{
+    int i;
+
+    if (current == NULL || desired == NULL || diff == NULL)
+        return -1;
+    if (current->count < 0 || current->count > OFS_MAX_MOUNTS ||
+        desired->count < 0 || desired->count > OFS_MAX_MOUNTS)
+        return -1;
+
+    ofs_mount_list_init(&diff->added);
+    ofs_mount_list_init(&diff->removed);
+    ofs_mount_list_init(&diff->modified_old);
+    ofs_mount_list_init(&diff->modified_new);
+
+    for (i = 0; i < current->count; i++)
+    {
+        const ofs_mount_config_t *cur = &current->mounts[i];
+        const ofs_mount_config_t *des =
+            ofs_mount_list_find(desired, cur->mount_point);
+
+        if (des == NULL)
+        {
+            diff->removed.mounts[diff->removed.count++] = *cur;
+        }
+        else if (!ofs_mount_config_equal(cur, des))
+        {
+            diff->modified_old.mounts[diff->modified_old.count++] = *cur;
+            diff->modified_new.mounts[diff->modified_new.count++] = *des;
+        }
+    }
+
+    for (i = 0; i < desired->count; i++)
+    {
+        const ofs_mount_config_t *des = &desired->mounts[i];
+
+        if (ofs_mount_list_find(current, des->mount_point) == NULL)
+            diff->added.mounts[diff->added.count++] = *des;
+    }
+
+    return 0;
+}

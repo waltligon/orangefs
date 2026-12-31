@@ -98,4 +98,24 @@ int ofs_mount_list_validate(const ofs_mount_list_t *list,
 const ofs_mount_config_t *ofs_mount_list_find(const ofs_mount_list_t *list,
                                               const char *mount_point);
 
+
+/* Compare two normalized mount configurations for equality (mount_point
+   is compared case-insensitively; all other fields are exact). */
+int ofs_mount_config_equal(const ofs_mount_config_t *a,
+                           const ofs_mount_config_t *b);
+
+/* Result of comparing a running mount list against a desired config list. */
+typedef struct {
+    ofs_mount_list_t added;
+    ofs_mount_list_t removed;
+    ofs_mount_list_t modified_old;
+    ofs_mount_list_t modified_new;
+} ofs_mount_diff_t;
+
+/* Compute added, removed, and modified mounts between current and desired.
+   Unchanged mounts are omitted from all four lists. Returns 0 or -1. */
+int ofs_mount_diff_compute(const ofs_mount_list_t *current,
+                           const ofs_mount_list_t *desired,
+                           ofs_mount_diff_t *diff);
+
 #endif
