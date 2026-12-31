@@ -141,7 +141,7 @@ fn managed_write_refuses_a_planted_link() {
     let g = checked(&profile_with(|_| {})).unwrap();
     assert!(write_managed(&base, "fs.org-b.example", &g).is_err());
     std::fs::remove_file(base.join("managed.d")).unwrap();
-    assert!(write_managed(&base, "fs.org-b.example", &g).unwrap());
-    assert!(!write_managed(&base, "fs.org-b.example", &g).unwrap(), "unchanged write must not ask for a restart");
+    assert!(write_managed(&base, "fs.org-b.example", &g).unwrap().global_changed);
+    assert!(write_managed(&base, "fs.org-b.example", &g).unwrap().is_empty(), "unchanged write must not ask for a restart");
     let _ = std::fs::remove_dir_all(&base);
 }

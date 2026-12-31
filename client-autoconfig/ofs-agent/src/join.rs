@@ -95,7 +95,7 @@ fn regenerate_managed(
     base: &ofs_profile::schema::ClientProfile,
     username: &str,
     key_path: &Path,
-) -> Result<bool> {
+) -> Result<crate::config_out::ManagedDiff> {
     let host = host_of(entity);
     let mut enabled = std::collections::BTreeSet::new();
     for (_, st) in joined_users(dir) {
@@ -107,10 +107,27 @@ fn regenerate_managed(
     if enabled.is_empty() {
         crate::protect::refuse_link(&win)?;
         let existed = win.exists();
+        let mounts_path = dir.join(format!("managed-{host}.mounts.json"));
+        let prev_mounts: Vec<crate::config_out::MountEntry> = std::fs::read(&mounts_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
         let _ = std::fs::remove_file(&win);
         let _ = std::fs::remove_file(dir.join(format!("managed-{host}.conf")));
         let _ = std::fs::remove_file(dir.join(format!("managed-{host}.tab")));
-        return Ok(existed);
+        let _ = std::fs::remove_file(dir.join(format!("managed-{host}.linux.tab")));
+        let _ = std::fs::remove_file(&mounts_path);
+        let diff = crate::config_out::ManagedDiff {
+            global_changed: existed,
+            added: Vec::new(),
+            removed: prev_mounts,
+            modified: Vec::new(),
+        };
+        let _ = crate::config_out::write_atomic(
+            &dir.join("mount-delta.json"),
+            &serde_json::to_vec_pretty(&diff)?,
+        );
+        return Ok(diff);
     }
     let mut profile = base.clone();
     profile.mounts.retain(|m| enabled.contains(&m.id));
@@ -125,19 +142,13 @@ fn regenerate_managed(
         &dir.join("ca-bundle.pem"),
         &dir.join(format!("managed-{host}.tab")),
     )?;
-    let changed = write_managed(dir, &host, &generated)?;
+    let diff = write_managed(dir, &host, &generated)?;
     crate::protect::restrict_managed_dir(&dir.join("managed.d"))?;
-    Ok(changed)
+    Ok(diff)
 }
 
-/// Restart the shared client only when its configuration changed. Otherwise
-/// ask it to drop cached credentials, which keeps every mount up.
-fn apply_managed(changed: bool) {
-    if changed {
-        crate::apply::restart_client();
-    } else {
-        crate::apply::reload_credentials();
-    }
+fn apply_managed(dir: &Path, diff: &crate::config_out::ManagedDiff) {
+    crate::apply::apply_diff(dir, diff);
 }
 
 pub fn state_dir() -> PathBuf {
@@ -380,7 +391,7 @@ pub fn join(url: &str, mounts: &[String], headless: bool) -> Result<AgentState> 
         state.username.as_deref().unwrap_or("user"),
         &key_path,
     )?;
-    apply_managed(changed);
+    apply_managed(&dir, &changed);
     Ok(state)
 }
 
@@ -502,7 +513,7 @@ fn leave_locked() -> Result<()> {
         let _ = name;
     }
     let user_name = local_user_name().ok();
-    let mut changed = false;
+    let mut changed = crate::config_out::ManagedDiff::default();
     if let Some(entity) = state.entity_id.as_ref() {
         let host = host_of(entity);
         if let Some(user_name) = user_name {
@@ -521,10 +532,10 @@ fn leave_locked() -> Result<()> {
                 state.username.as_deref().unwrap_or("user"),
                 &user.join("device.key"),
             )?,
-            None => false,
+            None => crate::config_out::ManagedDiff::default(),
         };
     }
-    apply_managed(changed);
+    apply_managed(&dir, &changed);
     Ok(())
 }
 
@@ -624,7 +635,7 @@ pub fn pending_auth_url() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-pub fn rewrite_mounts(enabled: &[String]) -> Result<()> {
+pub fn rewrite_mounts(enabled: &[String]) -> Result<crate::config_out::ManagedDiff> {
     // The caller's selection is already saved in its state.json; the
     // managed file is the union over every joined user.
     let _ = enabled;
@@ -644,8 +655,8 @@ pub fn rewrite_mounts(enabled: &[String]) -> Result<()> {
         state.username.as_deref().unwrap_or("user"),
         &user.join("device.key"),
     )?;
-    apply_managed(changed);
-    Ok(())
+    apply_managed(&dir, &changed);
+    Ok(changed)
 }
 
 struct Idp {

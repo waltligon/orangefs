@@ -2,10 +2,39 @@ use anyhow::Result;
 use ofs_profile::schema::ClientProfile;
 use std::path::Path;
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MountEntry {
+    pub id: String,
+    pub name: String,
+    pub point: String,
+    pub uri: String,
+    pub root: String,
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ManagedDiff {
+    pub global_changed: bool,
+    pub added: Vec<MountEntry>,
+    pub removed: Vec<MountEntry>,
+    pub modified: Vec<(MountEntry, MountEntry)>,
+}
+
+impl ManagedDiff {
+    pub fn is_empty(&self) -> bool {
+        !self.global_changed
+            && self.added.is_empty()
+            && self.removed.is_empty()
+            && self.modified.is_empty()
+    }
+}
+
 pub struct GeneratedConfig {
     pub windows: String,
     pub mac: String,
     pub mac_tab: String,
+    pub linux_tab: String,
+    pub mounts: Vec<MountEntry>,
 }
 
 /// Quote one Windows config token. The client parser treats a quote only
@@ -119,6 +148,10 @@ pub fn generate(
     mac.push_str(&format!("# lease username {username}\n"));
 
     let mut mac_tab = String::new();
+    let mut linux_tab = String::new();
+    let mut mounts = Vec::new();
+    let linux_base = std::env::var("ORANGEFS_LINUX_MOUNT_BASE")
+        .unwrap_or_else(|_| "/mnt/orangefs".to_string());
     for mount in &profile.mounts {
         let server = profile
             .servers
@@ -132,26 +165,64 @@ pub fn generate(
             .and_then(|m| m.dir.clone())
             .unwrap_or_else(|| mount.id.clone());
         let local = format!("/{name}");
-        mac_tab.push_str(&format!(
-            "{server}/{} {local} pvfs2 defaults 0 0\n",
-            mount.fs
-        ));
-        mac.push_str(&format!("\n[export {name}]\n"));
-        mac.push_str("backend = orangefs\n");
+        let uri = format!("{server}/{}", mount.fs);
+        mac_tab.push_str(&format!("{uri} {local} pvfs2 defaults 0 0
+"));
+        let linux_point = format!("{}/{name}", linux_base.trim_end_matches('/'));
+        let opts = if mount.read_only { "ro" } else { "defaults" };
+        linux_tab.push_str(&format!("{uri} {linux_point} pvfs2 {opts} 0 0
+"));
+        mac.push_str(&format!("
+[export {name}]
+"));
+        mac.push_str("backend = orangefs
+");
         mac.push_str(&format!(
-            "tabfile = {}\n",
+            "tabfile = {}
+",
             quote_mac(&tab_path.display().to_string())
         ));
-        mac.push_str(&format!("fs = {local}\n"));
+        mac.push_str(&format!("fs = {local}
+"));
         if mount.read_only {
-            mac.push_str("read_only = true\n");
+            mac.push_str("read_only = true
+");
         }
+        let point = if cfg!(windows) {
+            let label = mount.label.clone().unwrap_or_else(|| mount.id.clone());
+            mount
+                .windows
+                .as_ref()
+                .and_then(|w| w.drive.clone())
+                .unwrap_or_else(|| {
+                    let dir = mount
+                        .windows
+                        .as_ref()
+                        .and_then(|w| w.dir.clone())
+                        .unwrap_or_else(|| label.clone());
+                    format!("C:\\Users\\%USERNAME%\\OrangeFS\\{dir}")
+                })
+        } else if cfg!(target_os = "macos") {
+            local.clone()
+        } else {
+            linux_point
+        };
+        mounts.push(MountEntry {
+            id: mount.id.clone(),
+            name,
+            point,
+            uri,
+            root: mount.root.clone(),
+            read_only: mount.read_only,
+        });
     }
     let _ = host;
     GeneratedConfig {
         windows,
         mac,
         mac_tab,
+        linux_tab,
+        mounts,
     }
 }
 
@@ -229,23 +300,80 @@ pub fn generate_checked(
 /// renamed into place, so the client never parses a half-written file.
 /// Returns true when the Windows managed file changed; callers restart the
 /// shared client service only then.
+fn global_lines(cfg_text: &str) -> Vec<&str> {
+    cfg_text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("mount "))
+        .collect()
+}
+
+/// Compute the mount delta between a previous mount table and a new one.
+pub fn diff_mounts(
+    prev_global: Option<&str>,
+    new_global: &str,
+    prev_mounts: &[MountEntry],
+    new_mounts: &[MountEntry],
+) -> ManagedDiff {
+    let global_changed = match prev_global {
+        None => true,
+        Some(pg) => global_lines(pg) != global_lines(new_global),
+    };
+    let mut prev_map: std::collections::BTreeMap<&str, &MountEntry> =
+        prev_mounts.iter().map(|m| (m.id.as_str(), m)).collect();
+    let mut added = Vec::new();
+    let mut modified = Vec::new();
+    for nm in new_mounts {
+        match prev_map.remove(nm.id.as_str()) {
+            None => added.push(nm.clone()),
+            Some(pm) if pm != nm => modified.push((pm.clone(), nm.clone())),
+            Some(_) => {}
+        }
+    }
+    let removed: Vec<MountEntry> = prev_map.into_values().cloned().collect();
+    ManagedDiff {
+        global_changed,
+        added,
+        removed,
+        modified,
+    }
+}
+
 pub fn write_managed(
     state_dir: &Path,
     entity_host: &str,
     generated: &GeneratedConfig,
-) -> Result<bool> {
+) -> Result<ManagedDiff> {
     crate::protect::refuse_link(state_dir)?;
     let win_dir = state_dir.join("managed.d");
     std::fs::create_dir_all(&win_dir)?;
     crate::protect::refuse_link(&win_dir)?;
     let win = win_dir.join(format!("{entity_host}.cfg"));
-    let changed = std::fs::read(&win).ok().as_deref() != Some(generated.windows.as_bytes());
+    let prev_win = std::fs::read_to_string(&win).ok();
+    let mounts_json_path = state_dir.join(format!("managed-{entity_host}.mounts.json"));
+    let prev_mounts: Vec<MountEntry> = std::fs::read(&mounts_json_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+
+    let diff = diff_mounts(
+        prev_win.as_deref(),
+        &generated.windows,
+        &prev_mounts,
+        &generated.mounts,
+    );
+
     write_atomic(&win, generated.windows.as_bytes())?;
     let mac = state_dir.join(format!("managed-{entity_host}.conf"));
     write_atomic(&mac, generated.mac.as_bytes())?;
     let tab = state_dir.join(format!("managed-{entity_host}.tab"));
     write_atomic(&tab, generated.mac_tab.as_bytes())?;
-    Ok(changed)
+    let ltab = state_dir.join(format!("managed-{entity_host}.linux.tab"));
+    write_atomic(&ltab, generated.linux_tab.as_bytes())?;
+    write_atomic(&mounts_json_path, &serde_json::to_vec_pretty(&generated.mounts)?)?;
+    let delta_path = state_dir.join("mount-delta.json");
+    write_atomic(&delta_path, &serde_json::to_vec_pretty(&diff)?)?;
+    Ok(diff)
 }
 
 /// Replace `path` without following a link planted at that name.

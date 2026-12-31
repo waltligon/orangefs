@@ -178,7 +178,29 @@ client-autoconfig/scripts/lab-up.sh /tmp/ofs-lab
 prints a join URL for later Windows and Mac integration tests. The lab
 uses a local test IdP, not TrustEdge.
 
-## Per-mount changes without a restart (not implemented)
+## Per-mount changes without a restart (implemented)
+
+`ofs-agent` computes a structured `ManagedDiff` (distinguishing global
+configuration changes from mount-only deltas) whenever `mounts.set`,
+`mounts.add`, `mounts.remove`, `join`, or `leave` updates the managed
+configuration, and writes `mount-delta.json` plus per-platform mount tables
+(`managed.d/<host>.cfg`, `managed-<host>.conf`, `managed-<host>.tab`,
+`managed-<host>.linux.tab`, `managed-<host>.mounts.json`):
+
+- **Windows**: When only mount entries change, `ofs-agent` signals
+  `Global\OrangeFSClientReloadMounts` (without restarting the shared client
+  service). If an older Windows client binary does not have that event open,
+  `ofs-agent` falls back to restarting `OrangeFS Client`.
+- **macOS**: Hot-unmounts removed exports via `ofs-mount.sh unmount <name>`
+  and hot-mounts added exports via `ofs-mount.sh mount <name>`, leaving
+  unaffected exports mounted.
+- **Linux**: Hot-unmounts removed mounts via `umount <point>` and mounts added
+  entries via `mount -t pvfs2 <uri> <point>` (or delegates to the optional
+  `ORANGEFS_MOUNT_HELPER` hook when configured).
+- **Global keyword changes** (`user-mode`, `security-mode`, `cert-dir-prefix`,
+  `key-file`, `ca-file`, `security-timeout`) still trigger a service restart.
+
+(Previous design note below retained for reference:)
 
 Today any change to `managed.d` restarts the shared client service, which
 briefly drops every user's mounts. A small change in the client would avoid
