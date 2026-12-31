@@ -1,19 +1,88 @@
-//! Owner uid of the process (or kernel) that holds the client end of an
-//! accepted loopback TCP connection.
+//! Peer credential identification for loopback TCP and Unix domain sockets.
 //!
-//! TCP has no SO_PEERCRED, so the owner is looked up in the kernel's TCP
-//! PCB list: /proc/net/tcp{,6} on Linux, and sysctl net.inet.tcp.pcblist_n
-//! on macOS. The client socket is the one whose local port is the peer
-//! port of the accepted socket and whose foreign port is our local port.
+//! On Unix domain sockets, the kernel directly authenticates the connecting
+//! process's effective UID (`getpeereid` on macOS, `SO_PEERCRED` on Linux).
+//!
+//! On loopback TCP:
+//! - Linux reads `/proc/net/tcp` and `/proc/net/tcp6`.
+//! - macOS first queries `sysctl net.inet.tcp.pcblist_n` (which returns all
+//!   sockets when running as root), then falls back to `lsof` to positively
+//!   identify sockets owned by the daemon's own user.  If the client socket
+//!   is NOT visible to `lsof`:
+//!     * `peer.port() < 1024` (reserved port): only root / kernel_task can
+//!       bind < 1024 on macOS, so this is accepted as uid 0.
+//!     * `peer.port() >= 1024`: FAIL CLOSED (`None`) unless a per-session
+//!       128-bit mount capability token is active (`caller::has_mount_token()`),
+//!       which prevents unauthorized local users from mounting or guessing
+//!       random-generation filehandles even when `mount_nfs -o noresvport` is
+//!       used unprivileged.
 
 use std::net::SocketAddr;
+#[cfg(unix)]
+use std::os::unix::io::RawFd;
+
+#[cfg(target_os = "linux")]
+pub fn unix_peer_uid(fd: RawFd) -> Option<u32> {
+    #[repr(C)]
+    struct UCred {
+        pid: i32,
+        uid: u32,
+        gid: u32,
+    }
+    const SOL_SOCKET: i32 = 1;
+    const SO_PEERCRED: i32 = 17;
+    extern "C" {
+        fn getsockopt(
+            sockfd: i32,
+            level: i32,
+            optname: i32,
+            optval: *mut std::ffi::c_void,
+            optlen: *mut u32,
+        ) -> i32;
+    }
+    let mut cred = UCred { pid: 0, uid: u32::MAX, gid: u32::MAX };
+    let mut len = std::mem::size_of::<UCred>() as u32;
+    let rc = unsafe {
+        getsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_PEERCRED,
+            (&mut cred as *mut UCred).cast(),
+            &mut len,
+        )
+    };
+    if rc == 0 && len as usize == std::mem::size_of::<UCred>() {
+        Some(cred.uid)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn unix_peer_uid(fd: RawFd) -> Option<u32> {
+    extern "C" {
+        fn getpeereid(fildes: std::ffi::c_int, euid: *mut u32, egid: *mut u32) -> std::ffi::c_int;
+    }
+    let mut euid: u32 = u32::MAX;
+    let mut egid: u32 = u32::MAX;
+    let rc = unsafe { getpeereid(fd, &mut euid, &mut egid) };
+    if rc == 0 {
+        Some(euid)
+    } else {
+        None
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub fn unix_peer_uid(_fd: RawFd) -> Option<u32> {
+    None
+}
 
 #[cfg(target_os = "linux")]
 fn parse_proc_addr(s: &str) -> Option<(Vec<u8>, u16)> {
     let (a, p) = s.split_once(':')?;
     let port = u16::from_str_radix(p, 16).ok()?;
     let mut bytes = Vec::new();
-    // Each 32-bit word is stored in host byte order.
     for i in (0..a.len()).step_by(8) {
         let w = u32::from_str_radix(a.get(i..i + 8)?, 16).ok()?;
         bytes.extend_from_slice(&w.to_ne_bytes());
@@ -57,6 +126,61 @@ fn linux_peer_uid(local: SocketAddr, peer: SocketAddr) -> Option<u32> {
 }
 
 #[cfg(target_os = "macos")]
+extern "C" {
+    fn sysctlbyname(
+        name: *const std::ffi::c_char,
+        oldp: *mut std::ffi::c_void,
+        oldlenp: *mut usize,
+        newp: *mut std::ffi::c_void,
+        newlen: usize,
+    ) -> std::ffi::c_int;
+}
+
+#[cfg(target_os = "macos")]
+fn macos_pcblist_uid(local: SocketAddr, peer: SocketAddr) -> Option<u32> {
+    const XSO_SOCKET: u32 = 0x001;
+    const XSO_INPCB: u32 = 0x010;
+    let name = std::ffi::CString::new("net.inet.tcp.pcblist_n").ok()?;
+    let mut len: usize = 0;
+    if unsafe { sysctlbyname(name.as_ptr(), std::ptr::null_mut(), &mut len, std::ptr::null_mut(), 0) } != 0 {
+        return None;
+    }
+    len += len / 8 + 4096;
+    let mut buf = vec![0u8; len];
+    if unsafe { sysctlbyname(name.as_ptr(), buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) } != 0 {
+        return None;
+    }
+    buf.truncate(len);
+    let rd32 = |o: usize| -> Option<u32> {
+        buf.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+    };
+    let rd16be = |o: usize| -> Option<u16> {
+        buf.get(o..o + 2).map(|b| u16::from_be_bytes(b.try_into().unwrap()))
+    };
+    let mut off = 0usize;
+    let mut cur: Option<bool> = None;
+    while off + 8 <= buf.len() {
+        let rlen = rd32(off)? as usize;
+        let kind = rd32(off + 4)?;
+        if rlen < 8 {
+            break;
+        }
+        if kind == XSO_INPCB {
+            let fport = rd16be(off + 16)?;
+            let lport = rd16be(off + 18)?;
+            cur = Some(lport == peer.port() && fport == local.port());
+        } else if kind == XSO_SOCKET {
+            if cur == Some(true) {
+                return rd32(off + 64);
+            }
+            cur = None;
+        }
+        off += (rlen + 7) & !7;
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
 fn lsof_endpoint_port(s: &str) -> Option<u16> {
     let s = s.trim_end_matches(|c: char| c == ')');
     s.rsplit_once(':')?.1.parse().ok()
@@ -70,10 +194,7 @@ fn uid_of_user(name: &str) -> Option<u32> {
     if let Ok(uid) = name.parse::<u32>() {
         return Some(uid);
     }
-    let out = std::process::Command::new("/usr/bin/id")
-        .args(["-u", name])
-        .output()
-        .ok()?;
+    let out = std::process::Command::new("/usr/bin/id").args(["-u", name]).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -82,13 +203,12 @@ fn uid_of_user(name: &str) -> Option<u32> {
 
 #[cfg(target_os = "macos")]
 fn macos_peer_uid(local: SocketAddr, peer: SocketAddr) -> Option<u32> {
-    // An unprivileged daemon cannot use sysctl net.inet.tcp.pcblist_n or
-    // netstat to see sockets of other processes: both return no socket
-    // rows to this binary. lsof does list sockets owned by the same user.
-    // The kernel NFS client socket is owned by kernel_task and is not
-    // listed by lsof. If lsof runs and does not show the client socket,
-    // treat the connection as the kernel client (root) and rely on the
-    // AUTH_SYS check. See the README limits.
+    // 1. If running with privileges (e.g. LaunchDaemon as root), pcblist_n
+    //    returns the exact owner uid for every local TCP socket.
+    if let Some(uid) = macos_pcblist_uid(local, peer) {
+        return Some(uid);
+    }
+    // 2. Otherwise query lsof for sockets visible to our user.
     let out = std::process::Command::new("/usr/sbin/lsof")
         .args(["-nP", "-iTCP", "-sTCP:ESTABLISHED"])
         .output()
@@ -120,20 +240,24 @@ fn macos_peer_uid(local: SocketAddr, peer: SocketAddr) -> Option<u32> {
             return uid_of_user(f[2]);
         }
     }
-    if saw_header || text.contains("COMMAND") {
-        // Client socket is not visible. Kernel NFS connections look like this.
+    // 3. Socket not visible to lsof.
+    //    - A reserved source port (< 1024) can ONLY be bound by root / kernel_task.
+    if peer.port() < 1024 {
         return Some(0);
     }
-    // lsof printed nothing useful.
-    if text.trim().is_empty() {
-        None
-    } else {
-        Some(0)
+    //    - An unprivileged source port (>= 1024) that lsof cannot see may belong
+    //      to another local user OR to an unprivileged mount_nfs -o noresvport.
+    //      Accept as kernel client ONLY when a 128-bit secret mount_token is
+    //      active (blocking unauthorized local users from mounting or guessing
+    //      random-generation filehandles). Otherwise fail closed!
+    if saw_header && crate::caller::has_mount_token() {
+        return Some(0);
     }
+    None
 }
 
-/// Returns the uid that owns the client end of the connection, if the OS
-/// reports it.
+/// Returns the uid that owns the client end of the loopback TCP connection,
+/// if the OS reports it (or kernel/root when verified by reserved port).
 pub fn peer_uid(local: SocketAddr, peer: SocketAddr) -> Option<u32> {
     #[cfg(target_os = "linux")]
     {

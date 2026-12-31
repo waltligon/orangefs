@@ -30,6 +30,8 @@ async fn main() {
     let mut args = std::env::args().skip(1);
     let mut config_path: Option<PathBuf> = None;
     let mut listen: Option<String> = None;
+    let mut unix_socket: Option<PathBuf> = None;
+    let mut mount_token_file: Option<PathBuf> = None;
     let mut cli_exports: Vec<ExportCfg> = Vec::new();
     let mut read_only = false;
     let mut print_exports = false;
@@ -37,6 +39,8 @@ async fn main() {
         match a.as_str() {
             "--config" | "-c" => config_path = Some(PathBuf::from(args.next().unwrap_or_else(|| usage()))),
             "--listen" | "-l" => listen = Some(args.next().unwrap_or_else(|| usage())),
+            "--unix-socket" => unix_socket = Some(PathBuf::from(args.next().unwrap_or_else(|| usage()))),
+            "--mount-token-file" => mount_token_file = Some(PathBuf::from(args.next().unwrap_or_else(|| usage()))),
             "--export" => {
                 let v = args.next().unwrap_or_else(|| usage());
                 let (n, p) = v.split_once('=').unwrap_or_else(|| usage());
@@ -80,6 +84,8 @@ async fn main() {
         }
     }
     cfg.exports.extend(cli_exports);
+    if let Some(u) = unix_socket { cfg.unix_socket = Some(u); }
+    if let Some(t) = mount_token_file { cfg.mount_token_file = Some(t); }
     if read_only {
         cfg.read_only = true;
     }
@@ -108,17 +114,90 @@ async fn main() {
     } else {
         tracing::warn!("loopback caller check disabled");
     }
-    let listener = match ofs_mac_nfs::bind(cfg.listen, fs).await {
+    if let Some(ref tok_path) = cfg.mount_token_file {
+        let mut raw = [0u8; 16];
+        use std::io::Read;
+        if let Err(e) = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut raw)) {
+            eprintln!("ofs-mac-nfs: cannot read /dev/urandom for mount token: {e}");
+            std::process::exit(1);
+        }
+        let mut tok = String::with_capacity(32);
+        for b in raw {
+            tok.push_str(&format!("{b:02x}"));
+        }
+        if let Some(parent) = tok_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let tmp = tok_path.with_extension("tmp");
+        {
+            use std::io::Write;
+            let mut f = match std::fs::File::create(&tmp) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("ofs-mac-nfs: cannot create {}: {e}", tmp.display());
+                    std::process::exit(1);
+                }
+            };
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+            }
+            if let Err(e) = writeln!(f, "{tok}") {
+                eprintln!("ofs-mac-nfs: cannot write mount token: {e}");
+                std::process::exit(1);
+            }
+            let _ = f.sync_all();
+        }
+        if let Err(e) = std::fs::rename(&tmp, tok_path) {
+            eprintln!("ofs-mac-nfs: cannot rename mount token file: {e}");
+            std::process::exit(1);
+        }
+        nfsserve::caller::set_mount_token(Some(tok));
+        tracing::info!("per-session mount capability token written to {}", tok_path.display());
+    }
+
+    let arcfs = std::sync::Arc::new(fs);
+    let listener = match ofs_mac_nfs::bind_arc(cfg.listen, arcfs.clone()).await {
         Ok(l) => l,
         Err(e) => {
             eprintln!("ofs-mac-nfs: cannot listen on {}: {e}", cfg.listen);
             std::process::exit(1);
         }
     };
+    #[cfg(unix)]
+    let unix_listener = match &cfg.unix_socket {
+        Some(p) => match ofs_mac_nfs::bind_unix(p, arcfs.clone()) {
+            Ok(u) => Some(u),
+            Err(e) => {
+                eprintln!("ofs-mac-nfs: cannot listen on unix socket {}: {e}", p.display());
+                std::process::exit(1);
+            }
+        },
+        None => None,
+    };
+
     println!("LISTENING {}:{}", listener.get_listen_ip(), listener.get_listen_port());
+    #[cfg(unix)]
+    if let Some(ref u) = unix_listener {
+        println!("UNIX_LISTENING {}", u.path().display());
+    }
+    if let Some(ref t) = cfg.mount_token_file {
+        println!("MOUNT_TOKEN_FILE {}", t.display());
+    }
     use std::io::Write;
     let _ = std::io::stdout().flush();
     tracing::info!("serving exports {:?} on loopback port {}", names, listener.get_listen_port());
+
+    let unix_fut = async {
+        #[cfg(unix)]
+        if let Some(u) = unix_listener {
+            return u.handle_forever().await;
+        }
+        std::future::pending::<std::io::Result<()>>().await
+    };
 
     tokio::select! {
         r = listener.handle_forever() => {
@@ -127,9 +206,21 @@ async fn main() {
                 std::process::exit(1);
             }
         }
+        r = unix_fut => {
+            if let Err(e) = r {
+                eprintln!("ofs-mac-nfs: unix server error: {e}");
+                std::process::exit(1);
+            }
+        }
         _ = shutdown_signal() => {
             tracing::info!("shutting down");
         }
+    }
+    if let Some(ref p) = cfg.unix_socket {
+        let _ = std::fs::remove_file(p);
+    }
+    if let Some(ref t) = cfg.mount_token_file {
+        let _ = std::fs::remove_file(t);
     }
     #[cfg(feature = "orangefs")]
     ofs_mac_nfs::ffi::finalize();

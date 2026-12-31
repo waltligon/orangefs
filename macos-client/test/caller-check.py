@@ -115,7 +115,10 @@ else:
     if me == 0:
         (ok if r == "accepted" else bad)("AUTH_SYS root is accepted: %s" % r)
     else:
-        (ok if r == "accepted" else bad)("AUTH_SYS uid 0 (root) is accepted: %s" % r)
+        if me == 0:
+            (ok if r == "accepted" else bad)("AUTH_SYS uid 0 (root) is accepted: %s" % r)
+        else:
+            (ok if r == "denied" else bad)("forged AUTH_SYS uid 0 from non-root is denied: %s" % r)
     r = call(port, "unix", other)
     (ok if r == "denied" else bad)("AUTH_SYS uid %d (another user) is denied: %s" % (other, r))
     r = call(port, "null")
