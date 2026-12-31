@@ -81,13 +81,15 @@
             <File Id="VcRuntime140_1"
                   Source="$(var.StageDir)\vcruntime140_1.dll" />
           </Component>
+          <!-- Only the sample is installed. orangefs.cfg is created from it by
+               CreateLiveCfg when it is missing: a file installed by the MSI is
+               overwritten by a repair with REINSTALLMODE=a (msiexec /fa),
+               whatever NeverOverwrite says. A cfg the MSI does not own is also
+               kept on uninstall. -->
           <Component Id="SampleConfig" Guid="A1B2C3D4-1111-4A01-8B01-000000000005" Win64="yes" Permanent="yes" NeverOverwrite="yes">
             <File Id="SampleCfg"
                   Source="$(var.StageDir)\orangefs.cfg.sample"
                   KeyPath="yes" />
-            <File Id="LiveCfg"
-                  Source="$(var.StageDir)\orangefs.cfg.sample"
-                  Name="orangefs.cfg" />
           </Component>
           <Component Id="AgentExe" Guid="A1B2C3D4-1111-4A01-8B01-000000000009" Win64="yes">
             <File Id="AgentExeFile"
@@ -104,6 +106,7 @@
                             Arguments="service" />
             <ServiceControl Id="OrangeFSAgentServiceControl"
                             Name="OrangeFSAgent"
+                            Start="install"
                             Stop="both"
                             Remove="uninstall"
                             Wait="yes" />
@@ -233,6 +236,15 @@
                   Execute="deferred"
                   Impersonate="no"
                   Return="ignore" />
+    <!-- Create orangefs.cfg from the sample only when it does not exist
+         (fresh install, or a repair after the file was deleted). An existing
+         cfg, including one restored after an upgrade, is left unchanged. -->
+    <CustomAction Id="CreateLiveCfg"
+                  Directory="TARGETDIR"
+                  ExeCommand="cmd.exe /D /C if not exist &quot;[INSTALLDIR]orangefs.cfg&quot; copy /Y &quot;[INSTALLDIR]orangefs.cfg.sample&quot; &quot;[INSTALLDIR]orangefs.cfg&quot;"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
     <CustomAction Id="RemoveManagedState"
                   Directory="TARGETDIR"
                   ExeCommand="cmd.exe /D /C rd /S /Q &quot;[CommonAppDataFolder]OrangeFS\managed.d&quot; &amp; rd /S /Q &quot;[CommonAppDataFolder]OrangeFS\certs&quot; &amp; rd /S /Q &quot;[CommonAppDataFolder]OrangeFS\users&quot; &amp; del /F /Q &quot;[CommonAppDataFolder]OrangeFS\managed-*.conf&quot; &quot;[CommonAppDataFolder]OrangeFS\managed-*.tab&quot; &quot;[CommonAppDataFolder]OrangeFS\ca-bundle.pem&quot; &quot;[CommonAppDataFolder]OrangeFS\join.url&quot; &quot;[CommonAppDataFolder]OrangeFS\pending-auth.url&quot;"
@@ -258,7 +270,10 @@
       <Custom Action="RestoreCfg" After="HardenStateTree">
         <![CDATA[WIX_UPGRADE_DETECTED AND NOT REMOVE]]>
       </Custom>
-      <Custom Action="EnsureIncludeDir" After="RestoreCfg">
+      <Custom Action="CreateLiveCfg" After="RestoreCfg">
+        <![CDATA[NOT REMOVE]]>
+      </Custom>
+      <Custom Action="EnsureIncludeDir" After="CreateLiveCfg">
         <![CDATA[NOT REMOVE]]>
       </Custom>
       <Custom Action="SaveJoinUrl" After="EnsureIncludeDir">
