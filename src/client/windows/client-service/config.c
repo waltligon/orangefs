@@ -59,18 +59,18 @@ static KEYWORD_CB(user);
 static KEYWORD_CB(perms);
 static KEYWORD_CB(write_time);
 static KEYWORD_CB(debug);
-/*
 static KEYWORD_CB(security_mode);
 static KEYWORD_CB(key_file);
 static KEYWORD_CB(signing_alg);
 static KEYWORD_CB(security_timeout);
 static KEYWORD_CB(cert_security);
- static KEYWORD_CB(ldap); */
+static KEYWORD_CB(enc_key);
+static KEYWORD_CB(include_dir);
 
 /* keyword processing callback definitions */
 CONFIG_KEYWORD_DEF config_keyword_defs[] = 
 {
-    { "mount", 1, 1, keyword_cb_mount },
+    { "mount", 1, MAX_ARGS, keyword_cb_mount },
     { "threads", 1, 1, keyword_cb_threads },
     { "user-mode", 1, 1, keyword_cb_user_mode },
     { "user", 2, 2, keyword_cb_user },
@@ -80,7 +80,6 @@ CONFIG_KEYWORD_DEF config_keyword_defs[] =
     { "debug", 0, 1, keyword_cb_debug },
     { "debug-stderr", 0, 0, keyword_cb_debug },
     { "debug-file", 1, 1, keyword_cb_debug },
-/*
     { "security-mode", 1, 1, keyword_cb_security_mode },
     { "signing-alg", 1, 1, keyword_cb_signing_alg },
     { "key-file", 1, 1, keyword_cb_key_file },
@@ -90,17 +89,15 @@ CONFIG_KEYWORD_DEF config_keyword_defs[] =
     { "ca-path", 1, 1, keyword_cb_cert_security },
     { "cert-dir-prefix", 1, 1, keyword_cb_cert_security },
     { "cert-file", 1, 1, keyword_cb_cert_security },
-    { "ldap-host", 1, 1, keyword_cb_ldap},
-    { "ldap-bind-dn", 1, 1, keyword_cb_ldap },
-    { "ldap-bind-password", 1, 1, keyword_cb_ldap },
-    { "ldap-search-root", 1, 1, keyword_cb_ldap },
-    { "ldap-search-scope", 1, 1, keyword_cb_ldap },
-    { "ldap-search-class", 1, 1, keyword_cb_ldap },
-    { "ldap-naming-attr", 1, 1, keyword_cb_ldap },
-    { "ldap-uid-attr", 1, 1, keyword_cb_ldap },
-    { "ldap-gid-attr", 1, 1, keyword_cb_ldap }, */
+    { "kek-file", 1, 1, keyword_cb_enc_key },
+    { "kek-ring", 1, 1, keyword_cb_enc_key },
+    { "include-dir", 1, 1, keyword_cb_include_dir },
     { NULL, 0, 0, NULL }
 };
+
+static int g_include_depth;
+static int parse_config_stream(PORANGEFS_OPTIONS options, FILE *config_file,
+                               char *error_msg, unsigned int error_msg_len);
 
 /* get the directory where exe resides
    module_dir should be MAX_PATH */
@@ -274,7 +271,27 @@ static void free_args(char** args) {
    An error is returned if there is an invalid number of arguments. */
 static KEYWORD_CB(mount)
 {
-    strncpy(options->mount_point, args[0], MAX_PATH);
+    char err[ERROR_MSG_LEN];
+
+    /* each "mount" line adds one mount (up to OFS_MAX_MOUNTS):
+       mount <point> [<uri>|<fs-name>] [fs=..] [label=..] [root=..]
+             [security-mode=..] [key-file=..] [signing-alg=..]
+             [read-only=..] */
+    if (ofs_mount_add_args(&options->mounts, args, -1, err,
+                           sizeof(err)) != 0)
+    {
+        _snprintf(error_msg, ERROR_MSG_LEN, "Fatal: configuration file - %s",
+            err);
+        return KEYWORD_ERR_INVALID_ARGS;
+    }
+
+    /* the first mount is also the legacy single mount point */
+    if (options->mounts.count == 1)
+    {
+        strncpy(options->mount_point,
+                options->mounts.mounts[0].mount_point, MAX_PATH - 1);
+        options->mount_point[MAX_PATH - 1] = '\0';
+    }
 
     return 0;
 }
@@ -292,27 +309,18 @@ static KEYWORD_CB(user_mode)
     {
         options->user_mode = USER_MODE_LIST;
     }
-    /* else if (!stricmp(args[0], "certificate"))
+    else if (!stricmp(args[0], "certificate"))
     {
         options->user_mode = USER_MODE_CERT;
-    }
-    else if (!stricmp(args[0], "ldap"))
-    {
-        options->user_mode = USER_MODE_LDAP;
-        _snprintf(error_msg, ERROR_MSG_LEN, "Fatal: configuration file - 'ldap'"
-            " user mode is not implemented in this version");
-        return KEYWORD_ERR_INVALID_ARGS;
     }
     else if (!stricmp(args[0], "server"))
     {
         options->user_mode = USER_MODE_SERVER;
-    } */
+    }
     else
     {
-        /* _snprintf(error_msg, ERROR_MSG_LEN, "Fatal: configuration file - '%s' option"
-            " must be \"list\", \"certificate\", \"ldap\" or \"server\"", keyword); */
-        _snprintf(error_msg, ERROR_MSG_LEN, "Fatal: configuration file - only 'list'"
-            " user mode is supported in this version");
+        _snprintf(error_msg, ERROR_MSG_LEN, "Fatal: configuration file - '%s' option"
+            " must be \"list\", \"certificate\" or \"server\"", keyword);
         return KEYWORD_ERR_INVALID_ARGS;
     }
 
@@ -488,11 +496,9 @@ static KEYWORD_CB(debug)
     return 0;
 }
 
-/* security modes not supported this version */
-#if 0
 static KEYWORD_CB(security_mode)
 {
-    if (!stricmp(args[0], "default"))
+    if (!stricmp(args[0], "default") || !stricmp(args[0], "none"))
     {
         options->security_mode = SECURITY_MODE_DEFAULT;
     }
@@ -500,14 +506,16 @@ static KEYWORD_CB(security_mode)
     {
         options->security_mode = SECURITY_MODE_KEY;
     }
-    else if (!stricmp(args[0], "certificate"))
+    else if (!stricmp(args[0], "certificate") || !stricmp(args[0], "cert") ||
+             !stricmp(args[0], "pki"))
     {
         options->security_mode = SECURITY_MODE_CERT;
     }
     else
     {
         _snprintf(error_msg, ERROR_MSG_LEN, "Fatal: configuration file - '%s' option"
-            " must be \"default\", \"key\" or \"certificate\"", keyword);
+            " must be \"none\", \"default\", \"key\", \"certificate\", \"cert\" or \"pki\"",
+            keyword);
 
         return KEYWORD_ERR_INVALID_ARGS;
     }
@@ -604,6 +612,143 @@ static KEYWORD_CB(cert_security)
     return 0;
 }
 
+static int cfg_name_cmp(const void *a, const void *b)
+{
+    return _stricmp(*(char * const *) a, *(char * const *) b);
+}
+
+/* Load every *.cfg in the directory, in name order. A missing directory
+   is not an error, so a hand-written orangefs.cfg keeps working before
+   the agent has written managed files. Included files cannot include
+   another directory. */
+static KEYWORD_CB(include_dir)
+{
+    char pattern[MAX_PATH], path[MAX_PATH];
+    char *names[64];
+    int count = 0, i;
+    WIN32_FIND_DATAA find;
+    HANDLE h;
+    DWORD attr;
+    int ret = 0;
+
+    if (g_include_depth > 0)
+    {
+        _snprintf(error_msg, ERROR_MSG_LEN, "Fatal: configuration file - "
+            "include-dir cannot be nested");
+        return KEYWORD_ERR_INVALID_ARGS;
+    }
+
+    attr = GetFileAttributesA(args[0]);
+    if (attr == INVALID_FILE_ATTRIBUTES)
+        return 0;
+    if ((attr & FILE_ATTRIBUTE_DIRECTORY) == 0)
+    {
+        _snprintf(error_msg, ERROR_MSG_LEN, "Fatal: configuration file - "
+            "include-dir %s is not a directory", args[0]);
+        return KEYWORD_ERR_INVALID_ARGS;
+    }
+    /* The service runs as SYSTEM. A junction or symbolic link here would
+       let whoever planted it choose the files this service trusts. */
+    if (attr & FILE_ATTRIBUTE_REPARSE_POINT)
+    {
+        _snprintf(error_msg, ERROR_MSG_LEN, "Fatal: configuration file - "
+            "include-dir %s is a link or junction", args[0]);
+        return KEYWORD_ERR_INVALID_ARGS;
+    }
+
+    if (_snprintf(pattern, MAX_PATH, "%s\\*.cfg", args[0]) < 0)
+    {
+        _snprintf(error_msg, ERROR_MSG_LEN, "Fatal: configuration file - "
+            "include-dir path is too long");
+        return KEYWORD_ERR_INVALID_ARGS;
+    }
+    pattern[MAX_PATH - 1] = '\0';
+    h = FindFirstFileA(pattern, &find);
+    if (h == INVALID_HANDLE_VALUE)
+        return 0;
+
+    do
+    {
+        if (find.dwFileAttributes &
+            (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
+            continue;
+        /* FindFirstFile also matches 8.3 short names, so "*.cfg" can
+           return "x.cfgold"; load only names that end in ".cfg". */
+        {
+            size_t len = strlen(find.cFileName);
+            if (len < 4 || _stricmp(find.cFileName + len - 4, ".cfg") != 0)
+                continue;
+        }
+        if (count >= 64)
+        {
+            FindClose(h);
+            _snprintf(error_msg, ERROR_MSG_LEN, "Fatal: configuration file - "
+                "include-dir %s has too many files", args[0]);
+            ret = KEYWORD_ERR_INVALID_ARGS;
+            goto include_done;
+        }
+        names[count] = _strdup(find.cFileName);
+        if (names[count] == NULL)
+        {
+            FindClose(h);
+            ret = KEYWORD_ERR_INVALID_ARGS;
+            goto include_done;
+        }
+        count++;
+    } while (FindNextFileA(h, &find));
+    FindClose(h);
+
+    qsort(names, count, sizeof(names[0]), cfg_name_cmp);
+    g_include_depth++;
+    for (i = 0; i < count; i++)
+    {
+        FILE *inc;
+        if (_snprintf(path, MAX_PATH, "%s\\%s", args[0], names[i]) < 0)
+        {
+            _snprintf(error_msg, ERROR_MSG_LEN, "Fatal: configuration file - "
+                "included file path is too long");
+            ret = KEYWORD_ERR_INVALID_ARGS;
+            break;
+        }
+        path[MAX_PATH - 1] = '\0';
+        inc = fopen(path, "r");
+        if (inc == NULL)
+        {
+            _snprintf(error_msg, ERROR_MSG_LEN, "Fatal: configuration file - "
+                "could not open included file %s", path);
+            ret = KEYWORD_ERR_INVALID_ARGS;
+            break;
+        }
+        ret = parse_config_stream(options, inc, error_msg, ERROR_MSG_LEN);
+        fclose(inc);
+        if (ret != 0)
+            break;
+    }
+    g_include_depth--;
+
+include_done:
+    for (i = 0; i < count; i++)
+        free(names[i]);
+    return ret;
+}
+
+static KEYWORD_CB(enc_key)
+{
+    if (!stricmp(keyword, "kek-file"))
+    {
+        strncpy(options->kek_file, args[0], MAX_PATH - 2);
+        options->kek_file[MAX_PATH-2] = '\0';
+    }
+    else if (!stricmp(keyword, "kek-ring"))
+    {
+        strncpy(options->kek_ring, args[0], MAX_PATH - 2);
+        options->kek_ring[MAX_PATH-2] = '\0';
+    }
+
+    return 0;
+}
+
+#if 0
 static KEYWORD_CB(ldap)
 {
     char temp[STR_BUF_LEN], *token;
@@ -804,8 +949,11 @@ void set_defaults(PORANGEFS_OPTIONS options)
     /* default mount point */
     strcpy(options->mount_point, get_default_mount_point(mount_point));
 
-    /* only user mode is list */
+    /* default: unsigned credentials, list mapping */
     options->user_mode = USER_MODE_LIST;
+    options->security_mode = SECURITY_MODE_DEFAULT;
+    options->security_timeout = 0;
+    strcpy(options->signing_alg, "auto");
 }
 
 int get_config(PORANGEFS_OPTIONS options,
@@ -813,9 +961,7 @@ int get_config(PORANGEFS_OPTIONS options,
                unsigned int error_msg_len)
 {
     FILE *config_file;
-    PCONFIG_KEYWORD_DEF keyword_def;
-    char line[STR_BUF_LEN+8], *pline, keyword[STR_BUF_LEN], args[STR_BUF_LEN];
-    int line_num, ret = 0, i, debug_file_flag = FALSE;
+    int ret = 0;
 
     config_file = open_config_file(error_msg, error_msg_len);
     if (config_file == NULL)
@@ -827,7 +973,101 @@ int get_config(PORANGEFS_OPTIONS options,
     /* initialize user list */
     /*INIT_QLIST_HEAD(&user_list);*/
 
-    /* parse options from the file */
+    ret = parse_config_stream(options, config_file, error_msg, error_msg_len);
+    if (ret != 0)
+        goto get_config_exit;
+
+    /* cross-mount checks (duplicates, nesting, drive conflicts) */
+    if (ofs_mount_list_validate(&options->mounts, error_msg,
+                                error_msg_len) != 0)
+    {
+        ret = -1;
+        goto get_config_exit;
+    }
+
+    /* Not needed
+    if (options->user_mode == USER_MODE_NONE && 
+        options->security_mode == SECURITY_MODE_CERT)
+    {
+        options->user_mode = USER_MODE_SERVER;
+    }
+    */
+
+    if (options->user_mode == USER_MODE_NONE)
+    {
+        _snprintf(error_msg, error_msg_len,
+            "Fatal: configuration file - "
+            "must specify user-mode (list, certificate or server)");
+        ret = -1;
+        goto get_config_exit;
+    }
+
+    if (options->security_mode == SECURITY_MODE_KEY &&
+        options->key_file[0] == '\0')
+    {
+        _snprintf(error_msg, error_msg_len,
+            "Fatal: configuration file - "
+            "security-mode key requires key-file");
+        ret = -1;
+        goto get_config_exit;
+    }
+
+    /* key-file may appear before security-mode; load it now if needed */
+    if (options->security_mode == SECURITY_MODE_KEY &&
+        options->private_key == NULL)
+    {
+        options->private_key = load_private_key(options->key_file);
+        if (options->private_key == NULL)
+        {
+            _snprintf(error_msg, error_msg_len,
+                "Fatal: configuration file - could not load private key %s",
+                options->key_file);
+            ret = -1;
+            goto get_config_exit;
+        }
+        if (PINT_sig_alg_for_key((EVP_PKEY *) options->private_key, 0) <= 0 &&
+            _stricmp(options->signing_alg, "legacy-rsa-sha1") != 0)
+        {
+            _snprintf(error_msg, error_msg_len,
+                "Fatal: configuration file - key %s is not Ed25519, "
+                "ECDSA P-256/P-384 or RSA >= 2048 bits",
+                options->key_file);
+            ret = -1;
+            goto get_config_exit;
+        }
+    }
+
+    if (options->security_mode == SECURITY_MODE_CERT &&
+        options->user_mode != USER_MODE_SERVER &&
+        options->user_mode != USER_MODE_CERT)
+    {
+        /* certificate security needs a per-user certificate and key */
+        options->user_mode = USER_MODE_SERVER;
+    }
+
+    /* gossip can only print to either a file or stderr */
+    if (options->debug_stderr && options->debug_file_flag)
+    {
+        _snprintf(error_msg, error_msg_len, 
+            "Fatal: configuration file - "
+            "cannot specify both debug-stderr and debug-file");
+        ret = -1;
+    }
+
+get_config_exit:
+
+    close_config_file(config_file);
+
+    return ret;
+}
+
+static int parse_config_stream(PORANGEFS_OPTIONS options, FILE *config_file,
+                               char *error_msg, unsigned int error_msg_len)
+{
+    PCONFIG_KEYWORD_DEF keyword_def;
+    char line[STR_BUF_LEN+8], *pline, keyword[STR_BUF_LEN], args[STR_BUF_LEN];
+    int line_num, ret = 0, i;
+
     line_num = 1;
     while (!feof(config_file))
     {
@@ -887,7 +1127,7 @@ int get_config(PORANGEFS_OPTIONS options,
                     if (arglist == NULL) {
                         /* exit - error msg already set */
                         ret = -1;
-                        goto get_config_exit;
+                        return -1;
                     }
                     /* call callback */
                     ret = keyword_def->keyword_cb(options, keyword, arglist, error_msg);
@@ -903,75 +1143,11 @@ int get_config(PORANGEFS_OPTIONS options,
                     _snprintf(error_msg, error_msg_len, "Fatal: configuration file - "
                         "could not process line %s", line);
                 }
-                close_config_file(config_file);
                 return ret;
             }            
         }
         line_num++;
     } /* feof */
-
-    /* Not needed
-    if (options->user_mode == USER_MODE_NONE && 
-        options->security_mode == SECURITY_MODE_CERT)
-    {
-        options->user_mode = USER_MODE_SERVER;
-    }
-    */
-
-    if (options->user_mode == USER_MODE_NONE)
-    {
-        /* _snprintf(error_msg, error_msg_len,
-            "Fatal: configuration file - "
-            "must specify user-mode (list, certificate, ldap or server)"); */
-        _snprintf(error_msg, error_msg_len,
-            "Fatal: configuration file - "
-            "must specify user-mode (list)");
-        ret = -1;
-        goto get_config_exit;
-    }
-
-    /* Not needed
-    if (options->security_mode == SECURITY_MODE_CERT &&
-        options->user_mode != USER_MODE_SERVER)
-    {
-        _snprintf(error_msg, error_msg_len,
-            "Fatal: configuration file - "
-            "user-mode must be server if security-mode is certificate");
-        ret = -1;
-        goto get_config_exit;
-    }
-    */
-
-    /* 
-    if (options->user_mode == USER_MODE_LDAP &&
-        (strlen(options->ldap.host) == 0 ||
-         strlen(options->ldap.search_root) == 0))
-    {        
-        _snprintf(error_msg, error_msg_len, 
-            "Fatal: configuration file - "
-            "missing ldap option: ldap-host, or ldap-search-root");
-        ret = -1;
-    }
-    */
-
-    /* gossip can only print to either a file or stderr */
-    if (options->debug_stderr && options->debug_file_flag)
-    {
-        _snprintf(error_msg, error_msg_len, 
-            "Fatal: configuration file - "
-            "cannot specify both debug-stderr and debug-file");
-        ret = -1;
-    }
-
-    /* 
-    if (options->user_mode == USER_MODE_LDAP &&
-        options->ldap.port == 0)
-        options->ldap.port = options->ldap.secure ? 636 : 389;
-    */
-
-get_config_exit:
-
-    close_config_file(config_file);
 
     return ret;
 }

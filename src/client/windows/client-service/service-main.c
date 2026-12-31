@@ -10,7 +10,12 @@
  * -- Run client as a service or console app
  */
 
+#ifdef ORANGEFS_WINFSP
+/* WinFsp must be included before Windows.h (WIN32_NO_STATUS) */
+#include <winfsp/winfsp.h>
+#else
 #include "dokan.h"
+#endif
 
 #include <Windows.h>
 #include <stdlib.h>
@@ -18,6 +23,7 @@
 #include <string.h>
 
 #include <openssl/err.h>
+#include <openssl/crypto.h>
 
 #include "gen-locks.h"
 #include "gossip.h"
@@ -30,6 +36,9 @@
 #include "user-cache.h"
 /* #include "ldap-support.h" */
 #include "messages.h"
+#ifdef ORANGEFS_WINFSP
+#include "winfsp-interface.h"
+#endif
 
 #define WIN32ServiceName           "orangefs-client"
 #define WIN32ServiceDisplayName    "OrangeFS Client"
@@ -70,7 +79,9 @@ PORANGEFS_OPTIONS goptions;
 
 /* externs */
 extern wchar_t* convert_mbstring(const char* mbstr);
+#ifndef ORANGEFS_WINFSP
 extern int __cdecl dokan_loop(PORANGEFS_OPTIONS options);
+#endif
 
 void init_service_log()
 {
@@ -320,6 +331,68 @@ BOOL check_mount_point(const char *mount_point)
     return !(mask & (1 << drive));
 }
 
+/* check every configured mount point before starting */
+static BOOL check_mounts(PORANGEFS_OPTIONS options)
+{
+#ifdef ORANGEFS_WINFSP
+    int i;
+    DWORD attrs;
+    const ofs_mount_config_t *m;
+
+    if (options->mounts.count == 0)
+        return check_mount_point(options->mount_point);
+
+    for (i = 0; i < options->mounts.count; i++)
+    {
+        m = &options->mounts.mounts[i];
+        if (m->is_drive)
+        {
+            if (!check_mount_point(m->mount_point))
+            {
+                report_error_event("Fatal error: mount drive already in use",
+                    TRUE);
+                return FALSE;
+            }
+        }
+        else
+        {
+            /* WinFsp creates the directory mount point itself; it must
+               not exist yet, but its parent must */
+            attrs = GetFileAttributesA(m->mount_point);
+            if (attrs != INVALID_FILE_ATTRIBUTES)
+            {
+                report_error_event("Fatal error: directory mount point "
+                    "already exists", TRUE);
+                return FALSE;
+            }
+        }
+    }
+
+    return TRUE;
+#else
+    return check_mount_point(options->mount_point);
+#endif
+}
+
+#ifdef ORANGEFS_WINFSP
+/* console mode: Ctrl+C / close tears down all mounts */
+static BOOL WINAPI console_ctrl_handler(DWORD ctrl_type)
+{
+    switch (ctrl_type)
+    {
+    case CTRL_C_EVENT:
+    case CTRL_BREAK_EVENT:
+    case CTRL_CLOSE_EVENT:
+    case CTRL_SHUTDOWN_EVENT:
+        is_running = 0;
+        winfsp_request_stop();
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+#endif
+
 DWORD service_install()
 {
     SC_HANDLE sch_service;
@@ -544,7 +617,7 @@ void WINAPI service_main(DWORD argc, char *argv[])
     } */
 
     /* see if mount point is already in use */
-    if (!check_mount_point(options->mount_point)) {
+    if (!check_mounts(options)) {
         err = 1;
         goto service_main_exit;
     }
@@ -612,11 +685,12 @@ service_main_exit:
         report_startup_error(error_msg, GetLastError());
     }
 
+    /* The cache thread still walks these tables, so stop it first. */
+    cache_thread_stop();
+
     qhash_destroy_and_finalize(user_cache, struct user_entry, hash_link, free);
 
     qhash_destroy_and_finalize(io_cache, struct io_cache_entry, hash_link, free);
-
-    cache_thread_stop();
 
     /* PVFS_ldap_cleanup(); */
 
@@ -669,6 +743,14 @@ DWORD main_thread_start(PORANGEFS_OPTIONS options)
 DWORD main_thread_stop()
 {
     DWORD err = 0;
+#ifdef ORANGEFS_WINFSP
+    service_debug("main_thread_stop enter\n");
+
+    /* unmount every WinFsp mount; winfsp_run() returns afterwards */
+    winfsp_request_stop();
+
+    service_debug("main_thread_stop exit\n");
+#else
     LPWSTR w_mount_point;
     BOOL unmounted = FALSE;
 
@@ -689,6 +771,7 @@ DWORD main_thread_stop()
     }
 
     service_debug("main_thread_stop exit\n");
+#endif
 
     return err;
 }
@@ -698,6 +781,7 @@ DWORD cache_thread_start()
     DWORD err = 0;
 
     /* create and run the user cache thread */
+    user_cache_thread_prepare();
     hcache_thread = CreateThread(NULL,
                                  0,
                                  (LPTHREAD_START_ROUTINE) user_cache_thread,
@@ -710,6 +794,8 @@ DWORD cache_thread_start()
         err = GetLastError();
         report_error("CreateThread (user cache) failed: ", err);
     }
+    else
+        user_cache_reload_start();
 
     return err;
 }
@@ -719,11 +805,19 @@ DWORD cache_thread_stop()
     DWORD err = 0;
 
     if (hcache_thread != NULL)
-        if (!TerminateThread(hcache_thread, 0))
+    {
+        /* Ask the thread to leave its sleep and join it. TerminateThread
+           can stop the thread inside the heap lock and corrupt later frees. */
+        user_cache_reload_stop();
+        user_cache_thread_stop();
+        if (WaitForSingleObject(hcache_thread, 15000) != WAIT_OBJECT_0)
         {
             err = GetLastError();
-            report_error("TerminateThread (user cache) failed: ", err);
+            report_error("user cache thread did not stop: ", err);
         }
+        CloseHandle(hcache_thread);
+        hcache_thread = NULL;
+    }
 
     return err;
 }
@@ -774,6 +868,35 @@ DWORD WINAPI main_loop(LPVOID poptions)
     }
 
     /* init file systems */
+#ifdef ORANGEFS_WINFSP
+    {
+        int i, uri_only = options->mounts.count > 0;
+        for (i = 0; i < options->mounts.count; i++)
+        {
+            if (options->mounts.mounts[i].fs_kind != OFS_FS_SPEC_URI)
+                uri_only = 0;
+        }
+        /* URI mounts derive their tab entries from the mount lines.
+           A missing orangefstab/pvfs2tab is not an error in that case. */
+        if (uri_only)
+        {
+            for (i = 0; i < options->mounts.count; i++)
+            {
+                const ofs_mount_config_t *mc = &options->mounts.mounts[i];
+                PVFS_fs_id fs_id = PVFS_FS_ID_NULL;
+                ret = fs_add_uri(mc->server, mc->fs_name, mc->mount_point,
+                                 &fs_id, error_msg, sizeof(error_msg));
+                if (ret != 0)
+                {
+                    report_startup_error(error_msg, 0);
+                    return 1;
+                }
+            }
+            ret = 0;
+            goto fs_ready;
+        }
+    }
+#endif
     if (tabfile)
     {
         service_debug("Using tabfile: %s\n", tabfile);
@@ -794,11 +917,19 @@ DWORD WINAPI main_loop(LPVOID poptions)
         report_error("GetModuleFileName failed: ", GetLastError());
     }
 
+#ifdef ORANGEFS_WINFSP
+fs_ready:
+#endif
     /*** main loop - run dokan client ***/
     if (is_running && ret == 0)
     {
+#ifdef ORANGEFS_WINFSP
+        /* runs every configured mount until stop is requested */
+        ret = winfsp_run(options);
+#else
         /* note: dokan_loop does not return normally */
         ret = dokan_loop(options);
+#endif
         if (ret == -1) {
           _snprintf(event_msg, sizeof(event_msg), "Fatal init error - no memory");
           report_startup_error(event_msg, ret);
@@ -851,6 +982,84 @@ int main_init()
     return 0;
 }
 
+#ifdef ORANGEFS_WINFSP
+/* -version: print the build and check that the runtime dependencies
+   load: OpenSSL (bundled DLLs) and WinFsp (delay loaded via FspLoad) */
+static int print_version(void)
+{
+    printf("orangefs-client-winfsp %d.%d.%d (WinFsp backend)\n",
+           PVFS2_VERSION_MAJOR, PVFS2_VERSION_MINOR, PVFS2_VERSION_SUB);
+    printf("OpenSSL: %s\n", OpenSSL_version(OPENSSL_VERSION));
+    if (NT_SUCCESS(FspLoad(0)))
+        printf("WinFsp: winfsp-x64.dll loaded\n");
+    else
+        printf("WinFsp: not installed (winfsp-x64.dll not found)\n");
+    return 0;
+}
+
+/* -check-config: parse orangefs.cfg (ORANGEFS_CONFIG_FILE or the exe
+   directory), print the mounts and exit; nothing is mounted */
+static int check_config(void)
+{
+    PORANGEFS_OPTIONS opts;
+    char msg[512];
+    int i, ret = 0;
+
+    opts = (PORANGEFS_OPTIONS) calloc(1, sizeof(ORANGEFS_OPTIONS));
+    if (opts == NULL)
+        return 1;
+    msg[0] = '\0';
+    if (get_config(opts, msg, sizeof(msg)) != 0)
+    {
+        fprintf(stderr, "config error: %s\n", msg);
+        ret = 1;
+    }
+    else if (opts->mounts.count == 0)
+    {
+        printf("mount %s (legacy single mount)\n", opts->mount_point);
+    }
+    else
+    {
+        for (i = 0; i < opts->mounts.count; i++)
+        {
+            const ofs_mount_config_t *m = &opts->mounts.mounts[i];
+            printf("mount %s %s fs=%s%s%s root=%s label=%s security=%d%s\n",
+                   m->mount_point, m->is_drive ? "drive" : "directory",
+                   m->fs_name[0] ? m->fs_name : "(default)",
+                   m->server[0] ? " server=" : "", m->server,
+                   m->root[0] ? m->root : "/", m->volume_label,
+                   m->security_mode, m->read_only ? " read-only" : "");
+            if (m->fs_kind == OFS_FS_SPEC_URI)
+                printf("derived-tab %s/%s %s\n", m->server, m->fs_name,
+                       m->mount_point);
+            else
+            {
+                char exe_path[MAX_PATH], *slash;
+                FILE *tab;
+                GetModuleFileNameA(NULL, exe_path, MAX_PATH);
+                slash = strrchr(exe_path, '\\');
+                if (slash != NULL)
+                    *slash = '\0';
+                strcat(exe_path, "\\orangefstab");
+                tab = fopen(exe_path, "r");
+                if (tab == NULL)
+                {
+                    fprintf(stderr, "config error: mount %s needs orangefstab "
+                            "or pvfs2tab because the mount line does not name "
+                            "a server\n", m->mount_point);
+                    ret = 1;
+                }
+                else
+                    fclose(tab);
+            }
+        }
+    }
+    printf("config: %s\n", ret == 0 ? "ok" : "invalid");
+    free(opts);
+    return ret;
+}
+#endif
+
 int main(int argc, char **argv, char **envp)
 {
   int i = 0, err = 0;
@@ -871,6 +1080,16 @@ int main(int argc, char **argv, char **envp)
   /* command line arguments */
   for (i = 1; i < argc; i++) 
   {
+#ifdef ORANGEFS_WINFSP
+      if (!stricmp(argv[i], "-version") || !stricmp(argv[i], "--version"))
+      {
+          return print_version();
+      }
+      if (!stricmp(argv[i], "-check-config"))
+      {
+          return check_config();
+      }
+#endif
       if (!stricmp(argv[i], "-installService") ||
           !stricmp(argv[i], "-w") || !stricmp(argv[i], "/w")) 
       {
@@ -961,7 +1180,11 @@ int main(int argc, char **argv, char **envp)
 
       /* override with mount point from command line */
       if (strlen(mount_point) > 0)
+      {
           strcpy(options->mount_point, mount_point);
+          /* a command-line mount point replaces configured mounts */
+          options->mounts.count = 0;
+      }
 
       /* turn debug on if specified on command line */
       if (cmd_debug)
@@ -990,7 +1213,7 @@ int main(int argc, char **argv, char **envp)
           gossip_set_logstamp(GOSSIP_LOGSTAMP_THREAD);
       }
 
-      if (!check_mount_point(options->mount_point))
+      if (!check_mounts(options))
       {
           _snprintf(error_msg, sizeof(error_msg), "Fatal error: %s already "
               "in use", options->mount_point);
@@ -1007,6 +1230,10 @@ int main(int argc, char **argv, char **envp)
       }
 
       is_running = 1;
+
+#ifdef ORANGEFS_WINFSP
+      SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+#endif
 
       /* process requests */
       err = main_loop(options);

@@ -1,0 +1,49 @@
+# OrangeFS WinFsp client - sample configuration
+#
+# Copy this file to orangefs.cfg beside orangefs-client-winfsp.exe, or
+# point the ORANGEFS_CONFIG_FILE environment variable at it. Check it
+# without mounting anything with:
+#
+#   orangefs-client-winfsp.exe -check-config
+#
+# Run in a console (Ctrl+C unmounts everything):
+#
+#   orangefs-client-winfsp.exe -debug
+#
+# Replace ofs-server.example.org and the file system name (orangefs)
+# with your config server and the Name of the FileSystem in fs.conf.
+#
+# Managed configuration written by the OrangeFS agent is loaded from
+# this directory. A missing directory is ignored, so a hand-written
+# orangefs.cfg keeps working.
+include-dir "C:\ProgramData\OrangeFS\managed.d"
+
+# Drive letter mount of the whole file system
+mount O: tcp://ofs-server.example.org:3334/orangefs label=OrangeFS
+
+# Directory mount of one project subtree. WinFsp creates the mount
+# directory itself: the parent (C:\OrangeFS) must exist, the mount
+# directory must not.
+mount C:\OrangeFS\project-a tcp://ofs-server.example.org:3334/orangefs root=/project-a label=ProjectA
+
+# Map Windows user names to OrangeFS uid:gid
+user-mode list
+user Administrator 1000:1000
+
+# Security: none (default), key, or certificate/pki.
+# security-mode key
+# key-file C:\OrangeFS\client-key.pem
+# signing-alg auto
+# security-timeout 3600
+#
+# security-mode pki
+# user-mode server
+# ca-file C:\OrangeFS\ca.pem
+# cert-dir-prefix C:\OrangeFS\certs\%u
+#
+# Optional client-side object encryption (OFSENC1), same format as pvfs2-enc
+# kek-file C:\OrangeFS\kek.bin
+# kek-ring C:\OrangeFS\kek.ring
+
+# Debug output (with -debug): to stderr instead of orangefs.log
+# debug-stderr

@@ -404,6 +404,8 @@ PVFS_error PVFS_isys_io(PVFS_object_ref ref,
     sm_p->u.io.datafile_count = 0;
     sm_p->u.io.total_size = 0;
     sm_p->u.io.small_io = 0;
+    sm_p->u.io.capcache_hit = 0;
+    sm_p->u.io.perm_retried = 0;
     sm_p->object_ref = ref;
 
     PVFS_hint_copy(hints, &sm_p->hints);
@@ -433,9 +435,15 @@ PVFS_error PVFS_sys_io(PVFS_object_ref ref,
 {
     PVFS_error ret = -PVFS_EINVAL, error = 0;
     PVFS_sys_op_id op_id;
+#ifdef WIN32
+    int perm_retry = 0;
+#endif
 
     gossip_debug(GOSSIP_CLIENT_DEBUG, "PVFS_sys_io entered\n");
 
+#ifdef WIN32
+  retry_after_denial:
+#endif
     ret = PVFS_isys_io(ref,
                        file_req,
                        file_req_offset,
@@ -465,7 +473,19 @@ PVFS_error PVFS_sys_io(PVFS_object_ref ref,
             error = ret;
         }
         PINT_sys_release(op_id);
-    } 
+    }
+#ifdef WIN32
+    /* The I/O machine has already finished and dropped a cached
+       capability.  Retry this synchronous call once so a grant made
+       by another process is visible, without re-entering the machine. */
+    if (!perm_retry &&
+        (error == -PVFS_EACCES || error == -PVFS_EPERM))
+    {
+        perm_retry = 1;
+        error = 0;
+        goto retry_after_denial;
+    }
+#endif
     return error;
 }
 
@@ -550,6 +570,11 @@ static PINT_sm_action io_inspect_attr(struct PINT_smcb *smcb,
 
     sm_p = PINT_sm_frame(smcb, PINT_FRAME_CURRENT);
     js_p->error_code = 0;
+
+    /* Remember whether this attempt used a cached capability.  The
+       getattr state is cleared before a later renewal getattr. */
+    sm_p->u.io.capcache_hit =
+        (sm_p->getattr.flags & PINT_SM_GETATTR_CAPCACHE_HIT) ? 1 : 0;
 
     if (PINT_smcb_cancelled(smcb))
     {
@@ -1791,6 +1816,38 @@ check_next_step:
             break;
         }
     }
+    /* A permission denial on any datafile ends the I/O.  Do not retry it,
+       and do not let another datafile's repost hide the denial.  Mirrored
+       reads keep the existing retry path so a mirror can still be tried. */
+    if (!PINT_smcb_cancelled(smcb) &&
+        !((attr->mask & PVFS_ATTR_META_MIRROR_DFILES) &&
+          sm_p->u.io.io_type == PVFS_IO_READ))
+    {
+        int perm = 0;
+        int j;
+        for (j = 0; j < sm_p->u.io.datafile_count; j++)
+        {
+            PINT_client_io_ctx *ctx = &sm_p->u.io.contexts[j];
+            int err = 0;
+            if (ctx->msg.op_status == -PVFS_EACCES ||
+                ctx->msg.op_status == -PVFS_EPERM)
+                err = ctx->msg.op_status;
+            else if (ctx->msg.recv_status.error_code == -PVFS_EACCES ||
+                     ctx->msg.recv_status.error_code == -PVFS_EPERM)
+                err = ctx->msg.recv_status.error_code;
+            else if (ctx->write_ack.recv_status.error_code == -PVFS_EACCES ||
+                     ctx->write_ack.recv_status.error_code == -PVFS_EPERM)
+                err = ctx->write_ack.recv_status.error_code;
+            if (err)
+                perm = err;
+        }
+        if (perm)
+        {
+            js_p->error_code = IO_DATAFILE_TRANSFERS_COMPLETE;
+            return SM_ACTION_COMPLETE;
+        }
+    }
+
     if (i < sm_p->u.io.datafile_count && !PINT_smcb_cancelled(smcb))
     {
         gossip_debug(GOSSIP_IO_DEBUG,
@@ -2263,6 +2320,29 @@ static PINT_sm_action io_cleanup(
         return SM_ACTION_COMPLETE;
     }
 
+    /* A permission denial drops the cached capability.  On Windows the
+       state machine does not re-enter: PVFS_sys_io retries once after
+       this call returns.  Other builds renew once here, and only when
+       the denied capability came from the cache, so async callers such
+       as pvfs2-client-core still pick up a grant made by another
+       process.  A capability fetched for this attempt is already
+       current, so a denial of that capability is returned as-is. */
+    if (js_p->error_code == -PVFS_EACCES || js_p->error_code == -PVFS_EPERM)
+    {
+        local_uid = PINT_HINT_GET_LOCAL_UID(sm_p->hints);
+        if (local_uid == -1)
+           local_uid = PINT_util_getuid();
+        PINT_client_capcache_invalidate(sm_p->object_ref, local_uid);
+#ifndef WIN32
+        if (sm_p->u.io.capcache_hit && !sm_p->u.io.perm_retried)
+        {
+            sm_p->u.io.perm_retried = 1;
+            js_p->error_code = IO_RENEW_CAPABILITY;
+            return SM_ACTION_COMPLETE;
+        }
+#endif
+    }
+
     io_contexts_destroy(sm_p);
 
     io_datafile_index_array_destroy(sm_p);
@@ -2341,18 +2421,41 @@ static inline int io_decode_ack_response(PINT_client_io_ctx *cur_ctx,
             if (cur_ctx->msg.recv_status.error_code != -PVFS_EAGAIN &&
                 cur_ctx->msg.recv_status.error_code != -EAGAIN)
             {
-               PVFS_perror_gossip(
+               /* A permission denial is returned to the caller.  Do not
+                  log every denial at error level. */
+               if (cur_ctx->msg.recv_status.error_code == -PVFS_EACCES ||
+                   cur_ctx->msg.recv_status.error_code == -PVFS_EPERM)
+               {
+                   gossip_debug(GOSSIP_IO_DEBUG,
+                       "io_decode_ack_response (recv_status.error_code): %d\n",
+                       cur_ctx->msg.recv_status.error_code);
+               }
+               else
+               {
+                   PVFS_perror_gossip(
                        "io_decode_ack_response (recv_status.error_code)",
                        cur_ctx->msg.recv_status.error_code);
+               }
             }
             ret = cur_ctx->msg.recv_status.error_code;
         }
         else if (cur_ctx->msg.op_status)
         {
-            PVFS_perror_gossip("io_decode_ack_response (op_status)",
-                               cur_ctx->msg.op_status);
-            gossip_err("server: %s\n"
-                      , BMI_addr_rev_lookup(cur_ctx->msg.svr_addr));
+            if (cur_ctx->msg.op_status == -PVFS_EACCES ||
+                cur_ctx->msg.op_status == -PVFS_EPERM)
+            {
+                gossip_debug(GOSSIP_IO_DEBUG,
+                    "io_decode_ack_response (op_status): %d server: %s\n",
+                    cur_ctx->msg.op_status,
+                    BMI_addr_rev_lookup(cur_ctx->msg.svr_addr));
+            }
+            else
+            {
+                PVFS_perror_gossip("io_decode_ack_response (op_status)",
+                                   cur_ctx->msg.op_status);
+                gossip_err("server: %s\n"
+                          , BMI_addr_rev_lookup(cur_ctx->msg.svr_addr));
+            }
             ret = cur_ctx->msg.op_status;
         }
 

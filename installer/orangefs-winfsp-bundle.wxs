@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Chains the unmodified WinFsp 2.x runtime MSI and the OrangeFS client MSI.
+  WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos
+  https://github.com/winfsp/winfsp
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Bundle Name="OrangeFS WinFsp Client Setup"
+          Version="$(var.ProductVersion)"
+          Manufacturer="OrangeFS"
+          UpgradeCode="3E8C1A70-9B24-4D55-8F11-6C2A90D4E8B3">
+    <BootstrapperApplicationRef Id="WixStandardBootstrapperApplication.HyperlinkLicense">
+      <bal:WixStandardBootstrapperApplication LicenseUrl="https://github.com/winfsp/winfsp/blob/master/License.txt" xmlns:bal="http://schemas.microsoft.com/wix/BalExtension" />
+    </BootstrapperApplicationRef>
+    <Chain>
+      <MsiPackage Id="WinFspRuntime"
+                  SourceFile="$(var.WinFspMsi)"
+                  Vital="yes"
+                  Compressed="yes"
+                  Permanent="yes"
+                  InstallCondition="NOT WINFSPINSTALLED" />
+      <MsiPackage Id="OrangeFSClient"
+                  SourceFile="$(var.ClientMsi)"
+                  Vital="yes"
+                  Compressed="yes" />
+    </Chain>
+  </Bundle>
+</Wix>

@@ -31,11 +31,11 @@
 do {\
     if(mop->params.quiet_flag)\
     {\
-        gossip_debug(GOSSIP_MSGPAIR_DEBUG, format, __VA_ARGS__); \
+        gossip_debug(GOSSIP_MSGPAIR_DEBUG, format, ##__VA_ARGS__); \
     }\
     else \
     {\
-        gossip_err(format, __VA_ARGS__); \
+        gossip_err(format, ##__VA_ARGS__); \
     }\
 } while(0)
 

@@ -6,6 +6,12 @@
 # This job compiles them with MSVC cl.exe against OpenSSL 3 so Windows
 # never drifts silently, and runs the object-encryption unit tests
 # natively on Windows.
+#
+# It also builds the WinFsp multi-mount client: installs the WinFsp SDK,
+# builds and runs the portable core unit tests with CMake/CTest (/W4
+# /WX), and compile-checks the WinFsp backend and the client service
+# sources (ORANGEFS_WINFSP) with /W3 /WX. A Linux job runs the same
+# unit tests under ASan/UBSan.
 name: windows-msvc
 
 on:
@@ -82,3 +88,245 @@ jobs:
              /I%R%\src\common\security /I%R%\include /I%R% ^
              /I%R%\src\client\windows\client-service ^
              %R%\src\client\windows\client-service\cred.c /Focred.obj || exit /b 1
+
+      - name: Install WinFsp SDK
+        shell: pwsh
+        run: |
+          choco install winfsp -y --no-progress
+          $root = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'WinFsp'
+          if (-not (Test-Path "$root\inc\winfsp\winfsp.h")) {
+            # developer feature missing: install the full MSI
+            $rel = Invoke-RestMethod https://api.github.com/repos/winfsp/winfsp/releases/latest
+            $msi = ($rel.assets | Where-Object { $_.name -like "*.msi" } | Select-Object -First 1).browser_download_url
+            Invoke-WebRequest $msi -OutFile winfsp.msi
+            Start-Process msiexec.exe -Wait -ArgumentList "/i winfsp.msi /qn INSTALLLEVEL=1000"
+          }
+          if (-not (Test-Path "$root\inc\winfsp\winfsp.h")) { Write-Error "winfsp.h not found"; exit 1 }
+          if (-not (Test-Path "$root\lib\winfsp-x64.lib")) { Write-Error "winfsp-x64.lib not found"; exit 1 }
+          Get-ChildItem "$root\inc\winfsp", "$root\lib" | Select-Object FullName, Length
+          "WINFSP_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "WINFSP_INC=$root\inc" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "WINFSP_LIB=$root\lib" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build and run WinFsp multi-mount unit tests (CMake, /W4 /WX)
+        shell: cmd
+        run: |
+          cmake -S src\client\windows\client-service -B build-winfsp -G "NMake Makefiles" ^
+                -DCMAKE_BUILD_TYPE=Release -DOFS_WITH_WINFSP=ON -DWINFSP_ROOT="%WINFSP_ROOT%" || exit /b 1
+          cmake --build build-winfsp || exit /b 1
+          ctest --test-dir build-winfsp --output-on-failure || exit /b 1
+          build-winfsp\test-winfsp-unit.exe || exit /b 1
+
+      - name: Compile-check WinFsp backend and client service (/W3 /WX)
+        shell: cmd
+        run: |
+          cd build-msvc
+          set R=..
+          set CS=%R%\src\client\windows\client-service
+          for %%f in (winfsp-interface fs config service-main cred mount-config mount-table winfsp-util winfsp-enc) do (
+            cl /nologo /c /W3 /WX /DWIN32 /DORANGEFS_WINFSP /D_CRT_SECURE_NO_WARNINGS /D_CRT_NONSTDC_NO_DEPRECATE ^
+               /I"%WINFSP_INC%" /I"%OSSL_INC%" ^
+               /I%R%\include\windows ^
+               /I%R%\src\common\misc /I%R%\src\common\gen-locks /I%R%\src\io\bmi ^
+               /I%R%\src\io\trove /I%R%\src\common\gossip /I%R%\src\common\id-generator ^
+               /I%R%\src\common\windows /I%R%\src\common\quicklist /I%R%\src\common\quickhash ^
+               /I%R%\src\io\description /I%R%\src\proto /I%R%\src\io\dev /I%R%\src\io\job ^
+               /I%R%\src\common\security /I%R%\include /I%R% /I%R%\src\client\enc ^
+               /I%CS% ^
+               %CS%\%%f.c /Fowinfsp-%%f.obj || exit /b 1
+          )
+          cl /nologo /c /W3 /WX /DWIN32 /D_CRT_SECURE_NO_WARNINGS /D_CRT_NONSTDC_NO_DEPRECATE ^
+             /I"%OSSL_INC%" /I%R%\include\windows ^
+             /I%R%\src\common\misc /I%R%\src\common\gen-locks /I%R%\src\io\bmi ^
+             /I%R%\src\io\trove /I%R%\src\common\gossip /I%R%\src\common\id-generator ^
+             /I%R%\src\common\windows /I%R%\src\common\quicklist /I%R%\src\common\quickhash ^
+             /I%R%\src\io\description /I%R%\src\proto /I%R%\src\io\dev /I%R%\src\io\job ^
+             /I%R%\src\common\security /I%R%\include /I%R% /I%R%\src\client\enc /I%R%\src\client\sysint ^
+             %R%\src\client\enc\ofs-enc-store.c /Foofs-enc-store.obj || exit /b 1
+
+      - name: Link-check WinFsp imports against winfsp-x64.lib
+        shell: pwsh
+        run: |
+          cd build-msvc
+          $imports = dumpbin /symbols winfsp-winfsp-interface.obj | Select-String 'UNDEF' |
+            ForEach-Object { ($_.Line -split '\|')[1].Trim().Split(' ')[0] } |
+            Where-Object { $_ -match '^(__imp_)?Fsp' } | ForEach-Object { $_ -replace '^__imp_','' } | Sort-Object -Unique
+          $exports = dumpbin /exports "$env:WINFSP_LIB\winfsp-x64.lib" | Out-String
+          $missing = @($imports | Where-Object { $exports -notmatch "\b$_\b" })
+          Write-Host "WinFsp entry points used by the backend: $($imports.Count)"
+          $imports | ForEach-Object { Write-Host "  $_" }
+          if ($imports.Count -eq 0) { Write-Error "no WinFsp imports found"; exit 1 }
+          if ($missing.Count -gt 0) { Write-Error "missing WinFsp exports: $($missing -join ', ')"; exit 1 }
+          Write-Host "all WinFsp imports resolve in winfsp-x64.lib"
+
+      - name: Install flex/bison for statecomp (winflexbison)
+        shell: pwsh
+        run: |
+          choco install winflexbison3 -y --no-progress
+          $flex = Get-ChildItem -Path $env:ChocolateyInstall -Recurse -Filter win_flex.exe | Select-Object -First 1
+          $bison = Get-ChildItem -Path $env:ChocolateyInstall -Recurse -Filter win_bison.exe | Select-Object -First 1
+          if (-not $flex -or -not $bison) { Write-Error "win_flex/win_bison not found"; exit 1 }
+          & $flex.FullName --version
+          & $bison.FullName --version | Select-Object -First 1
+          "OFS_FLEX=$($flex.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "OFS_BISON=$($bison.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build orangefs-client-winfsp.exe (Release x64, libpvfs2 + OpenSSL 3 + WinFsp)
+        shell: cmd
+        run: |
+          cmake -S src\client\windows\client-service -B build-client -G "NMake Makefiles" ^
+                -DCMAKE_BUILD_TYPE=Release -DOFS_BUILD_CLIENT=ON -DOFS_WITH_WINFSP=ON ^
+                -DWINFSP_ROOT="%WINFSP_ROOT%" ^
+                -DOPENSSL_ROOT_DIR="%GITHUB_WORKSPACE%\vcpkg-installed\%VCPKG_TRIPLET%" ^
+                -DFLEX_EXECUTABLE="%OFS_FLEX%" -DBISON_EXECUTABLE="%OFS_BISON%" || exit /b 1
+          cmake --build build-client || exit /b 1
+          ctest --test-dir build-client --output-on-failure || exit /b 1
+
+      - name: Bundle orangefs-client-winfsp-x64
+        shell: pwsh
+        run: |
+          $out = "$env:GITHUB_WORKSPACE\dist\orangefs-client-winfsp-x64"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $bin = "$env:GITHUB_WORKSPACE\vcpkg-installed\$env:VCPKG_TRIPLET\bin"
+          Copy-Item build-client\orangefs-client-winfsp.exe $out
+          Copy-Item build-client\test-winfsp-unit.exe $out
+          Copy-Item build-msvc\crypto-enc-test.exe $out
+          $dlls = @(Get-ChildItem $bin -Filter 'libcrypto-*-x64.dll') + @(Get-ChildItem $bin -Filter 'libssl-*-x64.dll')
+          if ($dlls.Count -lt 2) { Write-Error "OpenSSL runtime DLLs not found in $bin"; exit 1 }
+          $dlls | ForEach-Object { Copy-Item $_.FullName $out }
+          # app-local VC++ runtime: the exe and the OpenSSL DLLs import
+          # VCRUNTIME140*.dll, which a clean Windows host may not have
+          $crt = Get-ChildItem "$env:VCToolsRedistDir\x64" -Directory -Filter 'Microsoft.VC*.CRT' | Select-Object -First 1
+          if (-not $crt) { Write-Error "VC++ runtime redist not found under $env:VCToolsRedistDir"; exit 1 }
+          Get-ChildItem $crt.FullName -Filter 'vcruntime140*.dll' | ForEach-Object { Copy-Item $_.FullName $out }
+          Copy-Item src\client\windows\client-service\orangefs.cfg.sample "$out\orangefs.cfg.sample"
+          Copy-Item doc\windows-winfsp-client.md $out
+          git rev-parse HEAD | Out-File -Encoding ascii "$out\BUILD-COMMIT.txt"
+          Get-ChildItem $out | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: Smoke test bundle (dependencies, delay load, -version, -check-config)
+        shell: pwsh
+        run: |
+          $out = "$env:GITHUB_WORKSPACE\dist\orangefs-client-winfsp-x64"
+          $exe = "$out\orangefs-client-winfsp.exe"
+          $deps = dumpbin /nologo /dependents $exe | Out-String
+          Write-Host $deps
+          $parts = $deps -split 'Image has the following delay load dependencies:'
+          if ($parts.Count -lt 2) { Write-Error "no delay load dependencies section"; exit 1 }
+          $direct = $parts[0]; $delay = ($parts[1] -split 'Summary')[0]
+          if ($delay -notmatch 'winfsp-x64\.dll') { Write-Error "winfsp-x64.dll is not delay loaded"; exit 1 }
+          if ($direct -match 'winfsp-x64\.dll') { Write-Error "winfsp-x64.dll is a direct (non delay) import"; exit 1 }
+          foreach ($d in @('libcrypto-3-x64.dll', 'libssl-3-x64.dll')) {
+            if ($direct -notmatch [regex]::Escape($d)) { Write-Error "$d is not imported"; exit 1 }
+            if (-not (Test-Path "$out\$d")) { Write-Error "$d is not bundled"; exit 1 }
+          }
+          # every DLL imported by the exe or a bundled DLL must be an OS
+          # DLL or bundled; the VC++ runtime must always be bundled
+          $mods = @($exe) + @(Get-ChildItem $out -Filter '*.dll' | ForEach-Object { $_.FullName })
+          foreach ($m in $mods) {
+            $d = dumpbin /nologo /dependents $m | Out-String
+            $names = [regex]::Matches($d, '(?m)^\s+(\S+\.dll)\s*$') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
+            foreach ($n in $names) {
+              if ($n -match '^(api-ms-|ext-ms-)') { continue }
+              if ($n -eq 'winfsp-x64.dll') { continue }
+              if ($n -match '^(vcruntime|msvcp|concrt)') {
+                if (-not (Test-Path "$out\$n")) { Write-Error "$(Split-Path $m -Leaf) needs $n, which is not bundled"; exit 1 }
+                continue
+              }
+              if ((Test-Path "$env:WINDIR\System32\$n") -or (Test-Path "$out\$n")) { continue }
+              Write-Error "$(Split-Path $m -Leaf) imports $n, which is neither an OS DLL nor bundled"; exit 1
+            }
+            Write-Host "$(Split-Path $m -Leaf): $($names -join ', ')"
+          }
+          Write-Host "dependency check ok"
+          # run from the bundle with the vcpkg bin dir off PATH so the
+          # bundled OpenSSL DLLs are the ones that load
+          $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -notmatch 'vcpkg' }) -join ';'
+          Push-Location $out
+          & .\orangefs-client-winfsp.exe -version
+          if ($LASTEXITCODE -ne 0) { Write-Error "-version exited $LASTEXITCODE"; exit 1 }
+          $env:ORANGEFS_CONFIG_FILE = "$out\orangefs.cfg.sample"
+          & .\orangefs-client-winfsp.exe -check-config
+          if ($LASTEXITCODE -ne 0) { Write-Error "-check-config exited $LASTEXITCODE"; exit 1 }
+          Set-Content -Path "$env:RUNNER_TEMP\bad.cfg" -Value @('mount O:', 'mount o:\')
+          $env:ORANGEFS_CONFIG_FILE = "$env:RUNNER_TEMP\bad.cfg"
+          & .\orangefs-client-winfsp.exe -check-config
+          if ($LASTEXITCODE -eq 0) { Write-Error "-check-config accepted a duplicate mount"; exit 1 }
+          & .\test-winfsp-unit.exe
+          if ($LASTEXITCODE -ne 0) { Write-Error "bundled unit tests failed"; exit 1 }
+          & .\crypto-enc-test.exe
+          if ($LASTEXITCODE -ne 0) { Write-Error "bundled crypto-enc-test failed"; exit 1 }
+          Pop-Location
+          exit 0
+
+      - name: Build ofs-agent and ofs-panel (Rust, MSVC) into the bundle
+        shell: pwsh
+        run: |
+          cd client-autoconfig
+          cargo build --release --locked -p ofs-agent -p ofs-panel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $out = "$env:GITHUB_WORKSPACE\dist\orangefs-client-winfsp-x64"
+          Copy-Item target\release\ofs-agent.exe, target\release\orangefs-client.exe, target\release\ofs-panel.exe $out
+          Get-ChildItem $out -Filter '*.exe' | Select-Object Name, Length | Format-Table -AutoSize
+
+      # The runner is elevated, so the tests run with administrator
+      # expectations (ACL owner, wrapped device key, admin-only pipe methods).
+      - name: Agent Windows tests (pipe, files, managed config)
+        shell: pwsh
+        continue-on-error: true
+        env:
+          OFS_EXPECT_ADMIN: "1"
+        run: |
+          cd client-autoconfig
+          cargo test --release --locked -p ofs-agent --test windows_pipe --test windows_files --test managed_config -- --test-threads=1 --nocapture
+          exit $LASTEXITCODE
+
+      - name: Upload orangefs-client-winfsp-x64
+        uses: actions/upload-artifact@v4
+        with:
+          name: orangefs-client-winfsp-x64
+          path: dist/orangefs-client-winfsp-x64
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Build OrangeFS WinFsp MSI
+        shell: pwsh
+        run: |
+          $wix = "${env:ProgramFiles(x86)}\WiX Toolset v3.14\bin"
+          if (-not (Test-Path "$wix\candle.exe")) {
+            choco install wixtoolset --version 3.14.1 -y --no-progress
+          }
+          $env:PATH = "$wix;$env:PATH"
+          $url = "https://github.com/winfsp/winfsp/releases/download/v2.0/winfsp-2.0.23075.msi"
+          Invoke-WebRequest -Uri $url -OutFile "$env:GITHUB_WORKSPACE\dist\winfsp.msi"
+          & "$env:GITHUB_WORKSPACE\installer\build-msi.ps1" `
+            -StageDir "$env:GITHUB_WORKSPACE\dist\orangefs-client-winfsp-x64" `
+            -OutDir "$env:GITHUB_WORKSPACE\dist" `
+            -WinFspMsi "$env:GITHUB_WORKSPACE\dist\winfsp.msi"
+          if ($LASTEXITCODE -ne 0) { throw "MSI build failed" }
+          if (-not (Test-Path "$env:GITHUB_WORKSPACE\dist\orangefs-client-winfsp-x64.msi")) {
+            throw "MSI was not produced"
+          }
+
+      - name: Upload orangefs-client-winfsp-x64.msi
+        uses: actions/upload-artifact@v4
+        with:
+          name: orangefs-client-winfsp-x64-msi
+          path: |
+            dist/orangefs-client-winfsp-x64.msi
+            dist/winfsp.msi
+          if-no-files-found: error
+          retention-days: 30
+
+  portable-unit-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: WinFsp core unit tests (gcc, ASan/UBSan)
+        run: |
+          cd src/client/windows/client-service
+          gcc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+              -I../../../../include \
+              test-winfsp-unit.c winfsp-util.c mount-config.c mount-table.c -o /tmp/test-winfsp-unit
+          /tmp/test-winfsp-unit

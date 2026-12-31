@@ -126,11 +126,19 @@ static int parse_encoding_string(
 
 static int parse_num_dfiles_string(const char* cp, int* num_dfiles);
 
-static int PVFS_util_resolve_absolute(
+/* Windows keeps the fs_id / relative path form of resolve_absolute; the
+   PVFS_path_t form in include/pvfs2-util.h is POSIX (usrint) only */
+static int win_util_resolve_absolute(
     const char* local_path,
     PVFS_fs_id* out_fs_id,
     char* out_fs_path,
     int out_fs_path_max);
+
+static int win_remove_dir_prefix(
+    const char *pathname,
+    const char *prefix,
+    char *out_path,
+    int out_max_len);
 
 struct PVFS_sys_mntent* PVFS_util_gen_mntent(
     char* config_server,
@@ -1359,7 +1367,7 @@ int PVFS_util_resolve(
     /* the most common case first; just try to resolve the path that we
      * were given
      */
-    ret = PVFS_util_resolve_absolute(local_path, out_fs_id, out_fs_path,
+    ret = win_util_resolve_absolute(local_path, out_fs_id, out_fs_path,
                                      out_fs_path_max);
 /* TODO: for now exit */
 #if 0
@@ -1419,7 +1427,7 @@ int PVFS_util_resolve(
             return(-PVFS_ENOENT);
         }
 
-        ret = PVFS_util_resolve_absolute(tmp_path, out_fs_id, out_fs_path,
+        ret = win_util_resolve_absolute(tmp_path, out_fs_id, out_fs_path,
             out_fs_path_max);
         free(tmp_path);
 
@@ -2167,10 +2175,62 @@ static int parse_num_dfiles_string(const char* cp, int* num_dfiles)
  *
  * returns 0 on success, -PVFS_error on failure
  */
-int PVFS_util_resolve_absolute(const char *local_path,
-                               PVFS_fs_id *out_fs_id,
-                               char *out_fs_path,
-                               int out_fs_path_max)
+/* win_remove_dir_prefix()
+ *
+ * Strips the prefix directory from an absolute path and copies the
+ * remainder (with its leading slash) to out_path:
+ *   /mnt/pvfs2/foo, /mnt/pvfs2  -> /foo
+ *   /mnt/pvfs2,     /mnt/pvfs2/ -> /
+ *   /mnt/pvfs2/foo, /           -> /mnt/pvfs2/foo
+ * Returns 0 on success, -PVFS_ENOENT if pathname is not under prefix,
+ * -PVFS_EINVAL on bad input, -PVFS_ENAMETOOLONG if out_path is small.
+ */
+static int win_remove_dir_prefix(const char *pathname,
+                                 const char *prefix,
+                                 char *out_path,
+                                 int out_max_len)
+{
+    size_t prefix_len, rest_len;
+    const char *rest;
+
+    if (!pathname || !prefix || !out_path || out_max_len <= 0)
+        return -PVFS_EINVAL;
+    if (pathname[0] != '/' || prefix[0] != '/')
+        return -PVFS_EINVAL;
+
+    while (pathname[1] == '/')
+        pathname++;
+
+    prefix_len = strlen(prefix);
+    while (prefix_len > 0 && prefix[prefix_len - 1] == '/')
+        prefix_len--;
+
+    if (prefix_len == 0)
+    {
+        rest = pathname;
+    }
+    else
+    {
+        if (strncmp(pathname, prefix, prefix_len) != 0)
+            return -PVFS_ENOENT;
+        if (pathname[prefix_len] != '/' && pathname[prefix_len] != '\0')
+            return -PVFS_ENOENT;
+        rest = pathname + prefix_len;
+        if (rest[0] == '\0')
+            rest = "/";
+    }
+
+    rest_len = strlen(rest);
+    if (rest_len + 1 > (size_t) out_max_len)
+        return -PVFS_ENAMETOOLONG;
+    memcpy(out_path, rest, rest_len + 1);
+    return 0;
+}
+
+static int win_util_resolve_absolute(const char *local_path,
+                                     PVFS_fs_id *out_fs_id,
+                                     char *out_fs_path,
+                                     int out_fs_path_max)
 {
     int i = 0, j = 0;
     int ret = -PVFS_EINVAL;
@@ -2181,7 +2241,7 @@ int PVFS_util_resolve_absolute(const char *local_path,
     {
         for(j = 0; j < s_stat_tab_array[i].mntent_count; j++)
         {
-            ret = PINT_remove_dir_prefix(
+            ret = win_remove_dir_prefix(
                            local_path, 
                            s_stat_tab_array[i].mntent_array[j].mnt_dir,
                            out_fs_path,
@@ -2206,7 +2266,7 @@ int PVFS_util_resolve_absolute(const char *local_path,
     /* check the dynamic tab area if we haven't resolved anything yet */
     for(j = 0; j < s_stat_tab_array[PVFS2_DYNAMIC_TAB_INDEX].mntent_count; j++)
     {
-        ret = PINT_remove_dir_prefix(
+        ret = win_remove_dir_prefix(
              local_path,
              s_stat_tab_array[PVFS2_DYNAMIC_TAB_INDEX].mntent_array[j].mnt_dir,
              out_fs_path,

@@ -1,0 +1,293 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  OrangeFS WinFsp client MSI.
+  Built with WiX 3 (candle/light). Source files are taken from
+  $(var.StageDir). The WinFsp runtime MSI is installed first when the
+  WinFsp DLL is missing.
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="C4A81E27-9B50-4D16-8F3A-6E2C1B7D9044"
+           Name="OrangeFS WinFsp Client"
+           Language="1033"
+           Version="$(var.ProductVersion)"
+           Manufacturer="OrangeFS"
+           UpgradeCode="7C3E9A12-4B6F-4D81-9E2A-1F8C6B0D4A77">
+    <Package InstallerVersion="500"
+             Compressed="yes"
+             InstallScope="perMachine"
+             Description="OrangeFS WinFsp multi-mount client"
+             Comments="Installs orangefs-client-winfsp and registers the OrangeFS service" />
+
+    <!-- RemoveExistingProducts runs inside the transaction, immediately
+         after InstallInitialize. Windows Installer allows no action between
+         the two (error 2613), so the BackupCfg action below is immediate and
+         runs before InstallInitialize, copying a hand-written orangefs.cfg
+         before the old product removes it. -->
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer OrangeFS WinFsp Client is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <!-- WinFsp is a 32-bit installer and records InstallDir under WOW6432Node. -->
+    <Property Id="WINFSPDIR">
+      <RegistrySearch Id="WinFspInstallDir"
+                      Root="HKLM"
+                      Key="SOFTWARE\WinFsp"
+                      Name="InstallDir"
+                      Type="raw"
+                      Win64="no" />
+    </Property>
+
+    <Condition Message="WinFsp 2.x runtime is required. Install the bundled winfsp.msi first.">
+      Installed OR WINFSPDIR
+    </Condition>
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="System64Folder" />
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLDIR" Name="OrangeFS">
+          <Component Id="ClientExe" Guid="A1B2C3D4-1111-4A01-8B01-000000000001" Win64="yes">
+            <File Id="ClientExeFile"
+                  Source="$(var.StageDir)\orangefs-client-winfsp.exe"
+                  KeyPath="yes" />
+            <ServiceInstall Id="OrangeFSService"
+                            Name="OrangeFS Client"
+                            DisplayName="OrangeFS Client"
+                            Description="OrangeFS WinFsp multi-mount client"
+                            Type="ownProcess"
+                            Start="auto"
+                            ErrorControl="normal"
+                            Account="LocalSystem"
+                            Arguments="-service" />
+            <ServiceControl Id="OrangeFSServiceControl"
+                            Name="OrangeFS Client"
+                            Stop="both"
+                            Remove="uninstall"
+                            Wait="yes" />
+          </Component>
+          <Component Id="OpenSslCrypto" Guid="A1B2C3D4-1111-4A01-8B01-000000000002" Win64="yes">
+            <File Id="LibCrypto"
+                  Source="$(var.StageDir)\libcrypto-3-x64.dll"
+                  KeyPath="yes" />
+          </Component>
+          <Component Id="OpenSslSsl" Guid="A1B2C3D4-1111-4A01-8B01-000000000003" Win64="yes">
+            <File Id="LibSsl"
+                  Source="$(var.StageDir)\libssl-3-x64.dll"
+                  KeyPath="yes" />
+          </Component>
+          <Component Id="VcRuntime" Guid="A1B2C3D4-1111-4A01-8B01-000000000004" Win64="yes">
+            <File Id="VcRuntime140"
+                  Source="$(var.StageDir)\vcruntime140.dll"
+                  KeyPath="yes" />
+            <File Id="VcRuntime140_1"
+                  Source="$(var.StageDir)\vcruntime140_1.dll" />
+          </Component>
+          <!-- Only the sample is installed. orangefs.cfg is created from it by
+               CreateLiveCfg when it is missing: a file installed by the MSI is
+               overwritten by a repair with REINSTALLMODE=a (msiexec /fa),
+               whatever NeverOverwrite says. A cfg the MSI does not own is also
+               kept on uninstall. -->
+          <Component Id="SampleConfig" Guid="A1B2C3D4-1111-4A01-8B01-000000000005" Win64="yes" Permanent="yes" NeverOverwrite="yes">
+            <File Id="SampleCfg"
+                  Source="$(var.StageDir)\orangefs.cfg.sample"
+                  KeyPath="yes" />
+          </Component>
+          <Component Id="AgentExe" Guid="A1B2C3D4-1111-4A01-8B01-000000000009" Win64="yes">
+            <File Id="AgentExeFile"
+                  Source="$(var.StageDir)\ofs-agent.exe"
+                  KeyPath="yes" />
+            <ServiceInstall Id="OrangeFSAgentService"
+                            Name="OrangeFSAgent"
+                            DisplayName="OrangeFS Agent"
+                            Description="OrangeFS client auto-configuration agent"
+                            Type="ownProcess"
+                            Start="auto"
+                            ErrorControl="normal"
+                            Account="LocalSystem"
+                            Arguments="service" />
+            <ServiceControl Id="OrangeFSAgentServiceControl"
+                            Name="OrangeFSAgent"
+                            Start="install"
+                            Stop="both"
+                            Remove="uninstall"
+                            Wait="yes" />
+          </Component>
+          <Component Id="PanelExe" Guid="A1B2C3D4-1111-4A01-8B01-00000000000A" Win64="yes">
+            <File Id="PanelExeFile"
+                  Source="$(var.StageDir)\ofs-panel.exe"
+                  KeyPath="yes" />
+          </Component>
+          <Component Id="Docs" Guid="A1B2C3D4-1111-4A01-8B01-000000000006" Win64="yes">
+            <File Id="ClientDoc"
+                  Source="$(var.StageDir)\windows-winfsp-client.md"
+                  KeyPath="yes" />
+          </Component>
+          <!-- service.log is written by the running service, not installed
+               by the MSI.  Remove it, and the install folder if it is then
+               empty, only on a full uninstall.  The custom action is not
+               scheduled during install, so rollback of a failed install
+               does not delete it.  User config and any other files stay. -->
+          <Component Id="InstallDirCleanup" Guid="A1B2C3D4-1111-4A01-8B01-000000000008" Win64="yes">
+            <RegistryValue Root="HKLM"
+                           Key="Software\OrangeFS\WinFspClient"
+                           Name="cleanup"
+                           Type="integer"
+                           Value="1"
+                           KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="AppMenuDir" Name="OrangeFS">
+          <Component Id="StartMenuShortcut" Guid="A1B2C3D4-1111-4A01-8B01-000000000007" Win64="yes">
+            <Shortcut Id="ConfigShortcut"
+                      Name="OrangeFS sample configuration"
+                      Target="[INSTALLDIR]orangefs.cfg"
+                      WorkingDirectory="INSTALLDIR" />
+            <Shortcut Id="PanelShortcut"
+                      Name="OrangeFS"
+                      Target="[INSTALLDIR]ofs-panel.exe"
+                      WorkingDirectory="INSTALLDIR" />
+            <RemoveFolder Id="RemoveAppMenuDir" On="uninstall" />
+            <RegistryValue Root="HKCU"
+                           Key="Software\OrangeFS\WinFspClient"
+                           Name="installed"
+                           Type="integer"
+                           Value="1"
+                           KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+
+    <Feature Id="Main" Title="OrangeFS WinFsp Client" Level="1">
+      <ComponentRef Id="ClientExe" />
+      <ComponentRef Id="OpenSslCrypto" />
+      <ComponentRef Id="OpenSslSsl" />
+      <ComponentRef Id="VcRuntime" />
+      <ComponentRef Id="SampleConfig" />
+      <ComponentRef Id="AgentExe" />
+      <ComponentRef Id="PanelExe" />
+      <ComponentRef Id="Docs" />
+      <ComponentRef Id="InstallDirCleanup" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+
+    <Property Id="JOINURL" Secure="yes" />
+    <!-- Backup and restore use INSTALLDIR, which only administrators can
+         write. A copy kept under ProgramData could be planted by any user
+         and then installed over orangefs.cfg by a SYSTEM action. -->
+    <!-- Immediate, so it can run before InstallInitialize (deferred actions
+         only run inside the install script). It runs elevated, as the
+         per-machine install does, and after CostFinalize, so INSTALLDIR is
+         resolved. -->
+    <CustomAction Id="BackupCfg"
+                  Directory="TARGETDIR"
+                  ExeCommand="cmd.exe /D /C if exist &quot;[INSTALLDIR]orangefs.cfg&quot; copy /Y &quot;[INSTALLDIR]orangefs.cfg&quot; &quot;[INSTALLDIR]orangefs.cfg.upgrade&quot;"
+                  Execute="immediate"
+                  Return="ignore" />
+    <CustomAction Id="RestoreCfg"
+                  Directory="TARGETDIR"
+                  ExeCommand="cmd.exe /D /C if exist &quot;[INSTALLDIR]orangefs.cfg.upgrade&quot; (copy /Y &quot;[INSTALLDIR]orangefs.cfg.upgrade&quot; &quot;[INSTALLDIR]orangefs.cfg&quot; &amp; del /F /Q &quot;[INSTALLDIR]orangefs.cfg.upgrade&quot;)"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+    <!-- Any user may create folders under ProgramData. Take ownership of
+         ProgramData\OrangeFS and replace its DACL (by SID, so localized
+         group names do not matter) before the services start. -->
+    <CustomAction Id="HardenStateDir"
+                  Directory="TARGETDIR"
+                  ExeCommand="cmd.exe /D /C (if not exist &quot;[CommonAppDataFolder]OrangeFS&quot; mkdir &quot;[CommonAppDataFolder]OrangeFS&quot;) &amp; icacls &quot;[CommonAppDataFolder]OrangeFS&quot; /setowner *S-1-5-32-544 /T /C /L /Q &amp; icacls &quot;[CommonAppDataFolder]OrangeFS&quot; /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX /Q"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+    <!-- The agent then walks the tree: removes links and junctions, and
+         replaces explicit ACEs a user may have planted on existing children
+         (icacls above changes only the root DACL and owners). -->
+    <CustomAction Id="HardenStateTree"
+                  FileKey="AgentExeFile"
+                  ExeCommand="harden-state"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+    <!-- Uninstall: leave for every joined user, which revokes each device
+         at its enrollment server, then remove agent-generated state. Runs
+         while ofs-agent.exe is still installed. Network calls are bounded
+         by timeouts. -->
+    <CustomAction Id="AgentLeaveAll"
+                  FileKey="AgentExeFile"
+                  ExeCommand="leave-all"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+    <!-- The URL is quoted: a query string with '&' would otherwise be run
+         by cmd.exe as a second command. The panel strips the quotes. -->
+    <CustomAction Id="SaveJoinUrl"
+                  Directory="TARGETDIR"
+                  ExeCommand="cmd.exe /D /C echo &quot;[JOINURL]&quot;&gt; &quot;[CommonAppDataFolder]OrangeFS\join.url&quot;"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+    <!-- Start on a new line: a file without a trailing newline would
+         otherwise get include-dir appended to its last line. Only an
+         uncommented include-dir counts as present. -->
+    <CustomAction Id="EnsureIncludeDir"
+                  Directory="TARGETDIR"
+                  ExeCommand="cmd.exe /D /C findstr /I /R /C:&quot;^ *include-dir&quot; &quot;[INSTALLDIR]orangefs.cfg&quot; &gt;nul || (echo.&amp; echo include-dir &quot;[CommonAppDataFolder]OrangeFS\managed.d&quot;)&gt;&gt; &quot;[INSTALLDIR]orangefs.cfg&quot;"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+    <!-- Create orangefs.cfg from the sample only when it does not exist
+         (fresh install, or a repair after the file was deleted). An existing
+         cfg, including one restored after an upgrade, is left unchanged. -->
+    <CustomAction Id="CreateLiveCfg"
+                  Directory="TARGETDIR"
+                  ExeCommand="cmd.exe /D /C if not exist &quot;[INSTALLDIR]orangefs.cfg&quot; copy /Y &quot;[INSTALLDIR]orangefs.cfg.sample&quot; &quot;[INSTALLDIR]orangefs.cfg&quot;"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+    <CustomAction Id="RemoveManagedState"
+                  Directory="TARGETDIR"
+                  ExeCommand="cmd.exe /D /C rd /S /Q &quot;[CommonAppDataFolder]OrangeFS\managed.d&quot; &amp; rd /S /Q &quot;[CommonAppDataFolder]OrangeFS\certs&quot; &amp; rd /S /Q &quot;[CommonAppDataFolder]OrangeFS\users&quot; &amp; del /F /Q &quot;[CommonAppDataFolder]OrangeFS\managed-*.conf&quot; &quot;[CommonAppDataFolder]OrangeFS\managed-*.tab&quot; &quot;[CommonAppDataFolder]OrangeFS\ca-bundle.pem&quot; &quot;[CommonAppDataFolder]OrangeFS\join.url&quot; &quot;[CommonAppDataFolder]OrangeFS\pending-auth.url&quot;"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+    <CustomAction Id="CleanupInstallDir"
+                  Directory="System64Folder"
+                  ExeCommand="cmd.exe /D /C if not &quot;[INSTALLDIR]&quot;==&quot;&quot; (del /F /Q &quot;[INSTALLDIR]service.log&quot; &amp; rd &quot;[INSTALLDIR].&quot;)"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="BackupCfg" Before="InstallInitialize">
+        <![CDATA[WIX_UPGRADE_DETECTED]]>
+      </Custom>
+      <Custom Action="HardenStateDir" After="InstallFiles">
+        <![CDATA[NOT REMOVE]]>
+      </Custom>
+      <Custom Action="HardenStateTree" After="HardenStateDir">
+        <![CDATA[NOT REMOVE]]>
+      </Custom>
+      <Custom Action="RestoreCfg" After="HardenStateTree">
+        <![CDATA[WIX_UPGRADE_DETECTED AND NOT REMOVE]]>
+      </Custom>
+      <Custom Action="CreateLiveCfg" After="RestoreCfg">
+        <![CDATA[NOT REMOVE]]>
+      </Custom>
+      <Custom Action="EnsureIncludeDir" After="CreateLiveCfg">
+        <![CDATA[NOT REMOVE]]>
+      </Custom>
+      <Custom Action="SaveJoinUrl" After="EnsureIncludeDir">
+        <![CDATA[NOT Installed AND JOINURL]]>
+      </Custom>
+      <Custom Action="AgentLeaveAll" After="StopServices">
+        <![CDATA[REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE]]>
+      </Custom>
+      <Custom Action="RemoveManagedState" After="RemoveFiles">
+        <![CDATA[REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE]]>
+      </Custom>
+      <Custom Action="CleanupInstallDir" After="RemoveFiles">
+        <![CDATA[REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE]]>
+      </Custom>
+    </InstallExecuteSequence>
+  </Product>
+</Wix>

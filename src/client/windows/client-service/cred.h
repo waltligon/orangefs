@@ -26,6 +26,9 @@ int get_system_credential(PVFS_credential *credential);
 /* load a PEM private key (returns EVP_PKEY *, NULL on error) */
 struct evp_pkey_st *load_private_key(const char *key_file);
 
+/* per-thread signing algorithm override for a mount; NULL clears it */
+void cred_set_signing_alg(const char *alg);
+
 /* void credential_add_group(PVFS_credential *cred, PVFS_gid group); 
 
 void credential_set_timeout(PVFS_credential *cred, PVFS_time timeout);

@@ -17,7 +17,7 @@
 #include <attr/xattr.h>
 #endif
 
-#ifdef WIN32
+#if defined(WIN32) && !defined(__MINGW32__)
 typedef size_t ssize_t;
 #endif
 

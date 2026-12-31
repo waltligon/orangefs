@@ -702,7 +702,7 @@ int PINT_dev_release_unexpected(
     if (info && info->buffer)
     {
         /* index backwards header size off of the buffer before freeing */
-        buffer = (void *)((unsigned long)info->buffer - 2 * sizeof(int32_t) - 
+        buffer = (void *)((uintptr_t)info->buffer - 2 * sizeof(int32_t) - 
                          sizeof(uint64_t));
         free(buffer);
 

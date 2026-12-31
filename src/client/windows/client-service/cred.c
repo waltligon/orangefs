@@ -24,14 +24,39 @@
 
 #include "client-service.h"
 #include "cred.h"
+#include "cert.h"
 
 extern PORANGEFS_OPTIONS goptions;
+
+/* per-thread override used when a mount sets signing-alg */
+static __declspec(thread) char tls_signing_alg[32];
+
+void cred_set_signing_alg(const char *alg)
+{
+    if (alg == NULL || alg[0] == '\0')
+        tls_signing_alg[0] = '\0';
+    else
+    {
+        strncpy(tls_signing_alg, alg, sizeof(tls_signing_alg) - 1);
+        tls_signing_alg[sizeof(tls_signing_alg) - 1] = '\0';
+    }
+}
 
 /* get credential for the "SYSTEM" user */
 int get_system_credential(PVFS_credential *credential)
 {
     int ret = 0;
     PVFS_gid group_array[] = { 0 };
+
+    /* certificate mode signs with the SYSTEM user certificate and key */
+    if (goptions->security_mode == SECURITY_MODE_CERT)
+    {
+        ASN1_UTCTIME *expires = NULL;
+        ret = get_user_cert_credential(NULL, "SYSTEM", credential, &expires);
+        if (expires != NULL)
+            ASN1_UTCTIME_free(expires);
+        return ret;
+    }
 
     /* fill in "root" credential for client-side user mapping */
     ret = init_credential(0, group_array, 1, NULL, NULL, credential);
@@ -50,7 +75,11 @@ static int select_signing_alg(EVP_PKEY *privkey)
     int preferred = 0, alg;
     char errbuf[160];
 
-    if (goptions->signing_alg[0] != '\0')
+    if (tls_signing_alg[0] != '\0')
+    {
+        name = tls_signing_alg;
+    }
+    else if (goptions->signing_alg[0] != '\0')
     {
         name = goptions->signing_alg;
     }
@@ -128,10 +157,15 @@ int sign_credential(const char *key_file,
         return -PVFS_EINVAL;
     }
 
-    if (goptions->security_mode == SECURITY_MODE_KEY &&
+    if (key_file != NULL && goptions->key_file[0] != '\0' &&
+        _stricmp(key_file, goptions->key_file) == 0 &&
         goptions->private_key != NULL)
     {
         /* key cached at startup -- owned by goptions, not freed here */
+        privkey = (EVP_PKEY *) goptions->private_key;
+    }
+    else if (key_file == NULL && goptions->private_key != NULL)
+    {
         privkey = (EVP_PKEY *) goptions->private_key;
     }
     else
@@ -279,8 +313,10 @@ int init_credential(PVFS_uid uid,
     memcpy(cred->group_array, group_array, sizeof(PVFS_gid) * num_groups);
     cred->userid = uid;
 
-    /* TODO: revise caching (use server timeout setting) */
-    cred->timeout = time(NULL) + PVFS2_SECURITY_TIMEOUT_MAX;
+    /* match the Linux client default of one hour unless configured */
+    cred->timeout = time(NULL) +
+        (goptions->security_timeout > 0 ? goptions->security_timeout
+                                        : PVFS2_DEFAULT_CREDENTIAL_TIMEOUT);
 
     /* append certificate if necessary */
     if (cert != NULL)
@@ -296,8 +332,9 @@ int init_credential(PVFS_uid uid,
         cred->certificate.buf_size = cert->buf_size;
     }
   
-    /* sign credential depending on mode */
-    if (goptions->security_mode == SECURITY_MODE_KEY)
+    /* sign credential depending on mode; a per-mount key-file also signs */
+    if (goptions->security_mode == SECURITY_MODE_KEY ||
+        (key_file != NULL && goptions->security_mode != SECURITY_MODE_CERT))
     {
         if ((ret = sign_credential((key_file != NULL) ? 
                                     key_file : 
