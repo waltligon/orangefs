@@ -78,6 +78,18 @@ impl Scope {
     }
 }
 
+/// True when `key` is a key the storage layer will resolve as written: no
+/// empty, "." or ".." segments (a trailing '/' directory marker aside).
+/// Scope matching is textual, so a delegated copy is only authorized on
+/// keys that cannot be read as a path that leaves the named prefix.
+pub fn plain_key(key: &str) -> bool {
+    if key.is_empty() || key.contains('\0') {
+        return false;
+    }
+    let body = key.strip_suffix('/').unwrap_or(key);
+    !body.is_empty() && !body.split('/').any(|s| s.is_empty() || s == "." || s == "..")
+}
+
 /// Claims bound into a session token (sealed by the gateway HMAC).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct SessionPolicy {
@@ -159,6 +171,14 @@ pub enum Need {
     BucketProbe { bucket: String },
     Object { verb: Verb, bucket: String, key: String },
     List { bucket: String, prefix: String },
+    /// CopyObject: read the source object and write the destination object.
+    /// Both must be allowed; either one missing denies the copy.
+    Copy {
+        src_bucket: String,
+        src_key: String,
+        dst_bucket: String,
+        dst_key: String,
+    },
     /// an operation the policy layer does not know: denied when restricted
     Unknown,
 }
@@ -195,6 +215,12 @@ impl SessionPolicy {
             Need::BucketProbe { bucket } => scopes.iter().any(|s| &s.bucket == bucket),
             Need::Object { verb, bucket, key } => scopes.iter().any(|s| s.verb == *verb && s.covers_key(bucket, key)),
             Need::List { bucket, prefix } => scopes.iter().any(|s| s.verb == Verb::List && s.covers_list(bucket, prefix)),
+            Need::Copy { src_bucket, src_key, dst_bucket, dst_key } => {
+                plain_key(src_key)
+                    && plain_key(dst_key)
+                    && scopes.iter().any(|s| s.verb == Verb::Read && s.covers_key(src_bucket, src_key))
+                    && scopes.iter().any(|s| s.verb == Verb::Write && s.covers_key(dst_bucket, dst_key))
+            }
         }
     }
 
@@ -256,5 +282,35 @@ mod tests {
         assert_eq!(chain, vec!["agent:a", "agent:b"]);
         assert!(act_chain(&json!({"act": {"client_id": "x"}})).is_err());
         assert!(act_chain(&json!({})).unwrap().is_empty());
+    }
+
+    #[test]
+    fn copy_needs_read_source_and_write_destination() {
+        let p = pol(&["read:b/inputs/*", "write:b/outputs/run-42/*", "read:src/*", "write:dst/in/*"]);
+        let c = |sb: &str, sk: &str, db: &str, dk: &str| Need::Copy {
+            src_bucket: sb.into(),
+            src_key: sk.into(),
+            dst_bucket: db.into(),
+            dst_key: dk.into(),
+        };
+        assert!(p.allows(&c("b", "inputs/x.bin", "b", "outputs/run-42/x.bin")));
+        assert!(p.allows(&c("src", "a/b", "dst", "in/b")), "cross-bucket copy when both scopes allow");
+        assert!(!p.allows(&c("b", "other/z", "b", "outputs/run-42/x.bin")), "missing read on source");
+        assert!(!p.allows(&c("b", "inputs/x.bin", "b", "outputs/run-43/x.bin")), "missing write on destination");
+        assert!(!p.allows(&c("b", "inputs/x.bin", "b", "inputs/y.bin")), "read scope is not a write scope");
+        assert!(!p.allows(&c("b", "outputs/run-42/x", "b", "outputs/run-42/y")), "write scope is not a read scope");
+        assert!(!p.allows(&c("dst", "in/b", "src", "a/b")), "wrong direction across buckets");
+        assert!(!p.allows(&c("other", "inputs/x.bin", "b", "outputs/run-42/x.bin")), "wrong source bucket");
+        assert!(!p.allows(&c("b", "inputs/x.bin", "other", "outputs/run-42/x.bin")), "wrong destination bucket");
+        for bad in ["inputs/../other/z", "inputs/./x", "inputs//x", "../inputs/x", "inputs/..", ""] {
+            assert!(!p.allows(&c("b", bad, "b", "outputs/run-42/x.bin")), "source {bad:?}");
+        }
+        for bad in ["outputs/run-42/../x", "outputs/run-42//x", "outputs/run-42/./x"] {
+            assert!(!p.allows(&c("b", "inputs/x.bin", "b", bad)), "destination {bad:?}");
+        }
+        assert!(p.allows(&c("b", "inputs/a..b", "b", "outputs/run-42/..x")), "dots inside a segment are ordinary");
+        let full = SessionPolicy { sub: "h".into(), act: vec![], scopes: None };
+        assert!(full.allows(&c("b", "inputs/../x", "b", "y")), "unrestricted sessions are not narrowed");
+        assert_eq!(need_for("CopyObject", Some("b"), Some("k"), None), Need::Unknown, "copy source comes from a header");
     }
 }
