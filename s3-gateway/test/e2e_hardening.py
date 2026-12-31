@@ -839,7 +839,7 @@ def main():
     r = code(lambda: ag.upload_part_copy(Bucket="h-copy", Key="outputs/run-42/upc.bin", UploadId=up, PartNumber=1,
                                         CopySource="h-copy/inputs/data.bin"))
     code(lambda: ag.abort_multipart_upload(Bucket="h-copy", Key="outputs/run-42/upc.bin", UploadId=up))
-    check("H9y delegated UploadPartCopy stays refused (not implemented by the gateway)", r in ("AccessDenied", "NotImplemented"), str(r))
+    check("H9y delegated UploadPartCopy with read on source and write on destination succeeds", r is None, str(r))
     r = raw_copy(ag_creds, "outputs/run-42/range.bin", "/h-copy/inputs/data.bin", extra={"x-amz-copy-source-range": "bytes=0-99"})
     check("H9z delegated copy with x-amz-copy-source-range follows the same rule (allowed here)",
           r is None and body("h-copy", "outputs/run-42/range.bin") in (src_data, src_data[:100]), str(r))
@@ -890,6 +890,186 @@ def main():
     check("H9z6 gateway still serving after concurrent copy + delete",
           h9.head_object(Bucket="h-copy", Key="inputs/data.bin")["ContentLength"] == len(src_data))
     h9.put_object(Bucket="h-copy", Key="inputs/race.bin", Body=race_src)
+
+
+    # ------------------------------------------------------------ H10 UploadPartCopy
+    print("== H10. UploadPartCopy")
+
+    def upc(c, bucket, key, up, n, source, rng=None):
+        kw = {"CopySourceRange": rng} if rng is not None else {}
+        try:
+            r = c.upload_part_copy(Bucket=bucket, Key=key, UploadId=up, PartNumber=n, CopySource=source, **kw)
+            return None, r["CopyPartResult"]["ETag"].strip('"')
+        except ClientError as e:
+            return e.response.get("Error", {}).get("Code") or str(e.response["ResponseMetadata"]["HTTPStatusCode"]), None
+
+    def md5hex(b):
+        return hashlib.md5(b).hexdigest()
+
+    big_src = os.urandom((11 << 20) + 123)
+    h9.put_object(Bucket="h-copy", Key="inputs/big.bin", Body=big_src)
+    h9.put_object(Bucket="h-copy-src", Key="a/big.bin", Body=big_src)
+    P = 5 << 20
+
+    # full credentials: copied parts + a normal part, bytes and ETag verified
+    up = h9.create_multipart_upload(Bucket="h-copy", Key="full/assembled.bin")["UploadId"]
+    e1, t1 = upc(h9, "h-copy", "full/assembled.bin", up, 1, "h-copy/inputs/big.bin", f"bytes=0-{P - 1}")
+    e2, t2 = upc(h9, "h-copy", "full/assembled.bin", up, 2, {"Bucket": "h-copy-src", "Key": "a/big.bin"}, f"bytes={P}-{2 * P - 1}")
+    tail = big_src[2 * P:] + b"normal tail"
+    t3 = h9.upload_part(Bucket="h-copy", Key="full/assembled.bin", UploadId=up, PartNumber=3, Body=tail)["ETag"].strip('"')
+    rc = h9.complete_multipart_upload(Bucket="h-copy", Key="full/assembled.bin", UploadId=up,
+                                      MultipartUpload={"Parts": [{"PartNumber": i, "ETag": t} for i, t in ((1, t1), (2, t2), (3, t3))]}) if None not in (t1, t2) else {}
+    want = big_src + b"normal tail"
+    etag_want = hashlib.md5(b"".join(bytes.fromhex(t) for t in (t1 or "", t2 or "", t3))).hexdigest() + "-3"
+    check("H10a full-credential UploadPartCopy ranges + normal part: part ETags are MD5 of the copied bytes",
+          e1 is None and e2 is None and t1 == md5hex(big_src[:P]) and t2 == md5hex(big_src[P:2 * P]), f"{e1} {e2}")
+    check("H10b assembled object bytes match and ETag is md5-of-md5s-3",
+          body("h-copy", "full/assembled.bin") == want and rc.get("ETag", "").strip('"') == etag_want, rc.get("ETag"))
+    up = h9.create_multipart_upload(Bucket="h-copy", Key="full/whole.bin")["UploadId"]
+    e1, t1 = upc(h9, "h-copy", "full/whole.bin", up, 1, "h-copy/inputs/data.bin")
+    if t1:
+        h9.complete_multipart_upload(Bucket="h-copy", Key="full/whole.bin", UploadId=up, MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": t1}]})
+    check("H10c full-credential UploadPartCopy without a range copies the whole source",
+          e1 is None and t1 == md5hex(src_data) and body("h-copy", "full/whole.bin") == src_data, str(e1))
+    up = h9.create_multipart_upload(Bucket="h-copy", Key="full/small-mid.bin")["UploadId"]
+    e1, t1 = upc(h9, "h-copy", "full/small-mid.bin", up, 1, "h-copy/inputs/data.bin", "bytes=0-9")
+    e2, t2 = upc(h9, "h-copy", "full/small-mid.bin", up, 2, "h-copy/inputs/data.bin")
+    e3 = code(lambda: h9.complete_multipart_upload(Bucket="h-copy", Key="full/small-mid.bin", UploadId=up,
+              MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": t1}, {"PartNumber": 2, "ETag": t2}]})) if t1 and t2 else "nopart"
+    check("H10d copied parts follow the same part-size rules as UploadPart (small non-final part accepted, as for UploadPart)",
+          e1 is None and e2 is None and e3 is None and body("h-copy", "full/small-mid.bin") == src_data[:10] + src_data, f"{e1} {e2} {e3}")
+    code(lambda: h9.abort_multipart_upload(Bucket="h-copy", Key="full/small-mid.bin", UploadId=up))
+
+    # range edge cases
+    up = h9.create_multipart_upload(Bucket="h-copy", Key="full/ranges.bin")["UploadId"]
+    n = len(src_data)
+    e, t = upc(h9, "h-copy", "full/ranges.bin", up, 1, "h-copy/inputs/data.bin", f"bytes={n - 1}-{n - 1}")
+    check("H10e range of the last single byte is accepted", e is None and t == md5hex(src_data[-1:]), str(e))
+    e, t = upc(h9, "h-copy", "full/ranges.bin", up, 2, "h-copy/inputs/data.bin", f"bytes=0-{n - 1}")
+    check("H10f range covering the whole object is accepted", e is None and t == md5hex(src_data), str(e))
+    for label, rng in (("malformed 'bytes=abc'", "bytes=abc"), ("missing unit '0-5'", "0-5"), ("open end 'bytes=5-'", "bytes=5-"),
+                       ("suffix 'bytes=-5'", "bytes=-5"), ("inverted 'bytes=10-5'", "bytes=10-5")):
+        e, _ = upc(h9, "h-copy", "full/ranges.bin", up, 3, "h-copy/inputs/data.bin", rng)
+        check(f"H10g {label} -> InvalidArgument", e == "InvalidArgument", str(e))
+    for label, rng in (("start past end", f"bytes={n}-{n + 5}"), ("last byte past end", f"bytes=0-{n}"), ("far past end", "bytes=999999-1000000")):
+        e, _ = upc(h9, "h-copy", "full/ranges.bin", up, 4, "h-copy/inputs/data.bin", rng)
+        check(f"H10h out-of-bounds range ({label}) -> InvalidRange", e == "InvalidRange", str(e))
+    e, _ = upc(h9, "h-copy", "full/ranges.bin", up, 5, "h-copy/inputs/missing.bin")
+    check("H10i UploadPartCopy of a missing source -> NoSuchKey", e == "NoSuchKey", str(e))
+    e, _ = upc(h9, "h-copy", "full/ranges.bin", "0" * 32, 1, "h-copy/inputs/data.bin")
+    check("H10j UploadPartCopy with an unknown upload id -> NoSuchUpload", e == "NoSuchUpload", str(e))
+    e, _ = upc(h9, "h-copy", "full/ranges.bin", up, 10001, "h-copy/inputs/data.bin")
+    check("H10k UploadPartCopy part number 10001 -> InvalidArgument (same part-number rule as UploadPart)", e in ("InvalidArgument", "InvalidPart"), str(e))
+    code(lambda: h9.abort_multipart_upload(Bucket="h-copy", Key="full/ranges.bin", UploadId=up))
+
+    # delegated sessions
+    up = ag.create_multipart_upload(Bucket="h-copy", Key="outputs/run-42/upc-ok.bin")["UploadId"]
+    e1, t1 = upc(ag, "h-copy", "outputs/run-42/upc-ok.bin", up, 1, "h-copy/inputs/big.bin", f"bytes=0-{P - 1}")
+    e2, t2 = upc(ag, "h-copy", "outputs/run-42/upc-ok.bin", up, 2, "h-copy/inputs/big.bin", f"bytes={P}-{len(big_src) - 1}")
+    if t1 and t2:
+        ag.complete_multipart_upload(Bucket="h-copy", Key="outputs/run-42/upc-ok.bin", UploadId=up,
+                                     MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": t1}, {"PartNumber": 2, "ETag": t2}]})
+    check("H10l delegated UploadPartCopy with ranges, read on source + write on destination, assembles the source",
+          e1 is None and e2 is None and body("h-copy", "outputs/run-42/upc-ok.bin") == big_src, f"{e1} {e2}")
+    up = ag.create_multipart_upload(Bucket="h-copy", Key="outputs/run-42/upc-deny.bin")["UploadId"]
+    e, _ = upc(ag, "h-copy", "outputs/run-42/upc-deny.bin", up, 1, "h-copy/other/private.txt")
+    check("H10m delegated UploadPartCopy without read on the source -> AccessDenied", e == "AccessDenied", str(e))
+    e, _ = upc(ag, "h-copy", "outputs/run-42/upc-deny.bin", up, 1, "h-copy/other/private.txt", "bytes=abc")
+    check("H10n delegated UploadPartCopy without read on the source is AccessDenied before range validation", e == "AccessDenied", str(e))
+    code(lambda: ag.abort_multipart_upload(Bucket="h-copy", Key="outputs/run-42/upc-deny.bin", UploadId=up))
+    e, _ = upc(ag, "h-copy", "inputs/upc-back.bin", up, 1, "h-copy/inputs/data.bin")
+    check("H10o delegated UploadPartCopy without write on the destination -> AccessDenied", e == "AccessDenied", str(e))
+    upd = ag.create_multipart_upload(Bucket="h-copy-dst", Key="in/upc.bin")["UploadId"]
+    e1, t1 = upc(ag, "h-copy-dst", "in/upc.bin", upd, 1, "h-copy-src/a/big.bin", f"bytes=7-{P + 9}")
+    if t1:
+        ag.complete_multipart_upload(Bucket="h-copy-dst", Key="in/upc.bin", UploadId=upd, MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": t1}]})
+    check("H10p delegated cross-bucket UploadPartCopy with a range succeeds when both scopes allow",
+          e1 is None and body("h-copy-dst", "in/upc.bin") == big_src[7:P + 10], str(e1))
+    e, _ = upc(ag, "h-copy-dst", "in/upc.bin", upd, 1, "h-copy-other/a/file.bin")
+    check("H10q delegated cross-bucket UploadPartCopy from a bucket without read scope -> AccessDenied", e == "AccessDenied", str(e))
+    e, _ = upc(ag, "h-copy-other", "in/upc.bin", upd, 1, "h-copy-src/a/big.bin")
+    check("H10r delegated cross-bucket UploadPartCopy into a bucket without write scope -> AccessDenied", e == "AccessDenied", str(e))
+    code(lambda: h9.abort_multipart_upload(Bucket="h-copy-dst", Key="in/upc.bin", UploadId=upd))
+
+    def raw_upc(creds, key, up, n, copy_source, rng=None, bucket="h-copy"):
+        url = f"{GW3}/{bucket}/{urllib.parse.quote(key, safe='/%')}?partNumber={n}&uploadId={up}"
+        hdrs = {"x-amz-copy-source": copy_source, "x-amz-security-token": creds["SessionToken"],
+                "x-amz-content-sha256": hashlib.sha256(b"").hexdigest()}
+        if rng is not None:
+            hdrs["x-amz-copy-source-range"] = rng
+        req = AWSRequest(method="PUT", url=url, data=b"", headers=hdrs)
+        SigV4Auth(BotoCreds(creds["AccessKeyId"], creds["SecretAccessKey"], creds["SessionToken"]), "s3", "us-east-1").add_auth(req)
+        p = req.prepare()
+        try:
+            with urllib.request.urlopen(urllib.request.Request(p.url, data=b"", method="PUT", headers=dict(p.headers)),
+                                        context=SSL_CTX, timeout=30) as resp:
+                txt = resp.read().decode()
+                m = re.search(r"<Code>([^<]+)</Code>", txt)
+                return m.group(1) if m else None
+        except urllib.error.HTTPError as e:
+            m = re.search(r"<Code>([^<]+)</Code>", e.read().decode())
+            return m.group(1) if m else str(e.code)
+
+    upx = ag.create_multipart_upload(Bucket="h-copy", Key="outputs/run-42/upc-esc.bin")["UploadId"]
+    e = raw_upc(ag_creds, "outputs/run-42/upc-esc.bin", upx, 1, "/h-copy/inputs%2Fdata.bin")
+    check("H10s raw delegated UploadPartCopy with an encoded slash in the source, inside the read scope, succeeds", e is None, str(e))
+    for label, srcv in (("../", "/h-copy/inputs/../other/private.txt"), ("encoded dots", "/h-copy/inputs/%2E%2E/other/private.txt"),
+                        ("encoded slashes", "/h-copy/inputs%2F..%2Fother%2Fprivate.txt"), ("./", "/h-copy/inputs/./data.bin"),
+                        ("doubled slash", "/h-copy/inputs%2F%2Fdata.bin")):
+        e = raw_upc(ag_creds, "outputs/run-42/upc-esc.bin", upx, 2, srcv)
+        check(f"H10t delegated UploadPartCopy source escape ({label}) -> AccessDenied", e == "AccessDenied", f"{e} src={srcv}")
+    e = cp(ag, "h-copy", "outputs/run-42/../inputs/upc-dd.bin", "h-copy/inputs/data.bin")
+    eup = ag.create_multipart_upload(Bucket="h-copy", Key="outputs/run-42/upc-esc.bin")["UploadId"]
+    e2 = code(lambda: ag.upload_part_copy(Bucket="h-copy", Key="outputs/run-42/../inputs/upc-dd.bin", UploadId=eup, PartNumber=1,
+                                         CopySource="h-copy/inputs/data.bin"))
+    check("H10u delegated UploadPartCopy with ../ in the destination -> AccessDenied",
+          e2 == "AccessDenied" and body("h-copy", "inputs/upc-dd.bin") is None, f"{e2} (copy {e})")
+    code(lambda: ag.abort_multipart_upload(Bucket="h-copy", Key="outputs/run-42/upc-esc.bin", UploadId=eup))
+    code(lambda: ag.abort_multipart_upload(Bucket="h-copy", Key="outputs/run-42/upc-esc.bin", UploadId=upx))
+    e, _ = upc(h9, "h-copy", "full/ranges.bin", "0" * 32, 1, "h-copy/inputs/../other/private.txt")
+    check("H10v full-credential UploadPartCopy with ../ in the source is still an invalid key (InvalidArgument)", e == "InvalidArgument", str(e))
+
+    # encrypted source and destination: parts copied from an encrypted object
+    enc_src = os.urandom((6 << 20) + 77)
+    h9.put_object(Bucket="h-dirpol", Key="secure/upc-src.bin", Body=enc_src)
+    up = h9.create_multipart_upload(Bucket="h-dirpol", Key="secure/deep/upc-dst.bin")["UploadId"]
+    e1, t1 = upc(h9, "h-dirpol", "secure/deep/upc-dst.bin", up, 1, "h-dirpol/secure/upc-src.bin", f"bytes=1000-{P + 5000}")
+    e2, t2 = upc(h9, "h-dirpol", "secure/deep/upc-dst.bin", up, 2, "h-dirpol/secure/upc-src.bin", f"bytes={P + 5001}-{len(enc_src) - 1}")
+    if t1 and t2:
+        h9.complete_multipart_upload(Bucket="h-dirpol", Key="secure/deep/upc-dst.bin", UploadId=up,
+                                     MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": t1}, {"PartNumber": 2, "ETag": t2}]})
+    stored = raw("/s3/h-dirpol/secure/deep/upc-dst.bin")
+    check("H10w UploadPartCopy ranges of an encrypted source into an encrypted multipart destination read back exactly and are stored encrypted",
+          e1 is None and e2 is None and body("h-dirpol", "secure/deep/upc-dst.bin") == enc_src[1000:] and enc_src[2000:2064] not in stored, f"{e1} {e2}")
+
+    # copy racing a delete of the source
+    race2 = os.urandom(3 << 20)
+    h9.put_object(Bucket="h-copy", Key="inputs/race2.bin", Body=race2)
+    upr = h9.create_multipart_upload(Bucket="h-copy", Key="full/race.bin")["UploadId"]
+    stop2 = {"v": False}
+
+    def deleter2():
+        while not stop2["v"]:
+            h9.delete_object(Bucket="h-copy", Key="inputs/race2.bin")
+            h9.put_object(Bucket="h-copy", Key="inputs/race2.bin", Body=race2)
+
+    def copier2(i):
+        out = []
+        for j in range(10):
+            e, t = upc(h9, "h-copy", "full/race.bin", upr, 1 + i * 10 + j, "h-copy/inputs/race2.bin", f"bytes=10-{len(race2) - 11}")
+            out.append(e is None and t == md5hex(race2[10:len(race2) - 10]) or e in ("NoSuchKey", "InternalError"))
+        return out
+
+    with ThreadPoolExecutor(6) as ex:
+        fd = ex.submit(deleter2)
+        res = [x for part in ex.map(copier2, range(4)) for x in part]
+        stop2["v"] = True
+        fd.result()
+    code(lambda: h9.abort_multipart_upload(Bucket="h-copy", Key="full/race.bin", UploadId=upr))
+    check("H10x concurrent UploadPartCopy while the source is deleted/re-created: every part is exact or cleanly refused",
+          all(res), f"{sum(1 for x in res if not x)} bad of {len(res)}")
+    check("H10y gateway still serving after UploadPartCopy racing deletes",
+          h9.head_object(Bucket="h-copy", Key="inputs/data.bin")["ContentLength"] == len(src_data))
 
     interop(h)
 

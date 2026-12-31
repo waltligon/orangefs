@@ -305,6 +305,27 @@ impl Gateway {
     }
 
     /// Plaintext size + data key of an encrypted object.
+    /// Parses x-amz-copy-source-range for UploadPartCopy.  S3 requires the
+    /// form `bytes=first-last` with both ends present.  Returns the
+    /// inclusive bounds; the range is checked against the source size by
+    /// the caller.
+    fn parse_copy_range(s: &str) -> S3Result<(u64, u64)> {
+        let bad = || s3_error!(InvalidArgument, "x-amz-copy-source-range must be of the form bytes=first-last");
+        let rest = s.trim().strip_prefix("bytes=").ok_or_else(bad)?;
+        let (a, b) = rest.split_once('-').ok_or_else(bad)?;
+        let num = |t: &str| -> S3Result<u64> {
+            if t.is_empty() || !t.bytes().all(|c| c.is_ascii_digit()) {
+                return Err(bad());
+            }
+            t.parse::<u64>().map_err(|_| bad())
+        };
+        let (first, last) = (num(a)?, num(b)?);
+        if first > last {
+            return Err(s3_error!(InvalidArgument, "x-amz-copy-source-range: first byte is after last byte"));
+        }
+        Ok((first, last))
+    }
+
     fn open_object(&self, info: &ObjectInfo) -> S3Result<Option<(u64, enc::ObjectKey)>> {
         let Some(hdr) = &info.enc else { return Ok(None) };
         let (h, k) = self
@@ -840,6 +861,157 @@ impl S3 for Gateway {
         }))
     }
 
+    /// UploadPartCopy: copies a whole source object, or the byte range
+    /// named by x-amz-copy-source-range, into one part of a multipart
+    /// upload.  The source plaintext is read (and decrypted) exactly as
+    /// CopyObject and GET read it, and the part is written exactly as
+    /// UploadPart writes it: staged in the upload directory and sealed
+    /// under its own DEK when the upload is encrypted.  The part ETag is
+    /// the MD5 of the copied plaintext, as for a normal part.
+    async fn upload_part_copy(&self, req: S3Request<UploadPartCopyInput>) -> S3Result<S3Response<UploadPartCopyOutput>> {
+        let id = self.identity(&req)?;
+        let input = req.input;
+        let (src_bucket, src_key) = match &input.copy_source {
+            CopySource::Bucket { bucket, key, .. } => (bucket.to_string(), key.to_string()),
+            _ => return Err(s3_error!(InvalidArgument, "unsupported copy source")),
+        };
+        if src_key.is_empty() {
+            return Err(s3_error!(InvalidArgument, "copy source key is empty"));
+        }
+        let range = input.copy_source_range.as_deref().map(Self::parse_copy_range).transpose()?;
+        let src = self.backend.stat_object(&id, &src_bucket, &src_key).await.map_err(berr)?;
+        let opened = self.open_object(&src)?;
+        let plain_size = opened.as_ref().map(|o| o.0).unwrap_or(src.size);
+        let (start, end) = match range {
+            None => (0, plain_size),
+            Some((first, last)) => {
+                if first >= plain_size || last >= plain_size {
+                    return Err(s3_error!(InvalidRange, "x-amz-copy-source-range is outside the source object"));
+                }
+                (first, last + 1)
+            }
+        };
+        let want = end - start;
+
+        let wh = self
+            .backend
+            .begin_part(&id, &input.bucket, &input.key, &input.upload_id, input.part_number)
+            .await
+            .map_err(berr)?;
+        let part_kek = wh.encrypted_upload().cloned();
+        let mut sealer = match &part_kek {
+            Some(c) => {
+                if self.ring().is_err() {
+                    self.backend.abort_write(&id, wh).await;
+                    return Err(s3_error!(AccessDenied, "encrypted upload and this gateway has no key-encryption key"));
+                }
+                Some(Sealer::new(enc::ObjectKey::generate(enc::oid(self.backend.fs_id(), wh.handle()), want, c.cs)))
+            }
+            None => None,
+        };
+        let mut md5 = Md5::new();
+        let r: S3Result<()> = async {
+            let mut out: Vec<u8> = Vec::new();
+            let mut woff = 0u64;
+            let mut done = 0u64;
+            match &opened {
+                Some((psize, key)) => {
+                    if want > 0 {
+                        let ctc = key.ct_chunk() as u64;
+                        let (ct_start, ct_end, mut idx) = enc::ct_range(start, end, *psize, key.cs);
+                        let mut skip = (start - idx * key.cs as u64) as usize;
+                        let step = (self.chunk as u64 / ctc).max(1) * ctc;
+                        let mut pos = ct_start;
+                        while pos < ct_end && done < want {
+                            let n = step.min(ct_end - pos) as usize;
+                            let b = self.backend.read(&id, &src, pos, n).await.map_err(berr)?;
+                            if b.len() != n {
+                                return Err(s3_error!(InternalError, "copy source shrank while reading"));
+                            }
+                            let mut plain = Vec::with_capacity(n);
+                            for ct in b.chunks(ctc as usize) {
+                                plain.extend(
+                                    key.open_chunk(idx, ct)
+                                        .map_err(|e| s3_error!(AccessDenied, "copy source cannot be decrypted: {}", e.0))?,
+                                );
+                                idx += 1;
+                            }
+                            let from = skip.min(plain.len());
+                            let to = (from as u64 + (want - done)).min(plain.len() as u64) as usize;
+                            skip = 0;
+                            let piece = &plain[from..to];
+                            md5.update(piece);
+                            done += piece.len() as u64;
+                            match sealer.as_mut() {
+                                Some(sl) => sl.push(piece, &mut out).map_err(|e| s3_error!(InternalError, "{}", e.0))?,
+                                None => out.extend_from_slice(piece),
+                            }
+                            if out.len() >= self.chunk {
+                                let at = woff;
+                                woff += out.len() as u64;
+                                out = self.backend.write(&id, &wh, at, out).await.map_err(berr)?;
+                                out.clear();
+                            }
+                            pos += n as u64;
+                        }
+                    }
+                }
+                None => {
+                    let mut pos = start;
+                    while pos < end {
+                        let n = (self.chunk as u64).min(end - pos) as usize;
+                        let b = self.backend.read(&id, &src, pos, n).await.map_err(berr)?;
+                        if b.is_empty() {
+                            return Err(s3_error!(InternalError, "copy source shrank while reading"));
+                        }
+                        md5.update(&b);
+                        done += b.len() as u64;
+                        match sealer.as_mut() {
+                            Some(s) => s.push(&b, &mut out).map_err(|e| s3_error!(InternalError, "{}", e.0))?,
+                            None => out.extend_from_slice(&b),
+                        }
+                        if out.len() >= self.chunk {
+                            let at = woff;
+                            woff += out.len() as u64;
+                            out = self.backend.write(&id, &wh, at, out).await.map_err(berr)?;
+                            out.clear();
+                        }
+                        pos += b.len() as u64;
+                    }
+                }
+            }
+            if done != want {
+                return Err(s3_error!(InternalError, "copy source size changed while reading"));
+            }
+            if let Some(s) = sealer.as_ref() {
+                s.finish().map_err(|e| s3_error!(InternalError, "{}", e.0))?;
+            }
+            if !out.is_empty() {
+                self.backend.write(&id, &wh, woff, out).await.map_err(berr)?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(e) = r {
+            self.backend.abort_write(&id, wh).await;
+            return Err(e);
+        }
+        let etag = hex::encode(md5.finalize());
+        let enc_hdr = match (&sealer, &self.enc, &part_kek) {
+            (Some(s), Some(p), Some(c)) => Some(p.ring.wrap_with(&c.kek, &s.key).map_err(|e| s3_error!(InternalError, "{}", e))?),
+            _ => None,
+        };
+        self.backend.commit_part(&id, wh, &etag, enc_hdr).await.map_err(berr)?;
+        Ok(S3Response::new(UploadPartCopyOutput {
+            copy_part_result: Some(CopyPartResult {
+                e_tag: Some(ETag::Strong(etag)),
+                ..Default::default()
+            }),
+            server_side_encryption: part_kek.is_some().then(sse_aes256),
+            ..Default::default()
+        }))
+    }
+
     async fn complete_multipart_upload(&self, req: S3Request<CompleteMultipartUploadInput>) -> S3Result<S3Response<CompleteMultipartUploadOutput>> {
         let id = self.identity(&req)?;
         let input = req.input;
@@ -896,5 +1068,26 @@ mod cs_tests {
         assert_eq!(effective_cs(None, Some(16 << 20), M), 1_048_560, "big stripe capped at 1 MiB on disk");
         assert_eq!(effective_cs(None, Some(16 << 20), 4 << 20), (4 << 20) - 16, "raised cap");
         assert_eq!(effective_cs(None, Some(1 << 20), 65536), 65520, "lowered cap");
+    }
+}
+
+#[cfg(test)]
+mod copy_range_tests {
+    use super::Gateway;
+
+    fn code(s: &str) -> Result<(u64, u64), String> {
+        Gateway::parse_copy_range(s).map_err(|e| e.code().as_str().to_owned())
+    }
+
+    #[test]
+    fn copy_source_range_parsing() {
+        assert_eq!(code("bytes=0-0"), Ok((0, 0)));
+        assert_eq!(code("bytes=5-10"), Ok((5, 10)));
+        assert_eq!(code(" bytes=1-2 "), Ok((1, 2)));
+        for bad in ["", "bytes=", "bytes=1-", "bytes=-5", "bytes=a-b", "0-5", "bytes=1-2,3-4", "bytes=1--2", "bytes=+1-2", "items=1-2", "bytes=1-2-"] {
+            assert_eq!(code(bad), Err("InvalidArgument".into()), "{bad:?}");
+        }
+        assert_eq!(code("bytes=10-5"), Err("InvalidArgument".into()), "inverted");
+        assert_eq!(code("bytes=99999999999999999999999-1"), Err("InvalidArgument".into()), "overflow");
     }
 }
