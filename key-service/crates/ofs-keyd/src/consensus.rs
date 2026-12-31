@@ -45,6 +45,10 @@ pub enum Request {
         expected_current: u32,
         version: u32,
         sealed: Vec<u8>,
+        /// Per-version wrapping key sealed under root (for VK1 records).
+        /// Scrubbed to None from persisted Raft logs on Retire.
+        #[serde(default)]
+        sealed_vwk: Option<Vec<u8>>,
     },
     Policy {
         text: String,
@@ -102,9 +106,25 @@ pub struct SmData {
     /// Replicated rollback counter.  Every applied policy, revocation and
     /// retire entry increments it.  The local anchor must never be ahead.
     pub epoch: u64,
+    /// Active (non-retired) VWKs sealed under root.  Populated ONLY inside
+    /// `build_snapshot` for lagging followers and cleared after decode.
+    #[serde(default)]
+    pub active_vwks: BTreeMap<String, Vec<u8>>,
     /// Highest version per KEK.  Rebuilt from `keys` on load.
     #[serde(skip)]
     pub maxv: HashMap<(u32, String), u32>,
+}
+
+/// Snapshot layout before per-version wrapping keys.
+#[derive(Deserialize)]
+struct SmDataV2 {
+    last_applied: Option<LogId<NodeId>>,
+    membership: StoredMembership<NodeId, BasicNode>,
+    keys: BTreeMap<String, Vec<u8>>,
+    policy: String,
+    revoked: BTreeSet<String>,
+    retired: BTreeMap<String, u32>,
+    epoch: u64,
 }
 
 /// Snapshot layout before retire and the rollback counter.
@@ -137,6 +157,18 @@ impl SmData {
     fn decode_snapshot(data: &[u8]) -> Result<SmData, String> {
         if let Ok(sm) = postcard::from_bytes::<SmData>(data) {
             return Ok(sm);
+        }
+        if let Ok(v2) = postcard::from_bytes::<SmDataV2>(data) {
+            return Ok(SmData {
+                last_applied: v2.last_applied,
+                membership: v2.membership,
+                keys: v2.keys,
+                policy: v2.policy,
+                revoked: v2.revoked,
+                retired: v2.retired,
+                epoch: v2.epoch,
+                ..SmData::default()
+            });
         }
         if let Ok(v1) = postcard::from_bytes::<SmDataV1>(data) {
             return Ok(SmData {
@@ -181,7 +213,6 @@ struct SmMeta2 {
 
 const META_KEY: &[u8] = b"raft/smmeta2";
 const META_SEAL_ID: &str = "raft/smmeta";
-const ANCHOR_SEAL_ID: &str = "rollback-anchor";
 
 #[derive(Deserialize)]
 struct SmMeta {
@@ -224,19 +255,18 @@ fn max_version(sm: &SmData, fs: u32, kek: &str) -> u32 {
     sm.maxv.get(&(fs, kek.to_string())).copied().unwrap_or(0)
 }
 
-fn unseal_kek(root: &[u8; 32], fs: u32, kek: &str, ver: u32, sealed: &[u8]) -> Option<crate::state::KekVersion> {
-    let mut pt = ofs_key_proto::unseal_record(root, ofs_key_proto::KIND_KEK, fs, kek, ver, sealed).ok()?;
-    let out = if pt.len() == 32 {
-        let mut raw = [0u8; 32];
-        raw.copy_from_slice(&pt);
-        let kv = crate::state::KekVersion { version: ver, kek: raw };
-        raw.zeroize();
-        Some(kv)
-    } else {
-        None
-    };
-    pt.zeroize();
-    out
+fn unseal_kek(
+    root: &[u8; 32],
+    wrap_keys: &crate::wrap_keys::WrapKeyStore,
+    fs: u32,
+    kek: &str,
+    ver: u32,
+    sealed: &[u8],
+) -> Option<crate::state::KekVersion> {
+    let mut raw = crate::wrap_keys::unseal_kek_record(root, wrap_keys, fs, kek, ver, sealed).ok()?;
+    let kv = crate::state::KekVersion { version: ver, kek: raw };
+    raw.zeroize();
+    Some(kv)
 }
 
 /// Build a key table from the state machine.  Versions present in \`prev\`
@@ -244,6 +274,7 @@ fn unseal_kek(root: &[u8; 32], fs: u32, kek: &str, ver: u32, sealed: &[u8]) -> O
 /// and the name of the first record that failed to open, if any.
 fn build_table(
     root: &[u8; 32],
+    wrap_keys: &crate::wrap_keys::WrapKeyStore,
     sm: &SmData,
     prev: Option<&crate::state::KeyTable>,
 ) -> (crate::state::KeyTable, Option<String>) {
@@ -266,7 +297,7 @@ fn build_table(
                             out.push((fs, kek.to_string(), kv));
                             continue;
                         }
-                        match unseal_kek(root, fs, kek, ver, sealed) {
+                        match unseal_kek(root, wrap_keys, fs, kek, ver, sealed) {
                             Some(kv) => out.push((fs, kek.to_string(), kv)),
                             None => {
                                 bad.get_or_insert_with(|| (*name).clone());
@@ -311,6 +342,7 @@ fn io_err(e: impl std::fmt::Display) -> StorageError<NodeId> {
 pub struct StoreLog {
     store: Arc<dyn crate::store::Store>,
     root: [u8; 32],
+    wrap_keys: Arc<crate::wrap_keys::WrapKeyStore>,
     keys: Arc<arc_swap::ArcSwap<crate::state::KeyTable>>,
     policy: Arc<arc_swap::ArcSwap<String>>,
     policy_map: Arc<arc_swap::ArcSwap<HashMap<(u32, String), crate::authz::KeyPolicy>>>,
@@ -318,32 +350,32 @@ pub struct StoreLog {
     /// In-memory state machine.  Apply mutates this copy and publishes only
     /// the changed keys, so a rotate does not unseal every KEK version.
     cache: Arc<parking_lot::Mutex<Option<SmData>>>,
-    /// Rollback anchor file, kept outside the store.  Holds the highest
-    /// epoch this node has applied, sealed under the root key.
-    anchor: Option<std::path::PathBuf>,
-    anchor_epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// Rollback anchor backend (TPM 2.0 NV monotonic counter, separate-media
+    /// file, or software fallback).
+    anchor: Arc<dyn crate::anchor::RollbackAnchor>,
 }
 
 impl StoreLog {
     pub fn new(
         store: Arc<dyn crate::store::Store>,
         root: [u8; 32],
+        wrap_keys: Arc<crate::wrap_keys::WrapKeyStore>,
         keys: Arc<arc_swap::ArcSwap<crate::state::KeyTable>>,
         policy: Arc<arc_swap::ArcSwap<String>>,
         policy_map: Arc<arc_swap::ArcSwap<HashMap<(u32, String), crate::authz::KeyPolicy>>>,
         revoked: Arc<arc_swap::ArcSwap<BTreeSet<String>>>,
-        anchor: Option<std::path::PathBuf>,
+        anchor: Arc<dyn crate::anchor::RollbackAnchor>,
     ) -> Self {
         Self {
             store,
             root,
+            wrap_keys,
             keys,
             policy,
             policy_map,
             revoked,
             cache: Arc::new(parking_lot::Mutex::new(None)),
             anchor,
-            anchor_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -351,13 +383,13 @@ impl StoreLog {
         Self {
             store: self.store.clone(),
             root: self.root,
+            wrap_keys: self.wrap_keys.clone(),
             keys: self.keys.clone(),
             policy: self.policy.clone(),
             policy_map: self.policy_map.clone(),
             revoked: self.revoked.clone(),
             cache: self.cache.clone(),
             anchor: self.anchor.clone(),
-            anchor_epoch: self.anchor_epoch.clone(),
         }
     }
 
@@ -433,6 +465,7 @@ impl StoreLog {
                 revoked: m.revoked,
                 retired: m.retired,
                 epoch: m.epoch,
+                active_vwks: BTreeMap::new(),
                 maxv: HashMap::new(),
             };
         }
@@ -490,58 +523,70 @@ impl StoreLog {
     /// Advance the rollback anchor to `epoch`.  Written only when the epoch
     /// moves, so a rotate costs nothing here.
     fn raise_anchor(&self, epoch: u64) -> Result<(), StorageError<NodeId>> {
-        use std::sync::atomic::Ordering;
-        let Some(path) = &self.anchor else { return Ok(()) };
-        if epoch <= self.anchor_epoch.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        self.write_anchor(path, epoch)
-    }
-
-    fn write_anchor(&self, path: &std::path::Path, epoch: u64) -> Result<(), StorageError<NodeId>> {
-        use std::sync::atomic::Ordering;
-        let sealed = ofs_key_proto::seal_record(&self.root, ofs_key_proto::KIND_META, 0, ANCHOR_SEAL_ID, 1, &epoch.to_le_bytes())
-            .map_err(|_| io_err("seal rollback anchor"))?;
-        let tmp = path.with_extension("tmp");
-        {
-            use std::io::Write;
-            let mut f = std::fs::File::create(&tmp).map_err(io_err)?;
-            f.write_all(&sealed).map_err(io_err)?;
-            f.sync_all().map_err(io_err)?;
-        }
-        std::fs::rename(&tmp, path).map_err(io_err)?;
-        if let Some(dir) = path.parent() {
-            if let Ok(d) = std::fs::File::open(if dir.as_os_str().is_empty() { std::path::Path::new(".") } else { dir }) {
-                let _ = d.sync_all();
-            }
-        }
-        self.anchor_epoch.store(epoch, Ordering::Release);
-        Ok(())
+        self.anchor.advance(epoch).map_err(io_err)
     }
 
     /// Refuse to start when the local state is older than the anchor.
     fn check_anchor(&self, epoch: u64) -> Result<(), String> {
-        use std::sync::atomic::Ordering;
-        let Some(path) = &self.anchor else { return Ok(()) };
-        match std::fs::read(path) {
-            Ok(b) => {
-                let pt = ofs_key_proto::unseal_record(&self.root, ofs_key_proto::KIND_META, 0, ANCHOR_SEAL_ID, 1, &b)
-                    .map_err(|_| format!("rollback anchor {} does not open under this root key", path.display()))?;
-                if pt.len() != 8 {
-                    return Err("rollback anchor length".into());
+        self.anchor.check(epoch)
+    }
+
+    /// Scrub `sealed_vwk` for retired versions from persisted Raft log entries
+    /// and any persisted Raft snapshot so no retired wrapping key lingers on disk.
+    fn scrub_retired_logs_and_snapshot(&self, fs: u32, kek_id: &str, upto: u32) {
+        if let Ok(rows) = self.store.list_prefix(b"raft/log/") {
+            for (k, raw) in rows {
+                if let Ok(mut entry) = postcard::from_bytes::<Entry<TypeConfig>>(&raw) {
+                    if let EntryPayload::Normal(Request::Rotate {
+                        fs: rfs,
+                        kek_id: ref rkek,
+                        version,
+                        ref mut sealed_vwk,
+                        ..
+                    }) = entry.payload
+                    {
+                        if rfs == fs && rkek == kek_id && version <= upto && sealed_vwk.is_some() {
+                            *sealed_vwk = None;
+                            if let Ok(updated) = postcard::to_allocvec(&entry) {
+                                let _ = self.store.put(&k, &updated);
+                            }
+                        }
+                    }
                 }
-                let anchored = u64::from_le_bytes(pt[..8].try_into().unwrap());
-                if anchored > epoch {
-                    return Err(format!(
-                        "rollback detected: stored state is at epoch {epoch} but the anchor {} records epoch {anchored};                          restore the newer state or remove the anchor deliberately",
-                        path.display()
-                    ));
-                }
-                self.anchor_epoch.store(anchored, Ordering::Release);
-                Ok(())
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.write_anchor(path, epoch).map_err(|e| e.to_string()),
-            Err(e) => Err(format!("rollback anchor: {e}")),
+        }
+        if let Ok(Some((meta, data))) = self.read_snapshot() {
+            if let Ok(mut snap_sm) = SmData::decode_snapshot(&data) {
+                let mut touched = false;
+                let prefix = format!("{fs}/{kek_id}/");
+                snap_sm.keys.retain(|name, _| {
+                    let drop = name
+                        .strip_prefix(&prefix)
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .map(|v| v <= upto)
+                        .unwrap_or(false);
+                    if drop {
+                        touched = true;
+                    }
+                    !drop
+                });
+                snap_sm.active_vwks.retain(|name, _| {
+                    let drop = name
+                        .strip_prefix(&prefix)
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .map(|v| v <= upto)
+                        .unwrap_or(false);
+                    if drop {
+                        touched = true;
+                    }
+                    !drop
+                });
+                if touched {
+                    if let Ok(clean) = postcard::to_allocvec(&snap_sm) {
+                        let _ = self.write_snapshot(&meta, &clean);
+                    }
+                }
+            }
         }
     }
 
@@ -560,7 +605,7 @@ impl StoreLog {
             for name in changed {
                 let Some((fs, kek, ver)) = parse_name(name) else { continue };
                 let Some(sealed) = sm.keys.get(name) else { continue };
-                if let Some(kv) = unseal_kek(&self.root, fs, kek, ver, sealed) {
+                if let Some(kv) = unseal_kek(&self.root, &self.wrap_keys, fs, kek, ver, sealed) {
                     table.list_mut(fs, kek).insert(kv);
                 }
             }
@@ -585,7 +630,7 @@ impl StoreLog {
     /// table are reused; only new ones are unsealed, in parallel.
     fn publish(&self, sm: &SmData) {
         let prev = self.keys.load_full();
-        let table = build_table(&self.root, sm, Some(&prev)).0;
+        let table = build_table(&self.root, &self.wrap_keys, sm, Some(&prev)).0;
         self.keys.store(Arc::new(table));
         self.publish_meta(sm);
     }
@@ -599,7 +644,7 @@ impl StoreLog {
             return Err("corrupt raft state machine".into());
         }
         self.check_anchor(sm.epoch)?;
-        let (table, bad) = build_table(&self.root, &sm, None);
+        let (table, bad) = build_table(&self.root, &self.wrap_keys, &sm, None);
         if let Some(name) = bad {
             return Err(format!("tampered record {name}"));
         }
@@ -666,7 +711,8 @@ impl RaftLogReader<TypeConfig> for StoreLog {
 
 impl RaftSnapshotBuilder<TypeConfig> for StoreLog {
     async fn build_snapshot(&mut self) -> Result<Snapshot<TypeConfig>, StorageError<NodeId>> {
-        let sm = self.load_sm();
+        let mut sm = self.load_sm();
+        sm.active_vwks = self.wrap_keys.export_active_sealed(sm.keys.keys());
         let data = postcard::to_allocvec(&sm).map_err(io_err)?;
         let meta = SnapshotMeta {
             last_log_id: sm.last_applied,
@@ -846,8 +892,30 @@ impl RaftStorage<TypeConfig> for StoreLog {
                 Err(e) => return Err(io_err(e)),
             }
         }
+        // Install wrapping keys for active (non-retired) snapshot versions.
+        if !sm.active_vwks.is_empty() {
+            let mut to_put = Vec::new();
+            for (name, sealed_vwk) in &sm.active_vwks {
+                let Some((fs, kek, ver)) = parse_name(name) else { continue };
+                if ver <= sm.retired_floor(fs, kek) {
+                    continue;
+                }
+                let vwk = crate::wrap_keys::unseal_vwk(&self.root, fs, kek, ver, sealed_vwk)
+                    .map_err(|_| io_err("cannot unseal snapshot VWK"))?;
+                to_put.push((fs, kek.to_string(), ver, vwk));
+            }
+            self.wrap_keys.put_many(to_put).map_err(io_err)?;
+            sm.active_vwks.clear();
+        }
         // Shred versions the cluster retired while this node was behind.
         if !sm.retired.is_empty() {
+            for (fk, floor) in &sm.retired {
+                if let Some((fs_s, kek)) = fk.split_once('/') {
+                    if let Ok(fs) = fs_s.parse::<u32>() {
+                        self.wrap_keys.destroy_upto(fs, kek, *floor).map_err(io_err)?;
+                    }
+                }
+            }
             if let Ok(rows) = self.store.list_prefix(&[ofs_key_proto::KIND_KEK]) {
                 let mut gone = Vec::new();
                 for (k, _) in rows {
@@ -897,7 +965,7 @@ fn apply_one(
     meta_changed: &mut bool,
 ) -> Result<Response, StorageError<NodeId>> {
     match req {
-        Request::Rotate { fs, kek_id, expected_current, version, sealed } => {
+        Request::Rotate { fs, kek_id, expected_current, version, sealed, sealed_vwk } => {
             let current = max_version(sm, *fs, kek_id);
             if current != *expected_current || *version != current + 1 {
                 return Ok(Response::fail(ofs_key_proto::Status::Conflict as u8));
@@ -906,26 +974,56 @@ fn apply_one(
             if sm.keys.contains_key(&name) {
                 return Ok(Response::fail(ofs_key_proto::Status::Conflict as u8));
             }
-            let mut pt = match ofs_key_proto::unseal_record(
-                &log.root,
-                ofs_key_proto::KIND_KEK,
-                *fs,
-                kek_id,
-                *version,
-                sealed,
-            ) {
-                Ok(p) => p,
-                Err(_) => {
-                    // A committed entry that this node cannot unseal means the
-                    // local root key does not match the cluster.  Stop rather
-                    // than diverge from peers that applied the entry.
-                    return Err(io_err("cannot unseal committed KEK"));
+            if crate::wrap_keys::is_vk1(sealed) {
+                let Some(sv) = sealed_vwk else {
+                    // Scrubbed historical log entry for an already-retired version.
+                    return Ok(Response::fail(ofs_key_proto::Status::Conflict as u8));
+                };
+                let mut vwk = crate::wrap_keys::unseal_vwk(&log.root, *fs, kek_id, *version, sv)
+                    .map_err(|_| io_err("cannot unseal committed VWK"))?;
+                let pt_res = ofs_key_proto::unseal_record(
+                    &vwk,
+                    ofs_key_proto::KIND_KEK,
+                    *fs,
+                    kek_id,
+                    *version,
+                    &sealed[4..],
+                );
+                let mut pt = match pt_res {
+                    Ok(p) => p,
+                    Err(_) => {
+                        vwk.zeroize();
+                        return Err(io_err("cannot unseal committed VK1 KEK"));
+                    }
+                };
+                let good = pt.len() == 32;
+                pt.zeroize();
+                if !good {
+                    vwk.zeroize();
+                    return Err(io_err("committed KEK length"));
                 }
-            };
-            let good = pt.len() == 32;
-            pt.zeroize();
-            if !good {
-                return Err(io_err("committed KEK length"));
+                let put_res = log.wrap_keys.put(*fs, kek_id, *version, vwk);
+                vwk.zeroize();
+                put_res.map_err(io_err)?;
+            } else {
+                let mut pt = match ofs_key_proto::unseal_record(
+                    &log.root,
+                    ofs_key_proto::KIND_KEK,
+                    *fs,
+                    kek_id,
+                    *version,
+                    sealed,
+                ) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        return Err(io_err("cannot unseal committed KEK"));
+                    }
+                };
+                let good = pt.len() == 32;
+                pt.zeroize();
+                if !good {
+                    return Err(io_err("committed KEK length"));
+                }
             }
             let rk = ofs_key_proto::record_key(ofs_key_proto::KIND_KEK, *fs, kek_id, *version);
             match log.store.put_if_absent(&rk, sealed) {
@@ -979,7 +1077,9 @@ fn apply_one(
                     gone.push(ofs_key_proto::record_key(ofs_key_proto::KIND_KEK, *fs, kek_id, v));
                 }
             }
+            log.wrap_keys.destroy_upto(*fs, kek_id, *upto).map_err(io_err)?;
             log.store.delete_many(&gone).map_err(io_err)?;
+            log.scrub_retired_logs_and_snapshot(*fs, kek_id, *upto);
             retired.push((*fs, kek_id.clone(), *upto));
             Ok(Response::ok(*upto))
         }
@@ -989,22 +1089,18 @@ fn apply_one(
             // record in the same batch fails the whole restore.
             let mut seen: HashMap<String, &Vec<u8>> = HashMap::new();
             for r in records {
-                let mut pt = match ofs_key_proto::unseal_record(
+                let mut kek_bytes = match crate::wrap_keys::unseal_kek_record(
                     &log.root,
-                    ofs_key_proto::KIND_KEK,
+                    &log.wrap_keys,
                     r.fs,
                     &r.kek_id,
                     r.version,
                     &r.sealed,
                 ) {
-                    Ok(p) => p,
-                    Err(_) => return Err(io_err("cannot unseal committed restore record")),
+                    Ok(k) => k,
+                    Err(_) => return Ok(Response::fail(ofs_key_proto::Status::Conflict as u8)),
                 };
-                let good = pt.len() == 32;
-                pt.zeroize();
-                if !good {
-                    return Err(io_err("restore KEK length"));
-                }
+                kek_bytes.zeroize();
                 if r.version <= sm.retired_floor(r.fs, &r.kek_id) {
                     return Ok(Response::fail(ofs_key_proto::Status::Conflict as u8));
                 }

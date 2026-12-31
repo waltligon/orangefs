@@ -7,7 +7,9 @@ mod handler;
 mod replica;
 mod state;
 mod store;
+mod anchor;
 mod unseal;
+mod wrap_keys;
 
 use authz::{GroupAuthorizer, IdentityMap, Revocation};
 use clap::Parser;
@@ -26,7 +28,8 @@ use store::{DirStore, Store, TroveStore};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
-use unseal::{FileUnseal, Unseal};
+use anchor::{FileAnchor, NoopAnchor, RollbackAnchor, Tpm2Anchor};
+use unseal::{FileUnseal, Tpm2Unseal, Unseal};
 use x509_parser::prelude::*;
 
 #[derive(Parser)]
@@ -36,6 +39,9 @@ struct Args {
     /// One-time cluster bootstrap.  Refuses if the node is already initialized.
     #[arg(long)]
     bootstrap: bool,
+    /// Seal `root_key_file` into the configured TPM 2.0 (`tpm_seal_pub` / `tpm_seal_priv`) and exit.
+    #[arg(long)]
+    seal_root_tpm: bool,
 }
 
 fn load_certs(path: &std::path::Path) -> Result<Vec<CertificateDer<'static>>, String> {
@@ -127,12 +133,45 @@ async fn run(args: Args) -> Result<(), String> {
     if cfg.bootstrap {
         eprintln!("ofs-keyd: config bootstrap=true is ignored; use --bootstrap once");
     }
-    let unseal = FileUnseal::new(&cfg.root_key_file);
-    eprintln!(
-        "ofs-keyd: unseal backend {} (file backend is DEV-ONLY)",
-        unseal.label()
-    );
+    if args.seal_root_tpm {
+        let mut raw_root = unseal::load_key_file(&cfg.root_key_file)?;
+        let pub_p = cfg.tpm_seal_pub.as_ref().ok_or("tpm_seal_pub is required for --seal-root-tpm")?;
+        let priv_p = cfg.tpm_seal_priv.as_ref().ok_or("tpm_seal_priv is required for --seal-root-tpm")?;
+        let res = unseal::seal_root_key_to_tpm(
+            &raw_root,
+            pub_p,
+            priv_p,
+            cfg.tpm_tcti.as_deref(),
+            cfg.tpm_pcr_list.as_deref(),
+        );
+        zeroize::Zeroize::zeroize(&mut raw_root);
+        res?;
+        eprintln!(
+            "ofs-keyd: sealed root key to TPM 2.0 ({} / {}); you may now remove the plaintext root_key_file and set unseal_backend = 'tpm2'",
+            pub_p.display(),
+            priv_p.display()
+        );
+        return Ok(());
+    }
+    let store_ref_path = match &cfg.storage {
+        StorageConfig::Standalone { path } => path.clone(),
+        StorageConfig::Trove { socket, .. } => socket.clone(),
+    };
+    let unseal: Arc<dyn Unseal> = build_unseal(&cfg, &store_ref_path)?;
+    if unseal.is_software_fallback() {
+        eprintln!(
+            "ofs-keyd: WARNING: unseal backend {} is a DEV-ONLY software fallback; configure unseal_backend = 'tpm2' or 'separate_media' in production",
+            unseal.label()
+        );
+    } else {
+        eprintln!("ofs-keyd: unseal backend {}", unseal.label());
+    }
     let root = unseal.root_key()?;
+    let wrap_path = wrap_keys_path(&cfg);
+    if cfg.anchor_backend.as_deref() == Some("separate_media") {
+        anchor::check_separate_media(&wrap_path, &store_ref_path)?;
+    }
+    let wrap_keys = Arc::new(wrap_keys::WrapKeyStore::open(wrap_path, root)?);
     let store: Arc<dyn Store> = match &cfg.storage {
         StorageConfig::Standalone { path } => {
             Arc::new(DirStore::open(path).map_err(|e| e.to_string())?)
@@ -177,8 +216,9 @@ async fn run(args: Args) -> Result<(), String> {
     }
     let mut svc = Arc::new(Service {
         store: store.clone(),
-        unseal: Arc::new(unseal),
+        unseal,
         root,
+        wrap_keys: wrap_keys.clone(),
         keys: Arc::new(arc_swap::ArcSwap::from_pointee(KeyTable::default())),
         authz,
         ids,
@@ -241,14 +281,24 @@ async fn run(args: Args) -> Result<(), String> {
         cluster_id: cfg.cluster_id.clone(),
         root_fp: hex::encode(ofs_key_proto::fingerprint(&svc.root)),
     };
+    let anchor_backend = build_anchor(&cfg, &store_ref_path, svc.root)?;
+    if !anchor_backend.is_hardware_or_separate() {
+        eprintln!(
+            "ofs-keyd: WARNING: rollback anchor backend {} is a software fallback (not hardware or verified separate media); configure anchor_backend = 'tpm2' or 'separate_media' in production",
+            anchor_backend.label()
+        );
+    } else {
+        eprintln!("ofs-keyd: rollback anchor backend {}", anchor_backend.label());
+    }
     let log = consensus::StoreLog::new(
         svc.store.clone(),
         svc.root,
+        svc.wrap_keys.clone(),
         svc.keys.clone(),
         svc.policy_text.clone(),
         svc.policy_map.clone(),
         svc.revoked_set.clone(),
-        anchor_path(&cfg),
+        anchor_backend,
     );
     let t0 = std::time::Instant::now();
     let loaded = log.verify_records()?;
@@ -844,13 +894,14 @@ async fn rotate_reply(svc: &Service, ctx: &ReqCtx<'_>, payload: &[u8]) -> Reply 
     let (fs, kek) = rotate_target(payload);
     control_path(svc, ctx, Op::Rotate, "rotate", fs, &kek, "-", payload, || async move {
         propose_with_retry(svc, || {
-            let (fs, kek, current, next, sealed) = handler::rotate_prepare(svc, ctx.id, payload)?;
+            let (fs, kek, current, next, sealed, sealed_vwk) = handler::rotate_prepare(svc, ctx.id, payload)?;
             Ok(consensus::Request::Rotate {
                 fs,
                 kek_id: kek,
                 expected_current: current,
                 version: next,
                 sealed,
+                sealed_vwk: Some(sealed_vwk),
             })
         })
         .await
@@ -888,6 +939,108 @@ async fn retire_reply(svc: &Service, ctx: &ReqCtx<'_>, payload: &[u8]) -> Reply 
         }
     })
     .await
+}
+
+
+fn wrap_keys_path(cfg: &config::Config) -> std::path::PathBuf {
+    if let Some(p) = &cfg.wrap_keys_path {
+        return p.clone();
+    }
+    match &cfg.storage {
+        StorageConfig::Standalone { path } => {
+            let mut s = path.clone().into_os_string();
+            s.push(".wrapkeys");
+            s.into()
+        }
+        StorageConfig::Trove { .. } => {
+            let mut s = cfg.audit_log.clone().into_os_string();
+            s.push(".wrapkeys");
+            s.into()
+        }
+    }
+}
+
+fn build_unseal(cfg: &config::Config, store_path: &std::path::Path) -> Result<Arc<dyn Unseal>, String> {
+    let kind = cfg.unseal_backend.as_deref().unwrap_or("file");
+    match kind {
+        "file" => Ok(Arc::new(FileUnseal::new(&cfg.root_key_file))),
+        "separate_media" => {
+            anchor::check_separate_media(&cfg.root_key_file, store_path)?;
+            Ok(Arc::new(FileUnseal::separate_media(&cfg.root_key_file)))
+        }
+        "tpm2" => {
+            let pub_p = cfg.tpm_seal_pub.clone().ok_or("tpm_seal_pub required for unseal_backend = 'tpm2'")?;
+            let priv_p = cfg.tpm_seal_priv.clone().ok_or("tpm_seal_priv required for unseal_backend = 'tpm2'")?;
+            Ok(Arc::new(Tpm2Unseal::new(
+                pub_p,
+                priv_p,
+                cfg.tpm_tcti.clone(),
+                cfg.tpm_pcr_list.clone(),
+            )))
+        }
+        "tpm2_or_file" => {
+            if let (Some(pub_p), Some(priv_p)) = (&cfg.tpm_seal_pub, &cfg.tpm_seal_priv) {
+                let tpm = Tpm2Unseal::new(
+                    pub_p.clone(),
+                    priv_p.clone(),
+                    cfg.tpm_tcti.clone(),
+                    cfg.tpm_pcr_list.clone(),
+                );
+                if tpm.root_key().is_ok() {
+                    return Ok(Arc::new(tpm));
+                }
+                eprintln!("ofs-keyd: WARNING: TPM 2.0 unseal failed; falling back to software root_key_file");
+            } else {
+                eprintln!("ofs-keyd: WARNING: tpm_seal_pub/tpm_seal_priv not configured; falling back to software root_key_file");
+            }
+            Ok(Arc::new(FileUnseal::new(&cfg.root_key_file)))
+        }
+        other => Err(format!("unknown unseal_backend '{other}' (expected file, separate_media, tpm2, or tpm2_or_file)")),
+    }
+}
+
+fn build_anchor(
+    cfg: &config::Config,
+    store_path: &std::path::Path,
+    root: [u8; 32],
+) -> Result<Arc<dyn RollbackAnchor>, String> {
+    let kind = cfg.anchor_backend.as_deref().unwrap_or("file");
+    let nv_index = cfg.tpm_nv_index.clone().unwrap_or_else(|| "0x01500001".to_string());
+    match kind {
+        "disabled" => Ok(Arc::new(NoopAnchor)),
+        "file" => match anchor_path(cfg) {
+            Some(p) => {
+                let sep = anchor::check_separate_media(&p, store_path).is_ok();
+                Ok(Arc::new(FileAnchor::new(p, root, sep)))
+            }
+            None => Ok(Arc::new(NoopAnchor)),
+        },
+        "separate_media" => {
+            let p = anchor_path(cfg).ok_or("rollback_anchor path required for anchor_backend = 'separate_media'")?;
+            anchor::check_separate_media(&p, store_path)?;
+            Ok(Arc::new(FileAnchor::new(p, root, true)))
+        }
+        "tpm2" => {
+            let tpm = Tpm2Anchor::new(nv_index, cfg.tpm_tcti.clone());
+            tpm.probe()?;
+            Ok(Arc::new(tpm))
+        }
+        "tpm2_or_file" => {
+            let tpm = Tpm2Anchor::new(nv_index, cfg.tpm_tcti.clone());
+            if tpm.probe().is_ok() {
+                return Ok(Arc::new(tpm));
+            }
+            eprintln!("ofs-keyd: WARNING: TPM 2.0 not available for rollback anchor; falling back to file anchor");
+            match anchor_path(cfg) {
+                Some(p) => {
+                    let sep = anchor::check_separate_media(&p, store_path).is_ok();
+                    Ok(Arc::new(FileAnchor::new(p, root, sep)))
+                }
+                None => Ok(Arc::new(NoopAnchor)),
+            }
+        }
+        other => Err(format!("unknown anchor_backend '{other}' (expected file, separate_media, tpm2, tpm2_or_file, or disabled)")),
+    }
 }
 
 fn anchor_path(cfg: &config::Config) -> Option<std::path::PathBuf> {

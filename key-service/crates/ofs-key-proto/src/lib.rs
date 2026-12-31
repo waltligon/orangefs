@@ -366,6 +366,8 @@ pub const KIND_KEK: u8 = 1;
 pub const KIND_POLICY: u8 = 2;
 pub const KIND_META: u8 = 3;
 pub const KIND_TOMBSTONE: u8 = 4;
+pub const KIND_WRAP: u8 = 5;
+pub const VK1_MAGIC: &[u8; 4] = b"VK1 ";
 
 /* ---------------------------------------------------------------- frames */
 
