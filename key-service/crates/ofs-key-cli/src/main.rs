@@ -18,7 +18,17 @@ struct Args {
 enum Cmd {
     Create { #[arg(long)] fs: u32, #[arg(long)] kek: String, #[arg(long)] handle: u64 },
     Unwrap { #[arg(long)] fs: u32, #[arg(long)] kek: String, #[arg(long)] handle: u64, #[arg(long)] version: u32, #[arg(long)] wrapped_hex: String },
-    Rotate { #[arg(long)] fs: u32, #[arg(long)] kek: String },
+    Rotate {
+        #[arg(long)]
+        fs: u32,
+        #[arg(long)]
+        kek: String,
+        /// 32 hex digits sent as the rotate request id.  Reuse the same id
+        /// when retrying a rotate whose outcome is unknown, so the retry
+        /// returns the original version instead of rotating again.
+        #[arg(long)]
+        request_id: Option<String>,
+    },
     Rewrap { #[arg(long)] fs: u32, #[arg(long)] kek: String, #[arg(long)] handle: u64, #[arg(long)] version: u32, #[arg(long)] wrapped_hex: String },
     Export { #[arg(long)] out: PathBuf },
     Restore { #[arg(long)] input: PathBuf },
@@ -68,10 +78,21 @@ fn main() {
                 Err(e) => { eprintln!("retire: {e}"); std::process::exit(1); }
             }
         }
-        Cmd::Rotate { fs, kek } => {
+        Cmd::Rotate { fs, kek, request_id } => {
             let mut p = Vec::new();
             p.extend_from_slice(&fs.to_le_bytes());
             put_kek_id(&mut p, &kek);
+            if let Some(h) = request_id {
+                let h = h.trim();
+                let ok = h.len() == 32 && h.chars().all(|c| c.is_ascii_hexdigit());
+                if !ok {
+                    eprintln!("rotate: --request-id must be 32 hex digits");
+                    std::process::exit(2);
+                }
+                for i in 0..16 {
+                    p.push(u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap());
+                }
+            }
             let b = match cli.admin_rpc(Op::Rotate, &p) {
                 Ok(b) => b,
                 Err(e) => { eprintln!("rotate: {e}"); std::process::exit(1); }

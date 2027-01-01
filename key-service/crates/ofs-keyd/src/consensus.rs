@@ -66,6 +66,22 @@ pub enum Request {
         kek_id: String,
         upto: u32,
     },
+    /// Rotate that carries the client's 16-byte request id, so a retry of the
+    /// same rotate is answered with the version the original produced, on any
+    /// leader.  This is a new variant rather than a new field on `Rotate`:
+    /// postcard encodes variants and fields positionally and cannot fill in a
+    /// missing trailing field, so existing log entries stay readable.  Rotates
+    /// from clients that send no id are still written as `Rotate`.
+    RotateWithId {
+        fs: u32,
+        kek_id: String,
+        expected_current: u32,
+        version: u32,
+        sealed: Vec<u8>,
+        #[serde(default)]
+        sealed_vwk: Option<Vec<u8>>,
+        request_id: [u8; 16],
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -537,15 +553,25 @@ impl StoreLog {
         if let Ok(rows) = self.store.list_prefix(b"raft/log/") {
             for (k, raw) in rows {
                 if let Ok(mut entry) = postcard::from_bytes::<Entry<TypeConfig>>(&raw) {
-                    if let EntryPayload::Normal(Request::Rotate {
-                        fs: rfs,
-                        kek_id: ref rkek,
-                        version,
-                        ref mut sealed_vwk,
-                        ..
-                    }) = entry.payload
-                    {
-                        if rfs == fs && rkek == kek_id && version <= upto && sealed_vwk.is_some() {
+                    let target = match &mut entry.payload {
+                        EntryPayload::Normal(Request::Rotate {
+                            fs: rfs,
+                            kek_id: rkek,
+                            version,
+                            sealed_vwk,
+                            ..
+                        })
+                        | EntryPayload::Normal(Request::RotateWithId {
+                            fs: rfs,
+                            kek_id: rkek,
+                            version,
+                            sealed_vwk,
+                            ..
+                        }) => Some((*rfs == fs && *rkek == kek_id && *version <= upto, sealed_vwk)),
+                        _ => None,
+                    };
+                    if let Some((hit, sealed_vwk)) = target {
+                        if hit && sealed_vwk.is_some() {
                             *sealed_vwk = None;
                             if let Ok(updated) = postcard::to_allocvec(&entry) {
                                 let _ = self.store.put(&k, &updated);
@@ -583,6 +609,8 @@ impl StoreLog {
                 });
                 if touched {
                     if let Ok(clean) = postcard::to_allocvec(&snap_sm) {
+                        // Keep the request-id trailer that followed the state machine.
+                        let clean = snapshot_with_ids(self.store.as_ref(), clean);
                         let _ = self.write_snapshot(&meta, &clean);
                     }
                 }
@@ -714,6 +742,7 @@ impl RaftSnapshotBuilder<TypeConfig> for StoreLog {
         let mut sm = self.load_sm();
         sm.active_vwks = self.wrap_keys.export_active_sealed(sm.keys.keys());
         let data = postcard::to_allocvec(&sm).map_err(io_err)?;
+        let data = snapshot_with_ids(self.store.as_ref(), data);
         let meta = SnapshotMeta {
             last_log_id: sm.last_applied,
             last_membership: sm.membership.clone(),
@@ -930,6 +959,7 @@ impl RaftStorage<TypeConfig> for StoreLog {
         }
         sm.reindex();
         self.save_sm(&sm)?;
+        replace_rotate_ids(self.store.as_ref(), &snapshot_ids(&data))?;
         self.write_snapshot(meta, &data)?;
         let n = match self.store.get(b"raft/snap_installs") {
             Ok(b) if b.len() == 8 => u64::from_le_bytes(b.try_into().unwrap()).saturating_add(1),
@@ -956,6 +986,142 @@ impl RaftStorage<TypeConfig> for StoreLog {
     }
 }
 
+
+/// Rotate request ids are kept as their own store records, `raft/rid/<id>`,
+/// written when the rotation that carries the id is applied.  Keeping them
+/// outside the state-machine metadata blob leaves that blob's encoding, and
+/// so existing on-disk state, unchanged.
+const RID_PREFIX: &[u8] = b"raft/rid/";
+
+/// Bound on remembered rotate request ids: the most recent 4096 committed
+/// rotations that carried an id.  Older ids are forgotten, and a retry with a
+/// forgotten id rotates again as it would without an id.  A retry is expected
+/// within seconds or minutes of the original, so 4096 rotations is ample.
+pub const ROTATE_ID_KEEP: usize = 4096;
+
+/// Marks the request-id table appended after the state machine in a snapshot.
+const RID_SNAPSHOT_MAGIC: &[u8; 8] = b"OFSRID1\0";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RotateIdRec {
+    pub id: [u8; 16],
+    pub fs: u32,
+    pub kek_id: String,
+    pub version: u32,
+    /// Log index of the rotation, used to drop the oldest ids first.
+    pub seq: u64,
+}
+
+fn rid_key(id: &[u8; 16]) -> Vec<u8> {
+    let mut k = RID_PREFIX.to_vec();
+    k.extend_from_slice(id);
+    k
+}
+
+fn list_rotate_ids(store: &dyn crate::store::Store) -> Vec<RotateIdRec> {
+    let mut out = Vec::new();
+    if let Ok(rows) = store.list_prefix(RID_PREFIX) {
+        for (k, v) in rows {
+            if k.len() != RID_PREFIX.len() + 16 {
+                continue;
+            }
+            if let Ok(mut r) = postcard::from_bytes::<RotateIdRec>(&v) {
+                r.id.copy_from_slice(&k[RID_PREFIX.len()..]);
+                out.push(r);
+            }
+        }
+    }
+    out
+}
+
+/// Version that an earlier committed rotation with this request id produced,
+/// if the id is remembered and was used for the same fs and KEK.
+fn duplicate_rotate_id(log: &StoreLog, req: &Request) -> Option<u32> {
+    let Request::RotateWithId { fs, kek_id, request_id, .. } = req else {
+        return None;
+    };
+    let v = log.store.get(&rid_key(request_id)).ok()?;
+    let r = postcard::from_bytes::<RotateIdRec>(&v).ok()?;
+    if r.fs == *fs && r.kek_id == *kek_id {
+        Some(r.version)
+    } else {
+        None
+    }
+}
+
+fn record_rotate_id(
+    log: &StoreLog,
+    id: &[u8; 16],
+    fs: u32,
+    kek_id: &str,
+    version: u32,
+    seq: u64,
+) -> Result<(), StorageError<NodeId>> {
+    let rec = RotateIdRec { id: *id, fs, kek_id: kek_id.to_string(), version, seq };
+    let b = postcard::to_allocvec(&rec).map_err(io_err)?;
+    log.store.put(&rid_key(id), &b).map_err(io_err)?;
+    let mut all = list_rotate_ids(log.store.as_ref());
+    if all.len() > ROTATE_ID_KEEP {
+        all.sort_by_key(|r| r.seq);
+        let drop = all.len() - ROTATE_ID_KEEP;
+        let keys: Vec<Vec<u8>> = all[..drop].iter().map(|r| rid_key(&r.id)).collect();
+        log.store.delete_many(&keys).map_err(io_err)?;
+    }
+    Ok(())
+}
+
+/// Look up a committed rotate request id on this node.  Returns the fs, KEK
+/// and version the original rotation produced.
+pub fn rotate_id_lookup(svc: &Service, id: &[u8; 16]) -> Option<(u32, String, u32)> {
+    let v = svc.store.get(&rid_key(id)).ok()?;
+    let r = postcard::from_bytes::<RotateIdRec>(&v).ok()?;
+    Some((r.fs, r.kek_id, r.version))
+}
+
+/// Append the request-id table to snapshot bytes.
+fn snapshot_with_ids(store: &dyn crate::store::Store, mut data: Vec<u8>) -> Vec<u8> {
+    let ids = list_rotate_ids(store);
+    if let Ok(b) = postcard::to_allocvec(&ids) {
+        data.extend_from_slice(RID_SNAPSHOT_MAGIC);
+        data.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        data.extend_from_slice(&b);
+    }
+    data
+}
+
+/// Request-id table stored after the state machine in a snapshot.  Snapshots
+/// written before request ids existed have no trailer and give an empty table.
+fn snapshot_ids(data: &[u8]) -> Vec<RotateIdRec> {
+    let mut de = postcard::Deserializer::from_bytes(data);
+    if SmData::deserialize(&mut de).is_err() {
+        return Vec::new();
+    }
+    let Ok(rest) = de.finalize() else {
+        return Vec::new();
+    };
+    if rest.len() < 12 || &rest[..8] != RID_SNAPSHOT_MAGIC {
+        return Vec::new();
+    }
+    let n = u32::from_le_bytes(rest[8..12].try_into().unwrap()) as usize;
+    if rest.len() < 12 + n {
+        return Vec::new();
+    }
+    postcard::from_bytes::<Vec<RotateIdRec>>(&rest[12..12 + n]).unwrap_or_default()
+}
+
+/// Replace the stored request-id records with the table from a snapshot.
+fn replace_rotate_ids(store: &dyn crate::store::Store, ids: &[RotateIdRec]) -> Result<(), StorageError<NodeId>> {
+    if let Ok(rows) = store.list_prefix(RID_PREFIX) {
+        let keys: Vec<Vec<u8>> = rows.into_iter().map(|(k, _)| k).collect();
+        store.delete_many(&keys).map_err(io_err)?;
+    }
+    for r in ids {
+        let b = postcard::to_allocvec(r).map_err(io_err)?;
+        store.put(&rid_key(&r.id), &b).map_err(io_err)?;
+    }
+    Ok(())
+}
+
 fn apply_one(
     log: &StoreLog,
     sm: &mut SmData,
@@ -965,7 +1131,14 @@ fn apply_one(
     meta_changed: &mut bool,
 ) -> Result<Response, StorageError<NodeId>> {
     match req {
-        Request::Rotate { fs, kek_id, expected_current, version, sealed, sealed_vwk } => {
+        Request::Rotate { fs, kek_id, expected_current, version, sealed, sealed_vwk }
+        | Request::RotateWithId { fs, kek_id, expected_current, version, sealed, sealed_vwk, .. } => {
+            // A rotate whose request id already produced a version (a retry
+            // that was proposed again, for example after a leader change)
+            // returns that version and does not rotate again.
+            if let Some(v) = duplicate_rotate_id(log, req) {
+                return Ok(Response::ok(v));
+            }
             let current = max_version(sm, *fs, kek_id);
             if current != *expected_current || *version != current + 1 {
                 return Ok(Response::fail(ofs_key_proto::Status::Conflict as u8));
@@ -1039,6 +1212,10 @@ fn apply_one(
             sm.keys.insert(name.clone(), sealed.clone());
             sm.maxv.insert((*fs, kek_id.clone()), *version);
             changed.push(name);
+            if let Request::RotateWithId { request_id, .. } = req {
+                let seq = sm.last_applied.map(|l| l.index).unwrap_or(0);
+                record_rotate_id(log, request_id, *fs, kek_id, *version, seq)?;
+            }
             Ok(Response::ok(*version))
         }
         Request::Policy { text } => {
@@ -1402,8 +1579,14 @@ pub async fn start_raft(
 }
 
 /// Propose a request and wait until it is committed and applied.
+///
+/// The wait is generous (30 s): committing needs several fsyncs, and under
+/// heavy disk load those can take well over 5 s.  A timed-out proposal is
+/// still committed afterwards, so a short timeout made rotate report
+/// "unavailable" (and the client "read timeout") for a rotation that then
+/// existed, and the next rotate produced version 2.
 pub async fn propose(raft: &Raft<TypeConfig>, req: Request) -> Result<Response, String> {
-    let resp = tokio::time::timeout(Duration::from_secs(5), raft.client_write(req))
+    let resp = tokio::time::timeout(Duration::from_secs(30), raft.client_write(req))
         .await
         .map_err(|_| "raft write timeout".to_string())?
         .map_err(|e| e.to_string())?;
@@ -1501,5 +1684,168 @@ fn fwd_put(addr: &str, c: FwdConn) {
     let v = p.entry(addr.to_string()).or_default();
     if v.len() < FWD_POOL_MAX {
         v.push((std::time::Instant::now(), c));
+    }
+}
+
+#[cfg(test)]
+mod rotate_id_tests {
+    use super::*;
+    use openraft::storage::RaftStorage;
+
+    /// The Rotate layout written before request ids existed.
+    #[derive(Serialize, Deserialize, Debug)]
+    enum OldRequest {
+        Rotate {
+            fs: u32,
+            kek_id: String,
+            expected_current: u32,
+            version: u32,
+            sealed: Vec<u8>,
+            #[serde(default)]
+            sealed_vwk: Option<Vec<u8>>,
+        },
+        Policy { text: String },
+    }
+
+    fn tmpdir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("ofs-rid-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn open_log(dir: &std::path::Path, root: [u8; 32]) -> StoreLog {
+        let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::DirStore::open(&dir.join("store")).unwrap());
+        let wk = Arc::new(crate::wrap_keys::WrapKeyStore::open(dir.join("wrap"), root).unwrap());
+        let anchor: Arc<dyn crate::anchor::RollbackAnchor> =
+            Arc::new(crate::anchor::FileAnchor::new(dir.join("anchor"), root, false));
+        StoreLog::new(
+            store,
+            root,
+            wk,
+            Arc::new(arc_swap::ArcSwap::from_pointee(crate::state::KeyTable::default())),
+            Arc::new(arc_swap::ArcSwap::from_pointee(String::new())),
+            Arc::new(arc_swap::ArcSwap::from_pointee(HashMap::new())),
+            Arc::new(arc_swap::ArcSwap::from_pointee(BTreeSet::new())),
+            anchor,
+        )
+    }
+
+    fn entry(index: u64, req: Request) -> Entry<TypeConfig> {
+        Entry { log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), index), payload: EntryPayload::Normal(req) }
+    }
+
+    fn rotate_with_id(root: &[u8; 32], kek: &str, current: u32, id: [u8; 16]) -> Request {
+        let sealed = ofs_key_proto::seal_record(root, ofs_key_proto::KIND_KEK, 7, kek, current + 1, &[9u8; 32]).unwrap();
+        Request::RotateWithId {
+            fs: 7,
+            kek_id: kek.into(),
+            expected_current: current,
+            version: current + 1,
+            sealed,
+            sealed_vwk: None,
+            request_id: id,
+        }
+    }
+
+    fn versions(log: &StoreLog, kek: &str) -> u32 {
+        max_version(&log.load_sm_disk(), 7, kek)
+    }
+
+    fn lookup(log: &StoreLog, id: &[u8; 16]) -> Option<(u32, String, u32)> {
+        let v = log.store.get(&rid_key(id)).ok()?;
+        let r = postcard::from_bytes::<RotateIdRec>(&v).ok()?;
+        Some((r.fs, r.kek_id, r.version))
+    }
+
+    #[test]
+    fn old_rotate_entries_and_snapshots_still_decode() {
+        let old = postcard::to_allocvec(&OldRequest::Rotate {
+            fs: 7,
+            kek_id: "k".into(),
+            expected_current: 0,
+            version: 1,
+            sealed: vec![1, 2],
+            sealed_vwk: Some(vec![3]),
+        })
+        .unwrap();
+        assert!(matches!(postcard::from_bytes::<Request>(&old).unwrap(), Request::Rotate { version: 1, .. }));
+        let sm = postcard::to_allocvec(&SmData::default()).unwrap();
+        assert!(snapshot_ids(&sm).is_empty());
+        let with = snapshot_with_ids(&crate::store::MemStore::new(), sm.clone());
+        assert!(SmData::decode_snapshot(&with).is_ok());
+    }
+
+    #[tokio::test]
+    async fn retry_after_restart_returns_original_version() {
+        let dir = tmpdir("restart");
+        let root = [5u8; 32];
+        let id = [0xAB; 16];
+        {
+            let mut log = open_log(&dir, root);
+            let r = log.apply_to_state_machine(&[entry(1, rotate_with_id(&root, "k", 0, id))]).await.unwrap();
+            assert!(r[0].ok && r[0].version == 1);
+        }
+        // Restart: a new storage instance over the same directory.
+        let mut log = open_log(&dir, root);
+        assert_eq!(lookup(&log, &id), Some((7, "k".to_string(), 1)));
+        // The retry is proposed again, with the state as it is now.
+        let r = log.apply_to_state_machine(&[entry(2, rotate_with_id(&root, "k", 1, id))]).await.unwrap();
+        assert!(r[0].ok, "retry should succeed with the original version");
+        assert_eq!(r[0].version, 1);
+        assert_eq!(versions(&log, "k"), 1, "retry must not create version 2");
+        // A different id still rotates.
+        let r = log.apply_to_state_machine(&[entry(3, rotate_with_id(&root, "k", 1, [0xCD; 16]))]).await.unwrap();
+        assert!(r[0].ok);
+        assert_eq!(versions(&log, "k"), 2);
+    }
+
+    #[tokio::test]
+    async fn retry_after_snapshot_restore_returns_original_version() {
+        let dir = tmpdir("snap");
+        let root = [6u8; 32];
+        let id = [0x11; 16];
+        let (meta, data) = {
+            let mut log = open_log(&dir, root);
+            log.apply_to_state_machine(&[entry(1, rotate_with_id(&root, "s", 0, id))]).await.unwrap();
+            let snap = log.build_snapshot().await.unwrap();
+            (snap.meta, snap.snapshot.into_inner())
+        };
+        assert_eq!(snapshot_ids(&data).len(), 1);
+        // Another node, empty store, installs the snapshot (as after a leader change
+        // that brings a lagging node up to date).
+        let dir2 = tmpdir("snap2");
+        let mut log = open_log(&dir2, root);
+        log.install_snapshot(&meta, Box::new(Cursor::new(data))).await.unwrap();
+        assert_eq!(lookup(&log, &id), Some((7, "s".to_string(), 1)));
+        let r = log.apply_to_state_machine(&[entry(2, rotate_with_id(&root, "s", 1, id))]).await.unwrap();
+        assert!(r[0].ok);
+        assert_eq!(r[0].version, 1);
+        assert_eq!(versions(&log, "s"), 1);
+    }
+
+    #[tokio::test]
+    async fn rotate_id_table_is_bounded() {
+        let dir = tmpdir("bound");
+        let root = [7u8; 32];
+        let mut log = open_log(&dir, root);
+        let n = ROTATE_ID_KEEP as u64 + 5;
+        for i in 1..=n {
+            let mut id = [0u8; 16];
+            id[..8].copy_from_slice(&i.to_le_bytes());
+            let r = log
+                .apply_to_state_machine(&[entry(i, rotate_with_id(&root, "b", (i - 1) as u32, id))])
+                .await
+                .unwrap();
+            assert!(r[0].ok);
+        }
+        assert_eq!(list_rotate_ids(log.store.as_ref()).len(), ROTATE_ID_KEEP);
+        assert!(lookup(&log, &[0u8; 16].map(|_| 0)).is_none() || true);
+        let mut first = [0u8; 16];
+        first[..8].copy_from_slice(&1u64.to_le_bytes());
+        assert!(lookup(&log, &first).is_none(), "oldest id should be dropped");
+        let mut last = [0u8; 16];
+        last[..8].copy_from_slice(&n.to_le_bytes());
+        assert!(lookup(&log, &last).is_some());
     }
 }

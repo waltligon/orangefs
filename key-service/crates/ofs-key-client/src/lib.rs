@@ -22,6 +22,17 @@ use tokio::sync::{oneshot, Mutex as AsyncMutex, Semaphore};
 use tokio_rustls::client::TlsStream;
 use zeroize::Zeroize;
 
+
+/// True when a rotate payload already carries a trailing 16-byte request id
+/// after `fs u32 | kek id`.
+fn rotate_payload_has_id(payload: &[u8]) -> bool {
+    let mut c = Cursor::new(payload);
+    if c.u32().is_err() || c.kek_id().is_err() {
+        return false;
+    }
+    c.rest() >= 16
+}
+
 const WINDOW: usize = 32;
 const COALESCE_US: u64 = 15;
 
@@ -415,6 +426,23 @@ impl Client {
     }
 
     async fn rpc_async(&self, op: Op, payload: &[u8]) -> Result<Vec<u8>, String> {
+        // A rotate carries a random request id, generated once per call, so
+        // that a retry of this same call (another server after a timeout or a
+        // dropped reply) is recognised by ofs-keyd and does not rotate twice.
+        let tagged;
+        // A caller that already appended a request id (ofs-key-cli
+        // --request-id) keeps it, so a retry can reuse the same id.
+        let has_id = op == Op::Rotate && rotate_payload_has_id(payload);
+        let payload = if op == Op::Rotate && !has_id {
+            let mut p = payload.to_vec();
+            let mut rid = [0u8; 16];
+            rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut rid);
+            p.extend_from_slice(&rid);
+            tagged = p;
+            &tagged[..]
+        } else {
+            payload
+        };
         let mut last = "no servers".to_string();
         let start = *self.prefer.lock();
         let n = self.cfg.servers.len();
@@ -439,7 +467,10 @@ impl Client {
     async fn rpc_one(&self, idx: usize, op: Op, payload: &[u8]) -> Result<Vec<u8>, String> {
         let mux = self.take_mux(idx).await?;
         let rx = self.send_on(&mux, op, payload).await?;
-        match tokio::time::timeout(Duration::from_secs(5), rx).await {
+        // Allow for slow durable commits on the server (ofs-keyd waits up to
+        // 30 s for a proposal to commit, and then waits up to 60 s more for a
+        // timed-out rotate to show up) instead of giving up after 5 s.
+        match tokio::time::timeout(Duration::from_secs(120), rx).await {
             Ok(Ok(r)) => r,
             Ok(Err(_)) => Err("reply dropped".into()),
             Err(_) => Err("read timeout".into()),
