@@ -23,7 +23,13 @@ fn elevated() -> bool {
 }
 
 fn sample() -> GeneratedConfig {
-    GeneratedConfig { windows: "# managed\n".into(), mac: "# m\n".into(), mac_tab: String::new() }
+    GeneratedConfig {
+        windows: "# managed\n".into(),
+        mac: "# m\n".into(),
+        mac_tab: String::new(),
+        linux_tab: String::new(),
+        mounts: Vec::new(),
+    }
 }
 
 #[test]
