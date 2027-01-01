@@ -344,7 +344,7 @@ async fn run(args: Args) -> Result<(), String> {
     // linearizable read shows the policy is still empty; later restarts do
     // not overwrite a policy set through SetPolicy.  Until the entry
     // applies, the empty replicated map denies requests.
-    {
+    let seed_task = {
         let svc_seed = svc.clone();
         let text = std::fs::read_to_string(&cfg.policy_file).unwrap_or_default();
         tokio::spawn(async move {
@@ -382,8 +382,36 @@ async fn run(args: Args) -> Result<(), String> {
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }
             }
-        });
+        })
+    };
+    // A single node can elect itself and seed its policy without any peer.
+    // Don't accept clients (or answer health checks) until that is done:
+    // otherwise rotate can fail with no leader yet, and create/unwrap are
+    // denied because the replicated policy is still empty.  Multi-node
+    // clusters need the Raft listener below to elect a leader, so they keep
+    // starting asynchronously.
+    if cfg.peers.is_empty() {
+        let ready = async {
+            if let Err(e) = seed_task.await {
+                return Err(format!("policy seeding task failed: {e}"));
+            }
+            loop {
+                if is_leader(&svc) {
+                    if let Some(raft) = svc.raft.get() {
+                        if raft.ensure_linearizable().await.is_ok() && is_leader(&svc) {
+                            return Ok::<(), String>(());
+                        }
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(30), ready).await {
+            Ok(r) => r?,
+            Err(_) => return Err("timed out waiting for Raft leadership and initial policy".into()),
+        }
     }
+
     // Stop the process if Raft stops (for example, a committed entry that
     // this node cannot unseal because its root key differs).  Serving
     // unwraps from a state machine that no longer applies would diverge.
