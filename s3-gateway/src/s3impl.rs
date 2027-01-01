@@ -198,6 +198,48 @@ impl Integrity {
 }
 
 impl Gateway {
+    /// Re-checks that the copy source is still the object that was stated
+    /// before the copy started reading it.  CopyObject and UploadPartCopy read
+    /// the source by handle in several steps.  If the source is deleted and
+    /// re-created meanwhile, the reads can see an empty or partial object (for
+    /// example a staging file that has not been written yet), and the copy
+    /// would otherwise store an empty or torn destination and report success.
+    /// The source counts as unchanged only if the name still resolves to the
+    /// same handle with the same size, mtime and ETag.  Returns Err with the
+    /// refusal to send otherwise.
+    async fn verify_copy_source(
+        &self,
+        id: &Identity,
+        bucket: &str,
+        key: &str,
+        before: &ObjectInfo,
+    ) -> S3Result<()> {
+        match self.backend.stat_object(id, bucket, key).await {
+            Ok(now)
+                if now.handle == before.handle
+                    && now.size == before.size
+                    && now.mtime == before.mtime
+                    && now.etag == before.etag
+                    && now.enc == before.enc =>
+            {
+                Ok(())
+            }
+            Ok(_) => Err(s3_error!(InternalError, "copy source changed while it was being copied")),
+            Err(BError::NoSuchKey) => Err(s3_error!(NoSuchKey, "copy source was deleted while it was being copied")),
+            Err(e) => Err(berr(e)),
+        }
+    }
+
+    /// A stated size of zero whose ETag is not the MD5 of empty content means
+    /// the metadata was read while the object was being replaced.  Treat it as
+    /// a changed source rather than as an empty object.
+    fn copy_source_inconsistent(src: &ObjectInfo, plain_size: u64) -> bool {
+        const EMPTY_MD5: &str = "d41d8cd98f00b204e9800998ecf8427e";
+        plain_size == 0
+            && src.enc.is_none()
+            && matches!(&src.etag, Some(e) if e.len() == 32 && !e.eq_ignore_ascii_case(EMPTY_MD5))
+    }
+
     fn identity<T>(&self, req: &S3Request<T>) -> S3Result<Identity> {
         let c = req.credentials.as_ref().ok_or_else(|| s3_error!(AccessDenied, "authentication required"))?;
         self.sts.verify_akid(&c.access_key).map_err(|e| match e {
@@ -447,6 +489,7 @@ impl S3 for Gateway {
         }))
     }
 
+
     /// CopyObject: reads the source object's plaintext (decrypting it when it
     /// is encrypted) and writes it as a new object at the destination, which
     /// is encrypted or left plaintext according to the destination's own
@@ -470,6 +513,9 @@ impl S3 for Gateway {
         let src = self.backend.stat_object(&id, &src_bucket, &src_key).await.map_err(berr)?;
         let opened = self.open_object(&src)?;
         let plain_size = opened.as_ref().map(|o| o.0).unwrap_or(src.size);
+        if Self::copy_source_inconsistent(&src, plain_size) {
+            return Err(s3_error!(InternalError, "copy source changed while it was being copied"));
+        }
 
         let replace = input
             .metadata_directive
@@ -566,6 +612,10 @@ impl S3 for Gateway {
         }
         .await;
         if let Err(e) = r {
+            self.backend.abort_write(&id, wh).await;
+            return Err(e);
+        }
+        if let Err(e) = self.verify_copy_source(&id, &src_bucket, &src_key, &src).await {
             self.backend.abort_write(&id, wh).await;
             return Err(e);
         }
@@ -882,10 +932,18 @@ impl S3 for Gateway {
         let src = self.backend.stat_object(&id, &src_bucket, &src_key).await.map_err(berr)?;
         let opened = self.open_object(&src)?;
         let plain_size = opened.as_ref().map(|o| o.0).unwrap_or(src.size);
+        if Self::copy_source_inconsistent(&src, plain_size) {
+            return Err(s3_error!(InternalError, "copy source changed while it was being copied"));
+        }
         let (start, end) = match range {
             None => (0, plain_size),
             Some((first, last)) => {
                 if first >= plain_size || last >= plain_size {
+                    // If the source was replaced since it was stated, the
+                    // range is not really invalid: report the change.
+                    if let Err(e) = self.verify_copy_source(&id, &src_bucket, &src_key, &src).await {
+                        return Err(e);
+                    }
                     return Err(s3_error!(InvalidRange, "x-amz-copy-source-range is outside the source object"));
                 }
                 (first, last + 1)
@@ -993,6 +1051,10 @@ impl S3 for Gateway {
         }
         .await;
         if let Err(e) = r {
+            self.backend.abort_write(&id, wh).await;
+            return Err(e);
+        }
+        if let Err(e) = self.verify_copy_source(&id, &src_bucket, &src_key, &src).await {
             self.backend.abort_write(&id, wh).await;
             return Err(e);
         }

@@ -1402,8 +1402,14 @@ pub async fn start_raft(
 }
 
 /// Propose a request and wait until it is committed and applied.
+///
+/// The wait is generous (30 s): committing needs several fsyncs, and under
+/// heavy disk load those can take well over 5 s.  A timed-out proposal is
+/// still committed afterwards, so a short timeout made rotate report
+/// "unavailable" (and the client "read timeout") for a rotation that then
+/// existed, and the next rotate produced version 2.
 pub async fn propose(raft: &Raft<TypeConfig>, req: Request) -> Result<Response, String> {
-    let resp = tokio::time::timeout(Duration::from_secs(5), raft.client_write(req))
+    let resp = tokio::time::timeout(Duration::from_secs(30), raft.client_write(req))
         .await
         .map_err(|_| "raft write timeout".to_string())?
         .map_err(|e| e.to_string())?;

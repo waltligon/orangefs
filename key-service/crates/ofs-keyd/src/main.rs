@@ -802,13 +802,39 @@ async fn propose_with_retry(svc: &Service, mut make: impl FnMut() -> Result<cons
             Ok(r) => r,
             Err(s) => return Reply::err(s),
         };
+        let rotate_version = match &req {
+            consensus::Request::Rotate { fs, kek_id, version, .. } => Some((*fs, kek_id.clone(), *version)),
+            _ => None,
+        };
+        if let Some((_, _, v)) = &rotate_version {
+            note_rotate_proposed(*v);
+        }
         match consensus::propose(raft, req).await {
             Ok(r) if r.ok => {
                 return Reply::ok(r.version.to_le_bytes().to_vec());
             }
             Ok(r) if r.err == Status::Conflict as u8 => continue,
             Ok(r) => return Reply::err(Status::from_u8(r.err)),
-            Err(_) => return Reply::err(Status::Unavailable),
+            Err(e) => {
+                // A timed-out proposal is not cancelled: Raft still commits it
+                // afterwards.  For rotate, wait for that version to appear and
+                // report it, so the caller is not told the rotation failed
+                // when it actually happened (a retry would then rotate again
+                // and create an extra version).
+                if e == "raft write timeout" {
+                    if let Some((fs, kek_id, version)) = rotate_version {
+                        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                        while std::time::Instant::now() < deadline {
+                            if svc.kek_at(fs, &kek_id, version).is_some() {
+                                eprintln!("ofs-keyd: rotate of {kek_id} committed after the proposal timeout; reporting version {version}");
+                                return Reply::ok(version.to_le_bytes().to_vec());
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        }
+                    }
+                }
+                return Reply::err(Status::Unavailable);
+            }
         }
     }
     Reply::err(Status::Conflict)
@@ -918,9 +944,135 @@ async fn control_reply(svc: &Service, ctx: &ReqCtx<'_>, op: Op, payload: &[u8]) 
     .await
 }
 
+/// Optional trailing request id on a rotate payload (16 bytes after the
+/// fs and KEK id).  ofs-key-client adds one per rotate call and reuses it
+/// when it retries that call, so a retry after a timeout is recognised.
+fn rotate_request_id(payload: &[u8]) -> Option<[u8; 16]> {
+    let mut c = Cursor::new(payload);
+    c.u32().ok()?;
+    c.kek_id().ok()?;
+    if c.rest() < 16 {
+        return None;
+    }
+    let mut id = [0u8; 16];
+    id.copy_from_slice(c.take(16).ok()?);
+    Some(id)
+}
+
+struct RotateIdRec {
+    fs: u32,
+    kek: String,
+    /// Version this request proposed, once known.
+    proposed: Option<u32>,
+    /// Version reported to the caller, once the rotation is known committed.
+    done: Option<u32>,
+    at: std::time::Instant,
+}
+
+fn rotate_ids() -> &'static std::sync::Mutex<HashMap<[u8; 16], RotateIdRec>> {
+    static IDS: std::sync::OnceLock<std::sync::Mutex<HashMap<[u8; 16], RotateIdRec>>> = std::sync::OnceLock::new();
+    IDS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Rotate, de-duplicated by the client's request id when one is present.
+///
+/// A proposal that times out is still committed later, so a client that
+/// gives up and retries used to rotate a second time and create an extra
+/// version.  With a request id, the retry waits for the first attempt and
+/// gets the version that attempt produced instead of rotating again.
+/// The table is in memory on the leader: it does not survive a restart or
+/// a leader change, and rotates from clients that send no id are not
+/// de-duplicated.
 async fn rotate_reply(svc: &Service, ctx: &ReqCtx<'_>, payload: &[u8]) -> Reply {
+    let Some(rid) = rotate_request_id(payload) else {
+        return rotate_reply_once(svc, ctx, payload).await;
+    };
+    // Only the leader proposes, so only the leader keeps the request-id table.
+    // A follower forwards the payload, request id included, to the leader.
+    if !is_leader(svc) {
+        return rotate_reply_once(svc, ctx, payload).await;
+    }
     let (fs, kek) = rotate_target(payload);
-    control_path(svc, ctx, Op::Rotate, "rotate", fs, &kek, "-", payload, || async move {
+    let owner = loop {
+        enum Act {
+            Own,
+            Wait,
+            Done(u32),
+        }
+        let act = {
+            let mut m = rotate_ids().lock().unwrap();
+            m.retain(|_, r| r.at.elapsed() < std::time::Duration::from_secs(3600));
+            match m.get(&rid) {
+                Some(r) if r.fs == fs && r.kek == kek => match r.done {
+                    Some(v) => Act::Done(v),
+                    None => Act::Wait,
+                },
+                Some(_) => Act::Own, // same id reused for another KEK: treat as new
+                None => {
+                    m.insert(
+                        rid,
+                        RotateIdRec { fs, kek: kek.clone(), proposed: None, done: None, at: std::time::Instant::now() },
+                    );
+                    Act::Own
+                }
+            }
+        };
+        match act {
+            Act::Done(v) => return Reply::ok(v.to_le_bytes().to_vec()),
+            Act::Own => break true,
+            Act::Wait => {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+                let mut finished = false;
+                while std::time::Instant::now() < deadline {
+                    let state = {
+                        let m = rotate_ids().lock().unwrap();
+                        m.get(&rid).map(|r| (r.done, r.proposed))
+                    };
+                    match state {
+                        None => {
+                            finished = true; // first attempt failed without committing; run it again
+                            break;
+                        }
+                        Some((Some(v), _)) => return Reply::ok(v.to_le_bytes().to_vec()),
+                        Some((None, Some(v))) if svc.kek_at(fs, &kek, v).is_some() => {
+                            let mut m = rotate_ids().lock().unwrap();
+                            if let Some(r) = m.get_mut(&rid) {
+                                r.done = Some(v);
+                            }
+                            return Reply::ok(v.to_le_bytes().to_vec());
+                        }
+                        Some((None, _)) => {}
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                if !finished {
+                    // Outcome still unknown: say unavailable, but keep the
+                    // record so a later retry still does not rotate again.
+                    return Reply::err(Status::Unavailable);
+                }
+            }
+        }
+    };
+    let _ = owner;
+    ROTATE_RID.scope(rid, rotate_reply_once(svc, ctx, payload)).await
+}
+
+tokio::task_local! {
+    static ROTATE_RID: [u8; 16];
+}
+
+fn note_rotate_proposed(version: u32) {
+    if let Ok(rid) = ROTATE_RID.try_with(|r| *r) {
+        let mut m = rotate_ids().lock().unwrap();
+        if let Some(r) = m.get_mut(&rid) {
+            r.proposed = Some(version);
+        }
+    }
+}
+
+async fn rotate_reply_once(svc: &Service, ctx: &ReqCtx<'_>, payload: &[u8]) -> Reply {
+    let (fs, kek) = rotate_target(payload);
+    let reply = control_path(svc, ctx, Op::Rotate, "rotate", fs, &kek, "-", payload, || async move {
         propose_with_retry(svc, || {
             let (fs, kek, current, next, sealed, sealed_vwk) = handler::rotate_prepare(svc, ctx.id, payload)?;
             Ok(consensus::Request::Rotate {
@@ -934,7 +1086,33 @@ async fn rotate_reply(svc: &Service, ctx: &ReqCtx<'_>, payload: &[u8]) -> Reply 
         })
         .await
     })
-    .await
+    .await;
+    if let Ok(rid) = ROTATE_RID.try_with(|r| *r) {
+        let mut m = rotate_ids().lock().unwrap();
+        if reply.status == Status::Ok && reply.payload.len() >= 4 {
+            let v = u32::from_le_bytes(reply.payload[0..4].try_into().unwrap());
+            if let Some(r) = m.get_mut(&rid) {
+                r.done = Some(v);
+            }
+        } else if reply.status == Status::Unavailable {
+            // The proposal may still commit.  Keep the record, unless no
+            // version was ever proposed, in which case nothing can commit.
+            if m.get(&rid).map(|r| r.proposed.is_none()).unwrap_or(false) {
+                m.remove(&rid);
+            }
+        } else if reply.status == Status::AuditBackpressure
+            && m.get(&rid).map(|r| r.proposed.is_some()).unwrap_or(false)
+        {
+            // The rotation itself may have committed; only its audit record
+            // failed.  Keep the record so a retry returns that version
+            // instead of rotating again.
+        } else {
+            // Definite failure (denied, conflict, bad request, ...): a retry
+            // may try again.
+            m.remove(&rid);
+        }
+    }
+    reply
 }
 
 /// Retire: crypto-shred every version of one KEK up to and including
