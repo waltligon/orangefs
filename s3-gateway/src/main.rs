@@ -28,9 +28,21 @@ fn usage() -> ! {
     std::process::exit(2)
 }
 
+/// Color logs only when the output stream (stdout) is a terminal and NO_COLOR
+/// is unset or empty (https://no-color.org).
+fn use_ansi_logs(is_terminal: bool, no_color: Option<&std::ffi::OsStr>) -> bool {
+    is_terminal && no_color.map_or(true, |v| v.is_empty())
+}
+
 fn main() -> anyhow::Result<()> {
+    use std::io::IsTerminal;
+    let ansi = use_ansi_logs(
+        std::io::stdout().is_terminal(),
+        std::env::var_os("NO_COLOR").as_deref(),
+    );
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_ansi(ansi)
         .init();
     let args: Vec<String> = std::env::args().collect();
     let path = match args.iter().position(|a| a == "--config") {
@@ -205,4 +217,21 @@ async fn run(cfg: config::Config) -> anyhow::Result<()> {
         () = tokio::time::sleep(std::time::Duration::from_secs(10)) => {},
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod log_color_tests {
+    use super::use_ansi_logs;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn ansi_only_on_terminal_without_no_color() {
+        assert!(use_ansi_logs(true, None));
+        assert!(use_ansi_logs(true, Some(OsStr::new(""))));
+        assert!(!use_ansi_logs(true, Some(OsStr::new("1"))));
+        assert!(!use_ansi_logs(true, Some(OsStr::new("0"))));
+        assert!(!use_ansi_logs(false, None));
+        assert!(!use_ansi_logs(false, Some(OsStr::new(""))));
+        assert!(!use_ansi_logs(false, Some(OsStr::new("1"))));
+    }
 }
