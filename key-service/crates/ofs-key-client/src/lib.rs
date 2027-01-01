@@ -22,6 +22,17 @@ use tokio::sync::{oneshot, Mutex as AsyncMutex, Semaphore};
 use tokio_rustls::client::TlsStream;
 use zeroize::Zeroize;
 
+
+/// True when a rotate payload already carries a trailing 16-byte request id
+/// after `fs u32 | kek id`.
+fn rotate_payload_has_id(payload: &[u8]) -> bool {
+    let mut c = Cursor::new(payload);
+    if c.u32().is_err() || c.kek_id().is_err() {
+        return false;
+    }
+    c.rest() >= 16
+}
+
 const WINDOW: usize = 32;
 const COALESCE_US: u64 = 15;
 
@@ -419,7 +430,10 @@ impl Client {
         // that a retry of this same call (another server after a timeout or a
         // dropped reply) is recognised by ofs-keyd and does not rotate twice.
         let tagged;
-        let payload = if op == Op::Rotate {
+        // A caller that already appended a request id (ofs-key-cli
+        // --request-id) keeps it, so a retry can reuse the same id.
+        let has_id = op == Op::Rotate && rotate_payload_has_id(payload);
+        let payload = if op == Op::Rotate && !has_id {
             let mut p = payload.to_vec();
             let mut rid = [0u8; 16];
             rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut rid);

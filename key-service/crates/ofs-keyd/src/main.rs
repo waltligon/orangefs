@@ -803,7 +803,8 @@ async fn propose_with_retry(svc: &Service, mut make: impl FnMut() -> Result<cons
             Err(s) => return Reply::err(s),
         };
         let rotate_version = match &req {
-            consensus::Request::Rotate { fs, kek_id, version, .. } => Some((*fs, kek_id.clone(), *version)),
+            consensus::Request::Rotate { fs, kek_id, version, .. }
+            | consensus::Request::RotateWithId { fs, kek_id, version, .. } => Some((*fs, kek_id.clone(), *version)),
             _ => None,
         };
         if let Some((_, _, v)) = &rotate_version {
@@ -980,9 +981,11 @@ fn rotate_ids() -> &'static std::sync::Mutex<HashMap<[u8; 16], RotateIdRec>> {
 /// gives up and retries used to rotate a second time and create an extra
 /// version.  With a request id, the retry waits for the first attempt and
 /// gets the version that attempt produced instead of rotating again.
-/// The table is in memory on the leader: it does not survive a restart or
-/// a leader change, and rotates from clients that send no id are not
-/// de-duplicated.
+/// The in-memory table covers retries while the first attempt is still in
+/// flight on this leader.  Once the rotation commits, its request id is
+/// stored with the replicated state (Raft log, state machine records and
+/// snapshots), so a retry after a restart or a leader change is answered
+/// from there.  Rotates from clients that send no id are not de-duplicated.
 async fn rotate_reply(svc: &Service, ctx: &ReqCtx<'_>, payload: &[u8]) -> Reply {
     let Some(rid) = rotate_request_id(payload) else {
         return rotate_reply_once(svc, ctx, payload).await;
@@ -993,6 +996,13 @@ async fn rotate_reply(svc: &Service, ctx: &ReqCtx<'_>, payload: &[u8]) -> Reply 
         return rotate_reply_once(svc, ctx, payload).await;
     }
     let (fs, kek) = rotate_target(payload);
+    // A committed rotation with this id is recorded in the replicated state,
+    // so a retry after a restart or a leader change gets the original version.
+    if let Some((rfs, rkek, v)) = consensus::rotate_id_lookup(svc, &rid) {
+        if rfs == fs && rkek == kek {
+            return Reply::ok(v.to_le_bytes().to_vec());
+        }
+    }
     let owner = loop {
         enum Act {
             Own,
@@ -1075,14 +1085,25 @@ async fn rotate_reply_once(svc: &Service, ctx: &ReqCtx<'_>, payload: &[u8]) -> R
     let reply = control_path(svc, ctx, Op::Rotate, "rotate", fs, &kek, "-", payload, || async move {
         propose_with_retry(svc, || {
             let (fs, kek, current, next, sealed, sealed_vwk) = handler::rotate_prepare(svc, ctx.id, payload)?;
-            Ok(consensus::Request::Rotate {
-                fs,
-                kek_id: kek,
-                expected_current: current,
-                version: next,
-                sealed,
-                sealed_vwk: Some(sealed_vwk),
-            })
+            match rotate_request_id(payload) {
+                Some(request_id) => Ok(consensus::Request::RotateWithId {
+                    fs,
+                    kek_id: kek,
+                    expected_current: current,
+                    version: next,
+                    sealed,
+                    sealed_vwk: Some(sealed_vwk),
+                    request_id,
+                }),
+                None => Ok(consensus::Request::Rotate {
+                    fs,
+                    kek_id: kek,
+                    expected_current: current,
+                    version: next,
+                    sealed,
+                    sealed_vwk: Some(sealed_vwk),
+                }),
+            }
         })
         .await
     })
